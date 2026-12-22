@@ -290,10 +290,10 @@ pub const Streaming = struct {
             return false;
         }
 
-        /// What feeds the changed sections of a column, from its light and its neighbours'. A
-        /// neighbour whose light is not in memory feeds every changed section, as nothing says
-        /// it does not.
-        fn of(changed: [2]u32, count: usize, light: *const memory_light.Sections, neighbours: [4]?*const memory_light.Sections) Feeds {
+        /// What feeds the changed sections of a column, from its light and its neighbours', and the
+        /// sections of its neighbours that changed with it (`Lighting.Sink`). A neighbour whose
+        /// light is not in memory feeds every changed section, as nothing says it does not.
+        fn of(changed: [2]u32, changed_beside: [4]u32, count: usize, light: *const memory_light.Sections, neighbours: [4]?*const memory_light.Sections) Feeds {
             const all = (@as(u32, 1) << @intCast(count)) - 1;
             const touched = (changed[0] | changed[1]) & all;
             var feeds: Feeds = .{};
@@ -311,12 +311,14 @@ pub const Streaming = struct {
                 const section = @ctz(above);
                 if (lit(light.light[0][section], .bottom) or lit(light.light[1][section], .bottom)) feeds.down |= @as(u32, 1) << @intCast(section);
             }
-            for (&feeds.sides, neighbours, toward) |*side, neighbour, face| {
+            // A section beside that changed too may have fed it before, as above and below.
+            for (&feeds.sides, neighbours, toward, changed_beside) |*side, neighbour, face, also| {
                 const beside = neighbour orelse {
                     side.* = touched;
                     continue;
                 };
-                var bits = touched;
+                side.* = touched & also;
+                var bits = touched & ~also;
                 while (bits != 0) : (bits &= bits - 1) {
                     const section = @ctz(bits);
                     if (lit(beside.light[0][section], face) or lit(beside.light[1][section], face)) side.* |= @as(u32, 1) << @intCast(section);
@@ -2653,7 +2655,7 @@ pub const Streaming = struct {
     /// column, which are copied into the mail as they are now for the players near it.
     /// Without room they wait for the next tick, with what changes meanwhile: light lags, as
     /// vanilla's does, and is never solved again for want of room.
-    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32) bool {
+    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32, beside: [4]u32) bool {
         const self: *Streaming = @ptrCast(@alignCast(raw));
         var light: memory_light.Sections = undefined;
         const at: Position = .{ .x = x, .z = z };
@@ -2661,12 +2663,12 @@ pub const Streaming = struct {
         const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
         const feeds: Feeds = if (near) feeds: {
             const dimension = (self.deps.worlds.get(world) orelse break :feeds .{}).dimension;
-            var beside: [4]memory_light.Sections = undefined;
+            var stored: [4]memory_light.Sections = undefined;
             var neighbours: [4]?*const memory_light.Sections = undefined;
-            for (&beside, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
+            for (&stored, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
                 neighbour.* = if (self.deps.lighting.storedLight(world, at.x + offset[0], at.z + offset[1], held)) held else null;
             }
-            break :feeds .of(sections, dimension.sectionCount() + 2, &light, neighbours);
+            break :feeds .of(sections, beside, dimension.sectionCount() + 2, &light, neighbours);
         } else .{};
         const published = self.published;
         published.mutex.lockUncancelable(self.native_io);
@@ -4604,7 +4606,8 @@ test "a face feeds the section across it where a cell of it holds light 2 or mor
     try std.testing.expect(Streaming.Feeds.lit(.{ .uniform = 2 }, .north));
 
     // A column with sections 2 and 3 changed, a lit section 1 under them and a dark section 4
-    // over them, a lit neighbour to the west and one whose light is not in memory to the south.
+    // over them, a lit neighbour to the west, a dark one to the east whose sections 1 and 2 changed
+    // with it, and one whose light is not in memory to the south.
     var light: memory_light.Sections = undefined;
     for (&light.light) |*layer| for (layer) |*section| {
         section.* = .{ .uniform = 0 };
@@ -4613,11 +4616,12 @@ test "a face feeds the section across it where a cell of it holds light 2 or mor
     var west = light;
     west.light[0][3] = .{ .uniform = 14 };
     const dark = light;
-    const feeds: Streaming.Feeds = .of(.{ 0b1000, 0b100 }, 6, &light, .{ &west, &dark, &dark, null });
+    const feeds: Streaming.Feeds = .of(.{ 0b1000, 0b100 }, .{ 0, 0b0110, 0, 0 }, 6, &light, .{ &west, &dark, &dark, null });
     // Section 2 feeds 3 and 3 feeds 2, as both changed and may have fed each other before.
     try std.testing.expectEqual(@as(u32, 0b0110), feeds.up);
     try std.testing.expectEqual(@as(u32, 0b1000), feeds.down);
-    try std.testing.expectEqual([4]u32{ 0b1000, 0, 0, 0b1100 }, feeds.sides);
+    // The east's section 2 changed beside a changed section, so may have fed it before.
+    try std.testing.expectEqual([4]u32{ 0b1000, 0b0100, 0, 0b1100 }, feeds.sides);
 }
 
 test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {

@@ -93,7 +93,7 @@ const Fixture = struct {
         self.deterministic.deinit();
     }
 
-    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, sections: [2]u32) bool {
+    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, sections: [2]u32, _: [4]u32) bool {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         if (self.refusals > 0) {
             self.refusals -= 1;

@@ -54,14 +54,16 @@ pub const Scene = struct {
     /// Section 4 of every column is stone round a coal ore at its middle, which the hull hides.
     buried: bool = false,
     /// A column whose section 3 is stone round a glowstone at the middle of its top, under a pocket
-    /// of air in section 4's floor capped with stone: a lit cave nobody sees into, whose glow lights
-    /// the pocket across the face it shares with section 4.
+    /// of air in section 4's floor capped with stone, and another at the middle of its west face: a
+    /// lit cave nobody sees into, whose glow lights the pocket across the face it shares with section
+    /// 4, and section 3 of the column west of it across the face they share.
     cave: ?[2]i32 = null,
 
     pub const buried_ore: usize = 8 * 256 + 8 * 16 + 8;
     /// The glowstone at the top of the cave, and the pocket over it in section 4's floor.
     pub const cave_glow: usize = 15 * 256 + 8 * 16 + 8;
     pub const cave_pocket: usize = 8 * 16 + 8;
+    pub const cave_side: usize = 8 * 256 + 8 * 16;
 
     fn inCave(self: *const @This(), section: chunks.Section) bool {
         const cave = self.cave orelse return false;
@@ -96,7 +98,7 @@ pub const Scene = struct {
             if (self.inCave(request.section) and request.section.y == 3) {
                 blocks[0] = 1;
                 for (0..4096) |local| {
-                    const value: u16 = if (local == cave_glow) @intCast(game_data.registry.block_glowstone_default_state) else @intCast(game_data.registry.block_stone_default_state);
+                    const value: u16 = if (local == cave_glow or local == cave_side) @intCast(game_data.registry.block_glowstone_default_state) else @intCast(game_data.registry.block_stone_default_state);
                     std.mem.writeInt(u16, blocks[1 + local * 2 ..][0..2], value, .little);
                 }
                 request.result = chunks.encoding.maximum_decoded_bytes;
@@ -411,9 +413,17 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         // relight it themselves.
         &.{&.{.{ .x = dark[0] * 16 + 8, .y = 66, .z = dark[1] * 16 + 8, .state = glowstone }}},
         &.{&.{.{ .x = dark[0] * 16 + 8, .y = 66, .z = dark[1] * 16 + 8, .state = 0 }}},
+        // The cave's glow on its west face goes and comes back, a change in a section hidden from
+        // the players. It changed the light of section 3 west of it, which the players see, and
+        // where their clients cannot follow it: they hold the cave as air lit 0.
+        &.{&.{.{ .x = cave[0] * 16, .y = 56, .z = cave[1] * 16 + 8, .state = stone }}},
+        &.{&.{.{ .x = cave[0] * 16, .y = 56, .z = cave[1] * 16 + 8, .state = glowstone }}},
     };
     // The rounds over the cave, whose holders are each owed its light.
-    const cave_rounds = [_]usize{ scripted.len - 4, scripted.len - 3 };
+    const cave_rounds = [_]usize{ scripted.len - 6, scripted.len - 5 };
+    // The rounds of the cave's west face, whose holders are each owed the light west of it.
+    const side_rounds = [_]usize{ scripted.len - 2, scripted.len - 1 };
+    const west_of_cave = [2]i32{ cave[0] - 1, cave[1] };
     var random: u64 = 0x1f2e3d4c5b6a7988;
     var light_packets: usize = 0;
     var edited_columns: usize = 0;
@@ -482,8 +492,15 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             service.endTick(true);
         }
         edited_columns += touched_count;
-        // The players sent the cave column's light this round.
+        // The players sent the cave column's light this round, and the light of the column west of it.
         var fed_holders: [count]bool = @splat(false);
+        var side_holders: [count]bool = @splat(false);
+        const side_round = std.mem.indexOfScalar(usize, &side_rounds, round) != null;
+        const west = struct {
+            fn of(x: i32, z: i32) bool {
+                return x == west_of_cave[0] and z == west_of_cave[1];
+            }
+        }.of;
         var settled = false;
         for (0..512) |_| {
             try background.poll();
@@ -505,9 +522,13 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     var near = false;
                     for (touched[0..touched_count]) |column| near = near or (@abs(x - column[0]) <= 1 and @abs(z - column[1]) <= 1);
                     try std.testing.expect(near);
-                    // Within the border only where a hidden section feeds what changed.
-                    try std.testing.expect(Harness.border(x, z) or Harness.fed(x, z));
+                    // Within the border only where a hidden section feeds what changed. The cave's west
+                    // face lights the air under the floors around the players, whose section 3 they
+                    // see, and beside those the hidden air under the floors past them.
+                    const around = @abs(x) <= 1 and @abs(z) <= 1;
+                    try std.testing.expect(Harness.border(x, z) or Harness.fed(x, z) or (side_round and around));
                     if (Harness.fed(x, z)) fed_holders[handle.index] = true;
+                    if (west(x, z)) side_holders[handle.index] = true;
                     try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
                 }
             }
@@ -524,6 +545,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         if (std.mem.indexOfScalar(usize, &cave_rounds, round) != null) {
             for (fed_holders) |fed| try std.testing.expect(fed);
         }
+        if (side_round) for (side_holders) |fed| try std.testing.expect(fed);
         for (0..window * window) |index| {
             const x = @as(i32, @intCast(index % window)) - radius;
             const z = @as(i32, @intCast(index / window)) - radius;

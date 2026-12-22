@@ -484,10 +484,11 @@ pub const Lighting = struct {
     pub const Sink = struct {
         context: *anyopaque,
         /// Patches changed these light sections of this column, by layer, since it was last
-        /// taken. Their light can be read with `storedLight` until the callback returns.
+        /// taken, and these of the four columns beside it, west, east, north and south, both
+        /// layers together. Their light can be read with `storedLight` until the callback returns.
         /// Answers whether they were taken: if not, the column is offered again next tick with
         /// what changed meanwhile, and no column after it is offered before.
-        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32) bool,
+        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32, [4]u32) bool,
         /// No patch could follow an edit of this column: the light of the nine around it is
         /// gone from memory, and whoever was sent them is owed it from the frames made for
         /// their blocks as they are now.

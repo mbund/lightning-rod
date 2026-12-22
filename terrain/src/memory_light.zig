@@ -109,6 +109,29 @@ const Results = struct {
 };
 
 const Settled = enum { done, spent, waits };
+
+/// What patches changed of a row since the sink last took it: its light sections by layer, and of
+/// the four columns beside it, west, east, north and south, the sections the same patches or
+/// solves changed, both layers together.
+const Unsent = struct {
+    sections: [2]u32 = .{ 0, 0 },
+    beside: [4]u32 = @splat(0),
+
+    /// The four beside a column of the nine around an edit, in `beside`'s order, if among them.
+    fn besideIndex(index: usize, side: usize) ?usize {
+        return switch (side) {
+            0 => if (index % 3 != 0) index - 1 else null,
+            1 => if (index % 3 != 2) index + 1 else null,
+            2 => if (index >= 3) index - 3 else null,
+            3 => if (index < 6) index + 3 else null,
+            else => unreachable,
+        };
+    }
+
+    /// The columns beside one, as `beside` lists them.
+    const offsets = [4][2]i32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } };
+};
+
 /// The light of a column gone from memory, the light of its blocks as they are. A frame holds the
 /// revisions of the nine columns around it, so the one made from it is kept only once all nine are
 /// gone and no edit can come near it. Until then it waits, and is the light of the column if it
@@ -213,9 +236,9 @@ pub const MemoryLight = struct {
     solver_uniforms: [window_columns * window_columns * window_sections]?u16 = undefined,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
-    /// Light sections patches changed that the sink has not taken yet, by row and layer, and the
-    /// rows with some, oldest first: a tick offers what there is room for, the rest waits.
-    unsent: [][2]u32,
+    /// Light sections patches changed that the sink has not taken yet, by row, and the rows with
+    /// some, oldest first: a tick offers what there is room for, the rest waits.
+    unsent: []Unsent,
     unsent_rows: []u32,
     unsent_head: usize = 0,
     unsent_count: usize = 0,
@@ -284,7 +307,7 @@ pub const MemoryLight = struct {
             .solver = try lighting.Engine.init(allocator, .{ .x = window_side, .y = (window_sections + 2) * 16, .z = window_side }, owner.deps.blocks.light),
             // Written for each solve before the engine reads it, so it is reserved room.
             .solver_states = try system.Reserved(u16).places(allocator, window_side * window_sections * 16 * window_side),
-            .unsent = try allocator.alloc([2]u32, rows),
+            .unsent = try allocator.alloc(Unsent, rows),
             .unsent_rows = try allocator.alloc(u32, rows),
             .unsent_listed = try .initEmpty(allocator, rows),
             .results = try allocator.create(Results),
@@ -301,7 +324,7 @@ pub const MemoryLight = struct {
                 .bytes = try system.Reserved([capacity][section_bytes]u8).places(allocator, Handover.slots(domains.simulation.maximum_radius)),
             },
         };
-        @memset(self.unsent, .{ 0, 0 });
+        @memset(self.unsent, .{});
         @memset(self.handover.used, false);
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
@@ -336,7 +359,7 @@ pub const MemoryLight = struct {
         self.frame_stale.setRangeValue(.{ .start = 0, .end = self.frame_stale.bit_length }, false);
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
-            self.unsent[change.row] = .{ 0, 0 };
+            self.unsent[change.row] = .{};
             self.dropPending(change.row);
             self.light.unload(change.row);
             self.relighting.unset(change.row);
@@ -403,8 +426,8 @@ pub const MemoryLight = struct {
             // Edits it had still to patch reach the columns around it, which stay: they are solved again.
             if (self.pending_counts[change.row] != 0) self.relightFromFrames(key);
             // Light patched and not sent yet goes with the column: whoever holds it is owed it from frames.
-            if (self.unsent[change.row][0] | self.unsent[change.row][1] != 0) {
-                self.unsent[change.row] = .{ 0, 0 };
+            if (self.unsent[change.row].sections[0] | self.unsent[change.row].sections[1] != 0) {
+                self.unsent[change.row] = .{};
                 self.tellUnlit(key);
             }
             // Its frame is made again from the light it has, not solved from its blocks, as is one
@@ -773,9 +796,10 @@ pub const MemoryLight = struct {
         }
     }
 
-    fn addUnsent(self: *MemoryLight, row: u32, sections: [2]u32) void {
-        self.unsent[row][0] |= sections[0];
-        self.unsent[row][1] |= sections[1];
+    fn addUnsent(self: *MemoryLight, row: u32, sections: [2]u32, beside: [4]u32) void {
+        const unsent = &self.unsent[row];
+        for (&unsent.sections, sections) |*held, more| held.* |= more;
+        for (&unsent.beside, beside) |*held, more| held.* |= more;
         if (self.unsent_listed.isSet(row)) return;
         self.unsent_listed.set(row);
         // Every row is listed at most once, and there are no more rows.
@@ -788,15 +812,15 @@ pub const MemoryLight = struct {
     fn offer(self: *MemoryLight) void {
         while (self.unsent_count > 0) {
             const row = self.unsent_rows[self.unsent_head];
-            const sections = self.unsent[row];
-            if (sections[0] | sections[1] != 0) {
+            const unsent = self.unsent[row];
+            if (unsent.sections[0] | unsent.sections[1] != 0) {
                 const sink = self.sink orelse break;
                 const column = self.domains.simulation.columnOf(row);
-                if (!sink.patched(sink.context, column.world, column.x, column.z, sections)) {
+                if (!sink.patched(sink.context, column.world, column.x, column.z, unsent.sections, unsent.beside)) {
                     self.counters.waited += 1;
                     return;
                 }
-                self.unsent[row] = .{ 0, 0 };
+                self.unsent[row] = .{};
             }
             self.unsent_listed.unset(row);
             self.unsent_head = (self.unsent_head + 1) % self.unsent_rows.len;
@@ -916,8 +940,14 @@ pub const MemoryLight = struct {
                     for (rows, 0..) |held, around| {
                         const sections: [2]u32 = .{ changes.sections[0][around], changes.sections[1][around] };
                         if (sections[0] | sections[1] == 0) continue;
+                        // What the patch changed beside it. It changed nothing past the nine.
+                        var beside: [4]u32 = @splat(0);
+                        for (&beside, 0..) |*side, direction| {
+                            const index = Unsent.besideIndex(around, direction) orelse continue;
+                            side.* = changes.column(index);
+                        }
                         // Light changes only where there is light.
-                        self.addUnsent(held.?, sections);
+                        self.addUnsent(held.?, sections, beside);
                     }
                 },
                 // Patched again whole when there is, which changes nothing of what was.
@@ -940,7 +970,7 @@ pub const MemoryLight = struct {
             // What it had stays until the solve comes, if it had any. Whoever holds it is owed
             // its light from frames, so what patches changed of it is not sent.
             if (self.light.isLit(row)) self.relighting.set(row);
-            self.unsent[row] = .{ 0, 0 };
+            self.unsent[row] = .{};
             // What its edits reach is all solved from the blocks as they are now. Those of the columns
             // around it reach further.
             if (index == 4) self.dropPending(row);
@@ -1067,6 +1097,21 @@ pub const MemoryLight = struct {
                 self.loadSolved(self.rowOf(at).?, .{ @intCast(x - window.minimum[0]), @intCast(z - window.minimum[1]) }, shape);
             }
         }
+        // What the solve changed beside each column it changed, with what changed there before and
+        // waits. It changed nothing past the area.
+        z = area.minimum[1];
+        while (z <= area.maximum[1]) : (z += 1) {
+            var x = area.minimum[0];
+            while (x <= area.maximum[0]) : (x += 1) {
+                const unsent = &self.unsent[self.rowOf(.{ .world = key.world, .x = x, .z = z }).?];
+                if (unsent.sections[0] | unsent.sections[1] == 0) continue;
+                for (&unsent.beside, Unsent.offsets) |*side, offset| {
+                    if (!area.contains(x + offset[0], z + offset[1])) continue;
+                    const beside = self.unsent[self.rowOf(.{ .world = key.world, .x = x + offset[0], .z = z + offset[1] }).?].sections;
+                    side.* |= beside[0] | beside[1];
+                }
+            }
+        }
         // Light on its way for them is of other blocks.
         for (self.asked[0..self.asked_count]) |*asked| if (asked.key.world == key.world and area.contains(asked.key.x, asked.key.z)) {
             asked.stale = true;
@@ -1134,7 +1179,7 @@ pub const MemoryLight = struct {
         self.relighting.unset(row);
         self.frame_stale.set(row);
         self.dropPending(row);
-        if (changed[0] | changed[1] != 0) self.addUnsent(row, changed);
+        if (changed[0] | changed[1] != 0) self.addUnsent(row, changed, @splat(0));
         if (!held) self.domains.lightCame(row);
     }
 
