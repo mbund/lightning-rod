@@ -25,6 +25,14 @@ const light_tile = @import("terrain").lighting.tile;
 const protocols = @import("protocols");
 const assert = std.debug.assert;
 
+/// Each block's default state, which 26.3 saves by the block's name alone.
+const default_states = states: {
+    @setEvalBranchQuota(10 * game_data.registry.blocks.len);
+    var ids: [game_data.registry.blocks.len]u16 = undefined;
+    for (game_data.registry.blocks, &ids) |block, *id| id.* = @intCast(block.default_state);
+    break :states ids;
+};
+
 /// Edits, the simulation budget spawn reads from, the lighting solver, the import client's
 /// column, and room for recently imported columns.
 const chunk_configuration: chunks.Chunks.Configuration = .{ .cache_sections = 24 + 64 + 192 + 64 + 192 };
@@ -104,6 +112,8 @@ pub const Import = struct {
     registry: anvil.Registry,
     counts: Counts = .{},
     skipped: std.StringHashMap(usize),
+    /// Palette entries of block states the game data does not know, read as air.
+    unknown_states: std.atomic.Value(u64) = .init(0),
     source: Column = undefined,
     entity_ids: std.AutoHashMap(u128, void),
     player_ids: std.AutoHashMap(u128, u128),
@@ -168,7 +178,7 @@ pub const Import = struct {
             .recipes = records.Table.init(try store.openSpace(vanilla.RecipeBook.id), workspace.resources),
             .recipe_names = recipe_names,
             .recipe_identities = recipe_identities,
-            .registry = try anvil.Registry.init(allocator, game_data.registry.block_state_names),
+            .registry = try anvil.Registry.init(allocator, game_data.registry.block_state_names, &default_states),
             .skipped = std.StringHashMap(usize).init(allocator),
             .entity_ids = std.AutoHashMap(u128, void).init(allocator),
             .player_ids = std.AutoHashMap(u128, u128).init(allocator),
@@ -215,6 +225,7 @@ pub const Import = struct {
     }
 
     pub fn run(self: *Import) !void {
+        if (self.options.skip_unsupported) self.registry.unknown = &self.unknown_states;
         self.chunks.setSource(.init(&self.source, Column.read));
         const dimensions = [_]struct { name: []const u8, legacy: []const u8, modern: []const u8 }{
             .{ .name = "minecraft:overworld", .legacy = "", .modern = "dimensions/minecraft/overworld" },
@@ -229,6 +240,8 @@ pub const Import = struct {
             try self.regions(path, &world, false);
             try self.regions(path, &world, true);
         }
+        const unknown = self.unknown_states.load(.monotonic);
+        if (unknown != 0) try self.skipped.put(try self.allocator.dupe(u8, "block_state"), @intCast(unknown));
         try self.checkDimensions();
         if (self.counts.columns == 0) return error.NoTerrainFound;
         try player_import.all(self);

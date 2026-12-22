@@ -14,7 +14,8 @@ const help =
     \\The source must be offline. It is never modified.
     \\Lighting and delivery caches are baked as the server bakes them.
     \\
-    \\  --skip-unsupported  Skip unsupported entities, containers, and item components.
+    \\  --skip-unsupported  Skip unsupported entities, containers, and item components,
+    \\                      and read blocks the game data does not know as air.
     \\                      Every omission is counted in import.json.
     \\  --player UUID=NAME  Map a saved player to NAME's offline-mode UUID.
     \\                      May be repeated. Otherwise original UUIDs are preserved.

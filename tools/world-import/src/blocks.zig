@@ -34,6 +34,11 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         const section = @divFloor(key.position.y, 16);
         if (section < dimension.minimum_section or section >= dimension.minimum_section + dimension.section_count) return error.BlockEntityOutsideDimension;
         const block = try owner.reader.getBlock(world, key.position);
+        // A block the game data does not know is read as air when skipping, and its entity with it.
+        if (block == game_data.registry.block_air_default_state and owner.registry.unknown != null) {
+            try owner.unsupported("block entity", name);
+            continue;
+        }
         if (sign or hanging_sign) {
             const carried = game_data.physics.blockEntityType(block) orelse return error.BlockEntityMismatch;
             if (!std.mem.eql(u8, game_data.physics.block_entity_types[carried], if (sign) "minecraft:sign" else "minecraft:hanging_sign")) return error.BlockEntityMismatch;

@@ -38,6 +38,17 @@ fn renamed(name: []const u8) []const u8 {
 }
 
 pub fn paletteKey(allocator: std.mem.Allocator, doc: nbt.Document, entry: nbt.Node) ![]const u8 {
+    // Since 26.3 a block's default state is saved as its name alone, which the registry knows
+    // its default state by: a string in a palette of only such states, and in a list mixed with
+    // compounds, a compound holding it under the empty name, as lists of mixed tags are saved
+    // since 1.21.5.
+    var none: [0]Property = .{};
+    if (entry.tag == .string) return stateKey(allocator, renamed(try entry.string()), &none);
+    _ = try entry.expectTag(.compound);
+    if (entry.childNamed(doc.nodes, "")) |wrapped| {
+        if (entry.child_count != 1) return error.InvalidBlockName;
+        return stateKey(allocator, renamed(try wrapped.string()), &none);
+    }
     const legacy_name = entry.childNamed(doc.nodes, "Name");
     const modern_name = entry.childNamed(doc.nodes, "id");
     if (legacy_name != null and modern_name != null) return error.AmbiguousBlockName;
@@ -64,8 +75,13 @@ pub fn paletteKey(allocator: std.mem.Allocator, doc: nbt.Document, entry: nbt.No
 pub const Registry = struct {
     states: std.StringHashMap(u16),
     hash: [64]u8,
+    /// Where states of blocks the game data does not know are counted as they are read as air,
+    /// or null to refuse them. A later release's blocks are, in a world saved by it.
+    unknown: ?*std.atomic.Value(u64) = null,
 
-    pub fn init(allocator: std.mem.Allocator, names: []const []const u8) !Registry {
+    /// The states by their names, in id order, and each block's default state, which its name
+    /// alone names too.
+    pub fn init(allocator: std.mem.Allocator, names: []const []const u8, default_states: []const u16) !Registry {
         if (names.len > 65536) return error.StateIdTooLarge;
         var result: Registry = .{ .states = std.StringHashMap(u16).init(allocator), .hash = @splat(0) };
         errdefer result.deinit();
@@ -91,6 +107,23 @@ pub const Registry = struct {
             const entry = try result.states.getOrPut(key);
             if (entry.found_existing) return error.DuplicateState;
             entry.value_ptr.* = @intCast(id);
+        }
+        var none: [0]Property = .{};
+        for (default_states) |id| {
+            if (id >= names.len) return error.InvalidBlockState;
+            const name = names[id];
+            const key = try stateKey(allocator, name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len], &none);
+            const entry = result.states.getOrPut(key) catch |err| {
+                allocator.free(key);
+                return err;
+            };
+            // A block without properties has its one state by that name already.
+            if (entry.found_existing) {
+                allocator.free(key);
+                if (entry.value_ptr.* != id) return error.DuplicateState;
+                continue;
+            }
+            entry.value_ptr.* = id;
         }
         var hash: [32]u8 = undefined;
         digest.final(&hash);
@@ -234,9 +267,14 @@ pub fn section(allocator: std.mem.Allocator, registry: *const Registry, doc: nbt
     while (iterator.next()) |entry| {
         const key = try paletteKey(allocator, doc, entry);
         defer allocator.free(key);
-        palette[count] = registry.states.get(key) orelse {
-            std.log.err("unknown block state {s}", .{std.mem.sliceTo(key, 0)});
-            return error.UnknownBlockState;
+        palette[count] = registry.states.get(key) orelse unknown: {
+            const counter = registry.unknown orelse {
+                std.log.err("unknown block state {s}", .{std.mem.sliceTo(key, 0)});
+                return error.UnknownBlockState;
+            };
+            std.log.warn("skipping unknown block state {s}", .{std.mem.sliceTo(key, 0)});
+            _ = counter.fetchAdd(1, .monotonic);
+            break :unknown air;
         };
         count += 1;
     }

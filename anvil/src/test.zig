@@ -111,6 +111,56 @@ test "palette entries accept both vanilla field encodings without ambiguous alia
     try std.testing.expectError(error.AmbiguousBlockName, anvil.paletteKey(std.testing.allocator, document, document.root_node()));
 }
 
+test "palette entries saved as names alone, as 26.3 saves default states" {
+    // A palette of names only, then a mixed one, where the name is wrapped under the empty name.
+    for ([_]bool{ false, true }) |mixed| {
+        var bytes: [1024]u8 = undefined;
+        var write_frames: [8]nbt.WriteFrame = undefined;
+        var writer = nbt.Writer.init(&bytes, &write_frames);
+        try writer.beginNamedCompound("");
+        if (mixed) {
+            try writer.beginNamedList("palette", .compound, 2);
+            try writer.beginCompoundElement();
+            try writer.putString("", "minecraft:iron_chain");
+            try writer.endCompound();
+            try writer.beginCompoundElement();
+            try writer.putString("id", "minecraft:oak_log");
+            try writer.beginNamedCompound("properties");
+            try writer.putString("axis", "y");
+            try writer.endCompound();
+            try writer.endCompound();
+        } else {
+            try writer.beginNamedList("palette", .string, 2);
+            try writer.putStringElement("minecraft:iron_chain");
+            try writer.putStringElement("minecraft:stone");
+        }
+        try writer.endList();
+        try writer.endCompound();
+        var nodes: [16]nbt.Node = undefined;
+        var read_frames: [8]nbt.Frame = undefined;
+        const document = try nbt.scan_named(try writer.finish(), &nodes, &read_frames);
+        const palette = document.childNamed("palette").?;
+        var entries = palette.childIterator(document.nodes);
+        const expected = if (mixed) [_][]const u8{ "minecraft:chain\x00", "minecraft:oak_log\x00axis=y\x00" } else [_][]const u8{ "minecraft:chain\x00", "minecraft:stone\x00" };
+        for (expected) |want| {
+            const key = try anvil.paletteKey(std.testing.allocator, document, entries.next().?);
+            defer std.testing.allocator.free(key);
+            try std.testing.expectEqualStrings(want, key);
+        }
+        try std.testing.expect(entries.next() == null);
+    }
+}
+
+test "a block's name alone names its default state" {
+    const names = [_][]const u8{ "minecraft:air", "minecraft:grass_block[snowy=true]", "minecraft:grass_block[snowy=false]" };
+    var registry = try anvil.Registry.init(std.testing.allocator, &names, &.{ 0, 2 });
+    defer registry.deinit();
+    try std.testing.expectEqual(@as(?u16, 0), registry.states.get("minecraft:air\x00"));
+    try std.testing.expectEqual(@as(?u16, 2), registry.states.get("minecraft:grass_block\x00"));
+    try std.testing.expectEqual(@as(?u16, 1), registry.states.get("minecraft:grass_block\x00snowy=true\x00"));
+    try std.testing.expectError(error.InvalidBlockState, anvil.Registry.init(std.testing.allocator, &names, &.{3}));
+}
+
 test "biome palettes preserve all quart cells across padded word widths" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
