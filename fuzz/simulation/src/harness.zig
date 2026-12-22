@@ -675,7 +675,20 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
         open = false;
         return stoppedAtBound(allocator, &check, &server, deterministic.disk, tape, options.mode != .replay, writer);
     }
-    if (options.mode == .replay and !try lightSettles(&server, &events, turns.random(), tape.seed, writer)) return false;
+    if (options.mode == .replay) {
+        // A replay takes no rows, so a disk the run filled may first halt the server as light
+        // settles, when terrain writes again. It stops there as at a bound, which ends the
+        // check: light settles no further, and the replay, which ticks only the run's ticks,
+        // reaches no bound to hold to it.
+        const settled = lightSettles(&server, &events, turns.random(), tape.seed, writer) catch |err| {
+            const reason = (try boundOf(server.failure(err))).?;
+            open = false;
+            _ = server.stopAtBound(reason);
+            deterministic.disk.lift();
+            return true;
+        };
+        if (!settled) return false;
+    }
     const image = last orelse return true;
     last = null;
     open = false;
