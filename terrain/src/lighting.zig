@@ -738,11 +738,17 @@ pub const Lighting = struct {
     }
 
     fn validStored(self: *const Lighting, view: *const chunks.Light.View, clean: bool, watch: *const chunks.Watch, region: Workspace.Region) bool {
+        return clean and watch.unchanged() and self.validFrame(view, region);
+    }
+
+    /// Whether a frame is one made now of a region: under the rules and classification frames are
+    /// made under, of every section, baked whole.
+    fn validFrame(self: *const Lighting, view: *const chunks.Light.View, region: Workspace.Region) bool {
         if (self.classification) |index| {
             const metadata = view.metadata orelse return false;
             if (!std.mem.eql(u8, &metadata.identity, &index.identity)) return false;
         }
-        return clean and watch.unchanged() and view.header.minimum == region.minimum and view.header.count == region.count and
+        return view.header.minimum == region.minimum and view.header.count == region.count and
             view.header.skylight == region.skylight and view.header.coverage == (@as(u32, 1) << @intCast(region.count)) - 1 and
             bakedSelection(view, std.math.maxInt(u32)) and
             std.mem.eql(u8, &view.header.rules, &self.rules);
@@ -912,9 +918,16 @@ pub const Lighting = struct {
                 var kept: usize = 0;
                 for (tile_columns, last) |column, bytes| {
                     workspace.select(column.x, column.z);
-                    const inputs = try self.frameInputs(workspace);
+                    var inputs = try self.frameDependencies(workspace);
                     if (!inputs.clean) continue;
                     const previous = self.lastView(bytes);
+                    // The frame kept for these very blocks is the frame they make: it stays as kept.
+                    if (previous) |*view| if (std.mem.eql(u64, &view.header.revisions, &inputs.revisions) and self.validFrame(view, region)) {
+                        kept += 1;
+                        continue;
+                    };
+                    try self.frameMetadata(workspace, &inputs);
+                    if (!inputs.clean) continue;
                     assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null, if (previous) |*view| view else null));
                     const frame = try self.tile_workspace.finish();
                     if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) continue;
@@ -1094,25 +1107,38 @@ pub const Lighting = struct {
     };
 
     fn frameInputs(self: *Lighting, workspace: *const Workspace) !FrameInputs {
+        var inputs = try self.frameDependencies(workspace);
+        try self.frameMetadata(workspace, &inputs);
+        return inputs;
+    }
+
+    /// The revisions a frame of the workspace's column would be made for, and whether they are of
+    /// the blocks copied.
+    fn frameDependencies(self: *Lighting, workspace: *const Workspace) !FrameInputs {
         assert(self.deps.chunks.ownsCurrentThread() and workspace.input_ready);
         const region = workspace.pending orelse workspace.region.?;
         const at = workspace.targetColumn();
         const column: chunks.Light.Column = .{ .world = region.world, .x = at.x, .z = at.z };
         var snapshots: [1]chunks.Light.Dependencies = undefined;
         try self.deps.chunks.lightDependencies(&.{.{ .column = column, .minimum = region.minimum, .count = region.count }}, &snapshots);
-        var inputs: FrameInputs = .{ .clean = snapshots[0].clean, .revisions = snapshots[0].revisions };
-        if (self.classification) |index| {
-            var summaries: [1]chunks.classification.ColumnSummary = undefined;
-            try self.deps.chunks.summarize(&.{.{ .world = region.world, .x = at.x, .z = at.z, .minimum = region.minimum, .count = @intCast(region.count) }}, &summaries, index.properties, index.selected);
-            const codec = index.codec.?.column.?;
-            inputs.metadata_length = try codec.encode(&summaries[0], inputs.metadata[0..codec.maximum]);
-            assert(inputs.metadata_length > 0 and inputs.metadata_length <= codec.maximum);
-        }
         // An edit applied and written since the blocks were copied leaves the store clean with its
         // revisions bumped, so the frame would claim blocks it was not made from. Edits are watched
         // as they are applied, before they are written, so read after the revisions the watch sees them.
+        return .{ .clean = snapshots[0].clean and workspace.copiesCurrent(), .revisions = snapshots[0].revisions };
+    }
+
+    /// What the classification records of the workspace's column, which a frame carries.
+    fn frameMetadata(self: *Lighting, workspace: *const Workspace, inputs: *FrameInputs) !void {
+        const index = self.classification orelse return;
+        const region = workspace.pending orelse workspace.region.?;
+        const at = workspace.targetColumn();
+        var summaries: [1]chunks.classification.ColumnSummary = undefined;
+        try self.deps.chunks.summarize(&.{.{ .world = region.world, .x = at.x, .z = at.z, .minimum = region.minimum, .count = @intCast(region.count) }}, &summaries, index.properties, index.selected);
+        const codec = index.codec.?.column.?;
+        inputs.metadata_length = try codec.encode(&summaries[0], inputs.metadata[0..codec.maximum]);
+        assert(inputs.metadata_length > 0 and inputs.metadata_length <= codec.maximum);
+        // An edit applied while it was read is of other blocks than the copy.
         inputs.clean = inputs.clean and workspace.copiesCurrent();
-        return inputs;
     }
 
     /// The frames last kept for columns about to be made again, as `last_frames` holds them until
@@ -2101,9 +2127,11 @@ test "a frame made again takes the bytes of sections whose blocks are as they we
     try std.testing.expectEqual(@as(u64, 0), again.service.sections_reused);
     try again.terrain.setBlock(0, edit, glowstone);
     try prepareKept(again.service, again.terrain, dimension);
-    // The edit is in the lower section of column (1, 1): every other section of the tile is as it
-    // was. A section beside the edit is too, as the hull hides nothing in so much air.
-    try std.testing.expectEqual(@as(u64, 2 * tile * tile - 1), again.service.sections_reused);
+    // The edit is in the lower section of column (1, 1). The frames of the columns around it are
+    // made again, of the sections of which all but the edited one are as they were: a section
+    // beside the edit is too, as the hull hides nothing in so much air. The frames of the columns
+    // further are kept for their blocks as they are already, and are not made again.
+    try std.testing.expectEqual(@as(u64, 2 * 9 - 1), again.service.sections_reused);
     const once = &sides[1];
     try once.terrain.setBlock(0, edit, glowstone);
     try prepareKept(once.service, once.terrain, dimension);
