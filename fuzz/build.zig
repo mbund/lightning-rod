@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const seed = b.option(u32, "seed", "Deterministic fuzz mutation seed") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const runner = fuzzRunner(b, seed);
+    const runner = fuzzRunner(b, seed, .failures);
     const lighting = b.dependency("lighting", .{ .target = target, .optimize = optimize }).module("lighting");
     const storage = b.dependency("storage", .{ .target = target, .optimize = optimize });
     const records = b.dependency("records", .{ .target = target, .optimize = optimize });
@@ -63,7 +63,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&check_guard.step);
 }
 
-fn fuzzRunner(b: *std.Build, seed: u32) std.Build.LazyPath {
+/// What errors a test logs are, in a runner prepared for it.
+pub const Logged = enum { failures, printed };
+
+/// The deterministic fuzz runner: one thread, its mutations from `seed`. `b` is this package's.
+pub fn fuzzRunner(b: *std.Build, seed: u32, logged: Logged) std.Build.LazyPath {
     const executable = b.addExecutable(.{
         .name = "prepare-fuzz-runner",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/prepare_runner.zig"), .target = b.graph.host, .optimize = .debug }),
@@ -71,6 +75,7 @@ fn fuzzRunner(b: *std.Build, seed: u32) std.Build.LazyPath {
     const prepare = b.addRunArtifact(executable);
     prepare.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
     prepare.addArg(b.fmt("{d}", .{seed}));
+    prepare.addArg(@tagName(logged));
     const source = prepare.addOutputFileArg("test_runner.zig");
     const files = b.addWriteFiles();
     _ = files.addCopyFile(b.path("src/single_thread.zig"), "single_thread.zig");

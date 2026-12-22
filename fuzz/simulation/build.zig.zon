@@ -14,6 +14,7 @@
         .inventories = .{ .path = "../../inventories" },
         .players = .{ .path = "../../players" },
         .replication = .{ .path = "../../replication" },
+        .fuzz = .{ .path = ".." },
     },
     .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "src" },
 }

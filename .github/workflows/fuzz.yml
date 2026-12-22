@@ -61,3 +61,53 @@ jobs:
       - name: A few seeds of every package's fuzzer, crashing and recovering
         working-directory: fuzz/simulation
         run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build fuzzers -Dsuite-seeds=1-2 -Dsuite-mode=crash -Dsuite-ticks=100 -Dsuite-optimize=ReleaseSafe
+
+  coverage:
+    name: Fuzz (${{ matrix.name }} coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: registry
+            directory: fuzz/simulation
+          - name: explosions
+            directory: vanilla/blocks/fuzz
+          - name: inventories
+            directory: vanilla/containers/fuzz
+          - name: columns
+            directory: vanilla/world/fuzz
+          - name: players
+            directory: vanilla/player/fuzz
+          - name: animals
+            directory: vanilla/mobs/fuzz
+    env:
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/dependencies
+        with:
+          registries: 'true'
+      - name: Warm ReleaseSafe fuzzer
+        working-directory: ${{ matrix.directory }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe -Dverify coverage --fuzz=1
+          test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Fuzz for 15 minutes
+        working-directory: ${{ matrix.directory }}
+        run: |
+          status=0
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed=0 --release=safe -Dverify coverage --fuzz || status=$?
+          printf 'Fuzzer exit status: %s (124 means the 15-minute budget elapsed)\n' "$status"
+          test "$status" -eq 124
+          test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Preserve fuzz failure input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-coverage-crash
+          path: .zig-cache/f/crash
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

@@ -40,21 +40,26 @@ pub const Options = struct {
     ticks: usize = 1000,
 };
 
-/// Where a seed's events come from: its own generator, or bytes a coverage guided fuzzer chose,
-/// zero once they run out.
+/// Where a seed's events come from: its own generator, or bytes a coverage guided fuzzer chose.
+/// Once they run out, the generator given, or zeros.
 pub const Bytes = struct {
     bytes: []const u8,
+    /// Bytes drawn so far, past the end included.
     at: usize = 0,
+    /// What comes after the bytes: zeros alone would never end a draw that rejects them, as
+    /// `uintLessThan` does.
+    rest: ?std.Random.DefaultPrng = null,
 
     pub fn random(self: *Bytes) std.Random {
         return .init(self, fill);
     }
 
     fn fill(self: *Bytes, output: []u8) void {
-        for (output) |*byte| {
-            byte.* = if (self.at < self.bytes.len) self.bytes[self.at] else 0;
-            self.at += 1;
-        }
+        const left = self.bytes[@min(self.at, self.bytes.len)..];
+        const taken = @min(left.len, output.len);
+        @memcpy(output[0..taken], left[0..taken]);
+        if (self.rest) |*rest| rest.fill(output[taken..]) else @memset(output[taken..], 0);
+        self.at += output.len;
     }
 };
 
@@ -86,13 +91,37 @@ pub fn runDrawn(allocator: std.mem.Allocator, io: std.Io, options: Options, expl
     return fuzzSeed(allocator, io, options, explorers, seed, swarm, generator.random(), writer);
 }
 
-/// One run of bytes a coverage guided fuzzer chose, short, crashing after every tick.
+/// Ticks of events a coverage guided input runs: a short run, so the fuzzer tries many.
+pub const bytes_ticks = 20;
+/// The bytes a coverage guided input holds, past the 1,100 to 1,500 a run of the registry explorer
+/// draws (measured 2026-12-21). A run draws past them from its seed.
+pub const input_bytes = 4096;
+/// The modes a coverage guided input draws from. A sweep crashes after each of its ticks, 21
+/// checks, 7 to 39 s an input in ReleaseSafe against 1 to 4 s for the others: crash mode reaches
+/// the same checks at chosen ticks.
+const bytes_modes = [_]Mode{ .replay, .crash, .power };
+
+/// One run of bytes a coverage guided fuzzer chose, short: its seed, mode and draw from the first
+/// bytes, the events from the rest, and from the seed once they run out. Every check of the mode,
+/// as a seed's run has them, a bound reached a stop. Whether every run agreed with the one it
+/// follows.
 pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, explorers: []const Explorer, writer: *std.Io.Writer) !bool {
+    if (!entities.verify) {
+        try writer.writeAll("the fuzzer checks every still path against its full tick: build with -Dverify or in Debug\n");
+        return error.SimulationUnchecked;
+    }
     var source: Bytes = .{ .bytes = bytes };
-    const options: Options = .{ .mode = .sweep, .ticks = 20 };
-    // The draw from its first bytes, the events from the rest.
-    const swarm: Swarm = .draw(source.random(), options.ticks);
-    return fuzzSeed(allocator, io, options, explorers, 0, &swarm, source.random(), writer);
+    const random = source.random();
+    // The seed every stream drawn apart from the events comes from: the turns between ticks, the
+    // ticks crashed after, the disk's own randomness, the starts after a crash.
+    const seed = random.int(u64);
+    source.rest = .init(seed);
+    const options: Options = .{ .mode = bytes_modes[random.uintLessThan(usize, bytes_modes.len)], .ticks = bytes_ticks };
+    const swarm: Swarm = .draw(random, options.ticks);
+    const agreed = try fuzzSeed(allocator, io, options, explorers, seed, &swarm, random, writer);
+    try writer.print("fuzz bytes: {d} drawn, {d} in the input\n", .{ source.at, bytes.len });
+    try writer.flush();
+    return agreed;
 }
 
 /// The scene: one player at home in terrain streamed around it, a second coming and going. How far

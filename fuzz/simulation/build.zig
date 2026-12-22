@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const protocols_build = @import("protocols");
+const fuzz_package = @import("fuzz");
 
 pub const Options = struct {
     /// The fuzzer's name: its program is NAME-fuzzer.
@@ -83,9 +84,18 @@ pub fn addFuzzer(b: *std.Build, options: Options) void {
     program(b, library.builder, options.name, options.explorer);
 }
 
-/// The program, and its steps: fuzz runs the seeds asked for, as often as asked.
+/// The program, and its steps: fuzz runs the seeds asked for, as often as asked, or one input of
+/// the coverage guided target from its file. Coverage runs that target: under `--fuzz -j1` inputs
+/// Zig's fuzzer chooses, without it the target's corpus.
 fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.Build.LazyPath) void {
     const fuzz = library.modules.get("simulation_fuzz").?;
+    const runtime = library.named_lazy_paths.get("runtime").?;
+    const package = b.createModule(.{
+        .root_source_file = explorer,
+        .target = fuzz.resolved_target,
+        .optimize = fuzz.optimize,
+        .imports = &.{.{ .name = "simulation_fuzz", .module = fuzz }},
+    });
     const executable = b.addExecutable(.{
         .name = b.fmt("{s}-fuzzer", .{name}),
         .root_module = b.createModule(.{
@@ -94,28 +104,50 @@ fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.B
             .optimize = fuzz.optimize,
             .imports = &.{
                 .{ .name = "simulation_fuzz", .module = fuzz },
-                .{ .name = "explorer", .module = b.createModule(.{
-                    .root_source_file = explorer,
-                    .target = fuzz.resolved_target,
-                    .optimize = fuzz.optimize,
-                    .imports = &.{.{ .name = "simulation_fuzz", .module = fuzz }},
-                }) },
+                .{ .name = "explorer", .module = package },
             },
         }),
     });
-    executable.root_module.addObjectFile(library.named_lazy_paths.get("runtime").?);
+    executable.root_module.addObjectFile(runtime);
     b.installArtifact(executable);
     const seeds = b.option([]const u8, "seeds", "Seeds the fuzz step runs, as first-last") orelse "1-4";
     const mode = b.option([]const u8, "mode", "replay: the straight run replayed from its start, crash: crashed after chosen ticks, sweep: after every tick of a short run, power: power cut at chosen I/O operations on a simulated disk") orelse "crash";
     const ticks = b.option([]const u8, "ticks", "Ticks of events after the warm ticks") orelse "200";
+    const bytes = b.option([]const u8, "bytes", "A file of one coverage guided input the fuzz step runs in place of the seeds, as .zig-cache/f/crash keeps a failed one");
     const run = b.addRunArtifact(executable);
-    run.addArgs(&.{ b.fmt("--seeds={s}", .{seeds}), b.fmt("--mode={s}", .{mode}), b.fmt("--ticks={s}", .{ticks}) });
+    if (bytes) |path| {
+        run.addPrefixedFileArg("--bytes=", .{ .cwd_relative = path });
+    } else run.addArgs(&.{ b.fmt("--seeds={s}", .{seeds}), b.fmt("--mode={s}", .{mode}), b.fmt("--ticks={s}", .{ticks}) });
     run.has_side_effects = true;
     b.step("fuzz", "Run the fuzzer's seeds, every run held to the straight one").dependOn(&run.step);
+    const mutation_seed = b.option(u32, "mutation-seed", "The seed of the coverage guided fuzzer's mutations") orelse 0;
+    const tests = b.addTest(.{
+        .name = b.fmt("{s}-coverage", .{name}),
+        // The native Debug backend does not emit the coverage tables required by fuzzing.
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = library.path("src/coverage.zig"),
+            .target = fuzz.resolved_target,
+            .optimize = fuzz.optimize,
+            .imports = &.{
+                .{ .name = "simulation_fuzz", .module = fuzz },
+                .{ .name = "explorer", .module = package },
+            },
+        }),
+        .filters = &.{"coverage guided"},
+        // One thread, as the harness runs, and what the simulation logs judged by the harness.
+        .test_runner = .{ .path = fuzz_package.fuzzRunner(library.dependency("fuzz", .{}).builder, mutation_seed, .printed), .mode = .server },
+    });
+    tests.root_module.addObjectFile(runtime);
+    const coverage = b.addRunArtifact(tests);
+    // Fuzz discovery needs the test results even when the corpus already passed.
+    coverage.has_side_effects = true;
+    b.step("coverage", "Run the coverage guided target on its corpus, or with --fuzz -j1 on inputs Zig's fuzzer chooses").dependOn(&coverage.step);
 }
 
 /// Every fuzzer of the repository, found by its fuzzer.zon, each run one after another through
-/// its own build with the seeds, mode and ticks given here.
+/// its own build with the seeds, mode and ticks given here, and each coverage guided target on its
+/// corpus.
 fn suite(b: *std.Build) void {
     const step = b.step("fuzzers", "Run every package's fuzzer, one after another");
     const root = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.root.joinString(b.allocator, "../..") catch @panic("OOM"), b.allocator) catch @panic("repository root");
@@ -140,16 +172,25 @@ fn suite(b: *std.Build) void {
         }
     }.less);
     var arguments: std.ArrayList([]const u8) = .empty;
+    var optimize: []const []const u8 = &.{};
     for ([_][]const u8{ "seeds", "mode", "ticks", "optimize" }) |name| {
         const value = b.option([]const u8, b.fmt("suite-{s}", .{name}), b.fmt("The {s} each fuzzer of the suite runs with", .{name})) orelse continue;
-        arguments.append(b.allocator, b.fmt("-D{s}={s}", .{ name, value })) catch @panic("OOM");
+        const argument = b.fmt("-D{s}={s}", .{ name, value });
+        arguments.append(b.allocator, argument) catch @panic("OOM");
+        if (std.mem.eql(u8, name, "optimize")) optimize = b.allocator.dupe([]const u8, &.{argument}) catch @panic("OOM");
     }
+    chain(b, found.items, step, "fuzz", arguments.items);
+    chain(b, found.items, b.step("coverages", "Run every package's coverage guided target on its corpus, one after another"), "coverage", optimize);
+}
+
+/// A step of every fuzzer's own build, one after another, each with every check.
+fn chain(b: *std.Build, paths: []const []const u8, step: *std.Build.Step, name: []const u8, arguments: []const []const u8) void {
     var previous: ?*std.Build.Step = null;
-    for (found.items) |path| {
-        const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "fuzz", "-Dverify" });
-        run.setName(b.fmt("fuzz {s}", .{path}));
+    for (paths) |path| {
+        const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", name, "-Dverify" });
+        run.setName(b.fmt("{s} {s}", .{ name, path }));
         run.setCwd(.{ .cwd_relative = path });
-        run.addArgs(arguments.items);
+        run.addArgs(arguments);
         run.has_side_effects = true;
         if (previous) |before| run.step.dependOn(before);
         previous = &run.step;
