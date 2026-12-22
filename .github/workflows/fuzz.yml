@@ -11,13 +11,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [storage, records, chunks, lighting]
+        target: [storage, records, chunks, lighting, occlusion]
     env:
       TARGET: ${{ matrix.target }}
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/dependencies
+        with:
+          registries: ${{ matrix.target == 'occlusion' && 'true' || 'false' }}
       - name: Check Debug fuzzer
         working-directory: fuzz
         run: |

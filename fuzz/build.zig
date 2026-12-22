@@ -54,6 +54,19 @@ pub fn build(b: *std.Build) void {
         b.step(name, b.fmt("Fuzz {s} with --fuzz -j1", .{name})).dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
+    // The occlusion geometry's fuzz test lives with the package's own tests, which read its
+    // private state.
+    const occlusion = b.addTest(.{
+        .name = "occlusion-fuzz",
+        .use_llvm = true,
+        .root_module = b.dependency("occlusion", .{ .target = target, .optimize = optimize }).module("occlusion"),
+        .filters = &.{"fuzz"},
+        .test_runner = .{ .path = runner, .mode = .server },
+    });
+    const run_occlusion = b.addRunArtifact(occlusion);
+    run_occlusion.has_side_effects = true;
+    b.step("occlusion", "Fuzz occlusion with --fuzz -j1").dependOn(&run_occlusion.step);
+    test_step.dependOn(&run_occlusion.step);
     const guard = b.addExecutable(.{
         .name = "fuzz-thread-guard",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/thread_guard_test.zig"), .target = target, .optimize = optimize }),

@@ -9,6 +9,7 @@
         .records = .{ .path = "../records" },
         .chunks = .{ .path = "../chunks" },
         .system = .{ .path = "../system" },
+        .occlusion = .{ .path = "../occlusion" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

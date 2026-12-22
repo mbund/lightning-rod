@@ -421,6 +421,251 @@ test "a whole section made mixed while forgotten is learned again after its colu
     try std.testing.expect(tile.open & 1 == 0 and tile.closed & 1 == 0 and tile.sections[0] != no_section);
 }
 
+/// What the geometry fuzz test's sections hold: one of these, in each of six columns of eight.
+const FuzzKind = enum(u8) {
+    air,
+    stone,
+    /// All air, in blocks the geometry reads one by one.
+    open_blocks,
+    /// One stone block in air.
+    block,
+    /// Stone below, air above.
+    floor,
+
+    const count = 5;
+    const stone_state = game_data.registry.block_stone_default_state;
+    const open_states: [4096]u16 = @splat(0);
+    const block_states: [4096]u16 = states: {
+        var states: [4096]u16 = @splat(0);
+        states[0] = stone_state;
+        break :states states;
+    };
+    const floor_states: [4096]u16 = states: {
+        var states: [4096]u16 = @splat(0);
+        @memset(states[0..2048], stone_state);
+        break :states states;
+    };
+
+    fn view(self: FuzzKind) section_views.Section.View {
+        return switch (self) {
+            .air => .{ .uniform = 0 },
+            .stone => .{ .uniform = stone_state },
+            .open_blocks => .{ .dense = &open_states },
+            .block => .{ .dense = &block_states },
+            .floor => .{ .dense = &floor_states },
+        };
+    }
+};
+
+/// What a kind is, worked out on its own: its properties in common, its occluders and topology.
+const FuzzTruth = struct {
+    common: [FuzzKind.count]u8,
+    solid: [FuzzKind.count][64]u64,
+    topology: [FuzzKind.count]disclosure.Topology,
+    prefixes: [FuzzKind.count][visibility.Section.prefix_bytes]u8,
+
+    fn init(properties: []const u8) !FuzzTruth {
+        var self: FuzzTruth = undefined;
+        for (0..FuzzKind.count) |index| {
+            const kind: FuzzKind = @enumFromInt(index);
+            var common: u8 = 0xff;
+            var solid: [64]u64 = @splat(0);
+            for (0..4096) |block| {
+                const state = kind.view().get(@intCast(block));
+                common &= properties[state];
+                if (properties[state] & occluder_property != 0) solid[block / 64] |= @as(u64, 1) << @intCast(block % 64);
+            }
+            self.common[index] = common;
+            self.solid[index] = solid;
+            self.prefixes[index] = @splat(0);
+            if (common & occluder_property != 0) {
+                self.topology[index] = .closed;
+            } else if (common & open_property != 0) {
+                self.topology[index] = .open;
+            } else {
+                var prepared: [visibility.Section.prepared_bytes]u8 = undefined;
+                const known: chunks.encoding.Classification.Known = .{ .common = common, .property = occluder_property, .selected = solid };
+                _ = try prepareSection(&known, &prepared);
+                self.prefixes[index] = prepared[0..visibility.Section.prefix_bytes].*;
+                self.topology[index] = try visibility.Section.prefixTopology(&self.prefixes[index]);
+            }
+        }
+        return self;
+    }
+};
+
+const FuzzBlocks = struct {
+    const columns = 6;
+    const sections = 8;
+    kinds: [columns][sections]FuzzKind = @splat(@splat(.air)),
+
+    fn column(index: usize) Column {
+        return .{ .world = 0, .x = @intCast(index % 3), .z = @intCast(index / 3), .minimum = 0 };
+    }
+
+    fn views(self: *const FuzzBlocks, index: usize) [sections]section_views.Section {
+        var result: [sections]section_views.Section = undefined;
+        for (&result, self.kinds[index]) |*section_, kind| section_.* = .{ .stamp = .{}, .view = kind.view() };
+        return result;
+    }
+
+    /// The column's summary as the chunk store makes it from its blocks, of the sections in `known`.
+    fn summary(self: *const FuzzBlocks, truth: *const FuzzTruth, index: usize, known: u32) chunks.classification.ColumnSummary {
+        var result: chunks.classification.ColumnSummary = .{ .known = known, .prefix_bytes = prepared_codec.prefix_bytes };
+        for (self.kinds[index], 0..) |kind, offset| {
+            const bit = @as(u32, 1) << @intCast(offset);
+            if (known & bit == 0) continue;
+            result.common[offset] = truth.common[@intFromEnum(kind)];
+            if (truth.common[@intFromEnum(kind)] & (open_property | occluder_property) != 0) continue;
+            result.prefixed |= bit;
+            result.prefixes[offset][0..visibility.Section.prefix_bytes].* = truth.prefixes[@intFromEnum(kind)];
+        }
+        return result;
+    }
+};
+
+/// What holds of every tile and summary after any call: its masks agree with one another, a
+/// section held mixed has its own entry in the mixed pool, and what it knows is what the blocks are.
+fn checkFuzzWorld(world: *World, blocks: *const FuzzBlocks, truth: *const FuzzTruth) !void {
+    const all: u32 = (1 << FuzzBlocks.sections) - 1;
+    var held: usize = 0;
+    var entries: usize = 0;
+    for (world.tiles, 0..) |*tile, slot| {
+        try std.testing.expectEqual(slot, tile.index);
+        const column = tile.column orelse continue;
+        held += 1;
+        try std.testing.expectEqual(slot, world.lookup.get(column).?);
+        const index: usize = @intCast(column.z * 3 + column.x);
+        for ([_]u32{ tile.known, tile.classified, tile.initialized, tile.topology_known, tile.open, tile.closed, tile.air, tile.stone }) |mask| try std.testing.expect(mask & ~all == 0);
+        try std.testing.expect(tile.known & ~tile.initialized == 0);
+        try std.testing.expect(tile.known & ~tile.classified == 0);
+        try std.testing.expect(tile.known & ~tile.topology_known == 0);
+        try std.testing.expect(tile.open & tile.closed == 0);
+        try std.testing.expect((tile.open | tile.closed) & ~tile.initialized == 0);
+        try std.testing.expect(tile.air & ~tile.open == 0 and tile.stone & ~tile.closed == 0);
+        for (0..FuzzBlocks.sections) |offset| {
+            const bit = @as(u32, 1) << @intCast(offset);
+            const entry = tile.sections[offset];
+            const mixed = tile.initialized & bit != 0 and (tile.open | tile.closed) & bit == 0;
+            try std.testing.expectEqual(mixed, entry != no_section);
+            if (entry != no_section) {
+                entries += 1;
+                try std.testing.expect(world.mixed[entry].tile.? == slot and world.mixed[entry].offset == offset);
+            }
+            const kind = @intFromEnum(blocks.kinds[index][offset]);
+            if (tile.topology_known & bit != 0) try std.testing.expectEqual(truth.topology[kind], tile.topology.get(offset));
+            if (tile.known & bit == 0) continue;
+            try std.testing.expectEqual(truth.common[kind] & open_property != 0, tile.open & bit != 0);
+            try std.testing.expectEqual(truth.common[kind] & occluder_property != 0, tile.closed & bit != 0);
+            try std.testing.expectEqual(truth.common[kind] & air_property != 0, tile.air & bit != 0);
+            try std.testing.expectEqual(truth.common[kind] & stone_property != 0, tile.stone & bit != 0);
+            try std.testing.expectEqualSlices(u64, &truth.solid[kind], &world.sectionPointer(tile, offset).solid);
+        }
+    }
+    try std.testing.expectEqual(held, world.lookup.count());
+    try std.testing.expectEqual(entries, world.mixed_used);
+    try std.testing.expect(world.mixed_used <= world.mixed.len);
+    var listed: usize = 0;
+    var cursor = world.oldest_mixed;
+    var previous: ?usize = null;
+    while (cursor) |entry| : (cursor = world.mixed[entry].next) {
+        try std.testing.expect(world.mixed[entry].tile != null and world.mixed[entry].previous == previous);
+        listed += 1;
+        previous = entry;
+    }
+    try std.testing.expectEqual(previous, world.newest_mixed);
+    try std.testing.expectEqual(entries, listed);
+    for (world.summaries.keys(), world.summaries.values()) |column, slot| {
+        const value = &world.summary_values[slot];
+        const index: usize = @intCast(column.z * 3 + column.x);
+        try std.testing.expect(value.open & value.closed == 0 and value.air & ~value.open == 0 and value.stone & ~value.closed == 0);
+        for (0..FuzzBlocks.sections) |offset| {
+            const bit = @as(u32, 1) << @intCast(offset);
+            const kind = @intFromEnum(blocks.kinds[index][offset]);
+            if (value.topology_known & bit != 0) try std.testing.expectEqual(truth.topology[kind], value.topology.get(offset));
+            if (value.open & bit != 0) try std.testing.expect(truth.common[kind] & open_property != 0);
+            if (value.closed & bit != 0) try std.testing.expect(truth.common[kind] & occluder_property != 0);
+        }
+    }
+}
+
+/// Learns, edits and forgets sections of a few columns in any order, as streaming does, with
+/// fewer tiles, summaries and mixed sections than the columns hold, so each is reclaimed.
+fn fuzzGeometry(_: void, smith: *std.testing.Smith) !void {
+    var input: [256]u8 = undefined;
+    smith.bytesWithHash(&input, 1);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var world = try World.init(arena.allocator(), .{ .columns = 4, .views = 1, .radius = 0, .mixed_sections = 27, .summary_columns = 4 });
+    const truth = try FuzzTruth.init(world.properties);
+    var blocks: FuzzBlocks = .{};
+    var at: usize = 0;
+    while (at + 4 <= input.len) : (at += 4) {
+        const operation = input[at];
+        const index = input[at + 1] % FuzzBlocks.columns;
+        const offset = input[at + 2] % FuzzBlocks.sections;
+        const argument = input[at + 3];
+        const column = FuzzBlocks.column(index);
+        switch (operation % 8) {
+            0, 7 => world.learnSection(column, FuzzBlocks.sections, offset, blocks.kinds[index][offset].view()),
+            1 => {
+                const kind: FuzzKind = @enumFromInt(argument % FuzzKind.count);
+                const before = blocks.kinds[index][offset];
+                blocks.kinds[index][offset] = kind;
+                // Streaming tells the geometry only of edits that change what occludes.
+                if (std.mem.eql(u64, &truth.solid[@intFromEnum(before)], &truth.solid[@intFromEnum(kind)]) and
+                    truth.common[@intFromEnum(before)] == truth.common[@intFromEnum(kind)]) continue;
+                const low: [3]i32 = .{ column.x * 16, @as(i32, offset) * 16, column.z * 16 };
+                const relearned = argument & 0x80 != 0;
+                world.changed(0, 0, .{ .minimum = low, .maximum = .{ low[0] + 16, low[1] + 16, low[2] + 16 } }, relearned);
+                if (relearned) {
+                    if (world.holds(column)) world.learnSection(column, FuzzBlocks.sections, offset, kind.view());
+                    world.settleChanges();
+                }
+            },
+            2 => world.invalidate(),
+            3 => {
+                const summary_ = blocks.summary(&truth, index, (1 << FuzzBlocks.sections) - 1);
+                var bytes: [column_metadata_bytes]u8 = undefined;
+                _ = try prepareColumn(&summary_, &bytes);
+                try std.testing.expect(try world.learnPreparedColumn(column, FuzzBlocks.sections, &bytes));
+            },
+            4 => {
+                const summary_ = blocks.summary(&truth, index, argument);
+                const key: chunks.classification.Column = .{ .world = 0, .x = column.x, .z = column.z, .minimum = 0, .count = FuzzBlocks.sections };
+                _ = try world.learnColumnTopology(&.{key}, &.{summary_});
+            },
+            5 => world.learnConstants(column, &blocks.views(index)),
+            6 => world.learn(column, &blocks.views(index)),
+            else => unreachable,
+        }
+        try checkFuzzWorld(&world, &blocks, &truth);
+    }
+}
+
+test "fuzz section visibility geometry against the blocks it learns" {
+    var corpus: [4][256]u8 = undefined;
+    for (&corpus, 0..) |*input, seed| {
+        var random = std.Random.DefaultPrng.init(seed);
+        random.random().bytes(input);
+    }
+    // A whole section edited to mixed and forgotten, then its column's metadata: the bench crash.
+    const forgotten_mixed = [256]u8{
+        24,  247, 49,  24,  230, 3,   247, 216, 60,  146, 131, 183, 116, 208, 85,  205, 249, 9,   231, 39,  105, 75,  166, 65,
+        59,  183, 25,  9,   12,  2,   117, 104, 215, 53,  102, 60,  141, 26,  187, 233, 64,  126, 47,  250, 114, 106, 25,  113,
+        60,  246, 119, 151, 141, 131, 123, 12,  76,  101, 82,  121, 246, 30,  153, 174, 44,  7,   23,  199, 90,  9,   236, 105,
+        181, 71,  146, 215, 234, 212, 93,  166, 130, 13,  138, 138, 93,  71,  137, 217, 164, 110, 218, 56,  152, 126, 34,  205,
+        251, 88,  207, 38,  26,  82,  175, 134, 223, 81,  63,  233, 102, 113, 201, 64,  150, 110, 142, 77,  161, 58,  97,  216,
+        152, 166, 227, 131, 112, 125, 131, 19,  41,  42,  23,  40,  219, 53,  25,  126, 255, 56,  143, 219, 248, 186, 130, 30,
+        3,   110, 132, 232, 158, 199, 218, 6,   33,  114, 195, 239, 217, 234, 43,  192, 8,   208, 127, 50,  50,  33,  218, 0,
+        157, 151, 216, 41,  106, 216, 235, 99,  218, 186, 70,  174, 163, 171, 155, 27,  118, 152, 77,  141, 221, 244, 217, 168,
+        76,  165, 16,  73,  249, 74,  107, 164, 112, 205, 230, 94,  208, 219, 117, 55,  121, 245, 40,  89,  167, 165, 207, 253,
+        237, 11,  47,  254, 115, 144, 16,  178, 221, 249, 199, 93,  141, 234, 202, 112, 56,  77,  134, 229, 103, 196, 78,  50,
+        225, 87,  9,   197, 125, 20,  87,  246, 179, 116, 107, 241, 109, 182, 216, 23,
+    };
+    try std.testing.fuzz({}, fuzzGeometry, .{ .corpus = &.{ &corpus[0], &corpus[1], &corpus[2], &corpus[3], &forgotten_mixed } });
+}
+
 test "a column known in part learns from stored summaries only what it did not know" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
