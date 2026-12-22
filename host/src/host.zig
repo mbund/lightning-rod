@@ -8,6 +8,10 @@ pub const Startup = timing.Startup;
 pub const Shutdown = @import("shutdown.zig").Shutdown;
 pub const Signals = @import("signals.zig").Signals;
 
+test {
+    _ = timing;
+}
+
 pub fn elapsedMs(io: std.Io, started: i96) u64 {
     return @intCast(@divTrunc(std.Io.Clock.now(.awake, io).nanoseconds - started, std.time.ns_per_ms));
 }

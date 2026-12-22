@@ -211,7 +211,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
     defer signals.restore();
     memory.seal();
     std.log.info("event=server_ready simulations={d}", .{worlds.len});
-    var deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+    var schedule: host.timing.Schedule = .init(std.Io.Clock.now(.awake, init.io).nanoseconds);
     while (!shutdown.requested()) {
         if (comptime execution.single_threaded) try network.poll() else try network.check();
         for (worlds, 0..) |world, index| {
@@ -224,9 +224,9 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
             try exporters[index].poll(init.io);
         }
         try network_exporter.poll(init.io);
-        deadline = host.timing.nextTick(deadline, std.Io.Clock.now(.awake, init.io).nanoseconds);
+        const start = schedule.next(std.Io.Clock.now(.awake, init.io).nanoseconds).start;
         if (comptime execution.single_threaded) {
-            while (std.Io.Clock.now(.awake, init.io).nanoseconds < deadline) {
+            while (std.Io.Clock.now(.awake, init.io).nanoseconds < start) {
                 var progressed = false;
                 for (&terrain) |*item| {
                     if (!item.chunks.ready().isSet()) continue;
@@ -238,6 +238,6 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
                 if (!progressed) break;
             }
         }
-        try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }, init.io);
+        try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = start } } }, init.io);
     }
 }

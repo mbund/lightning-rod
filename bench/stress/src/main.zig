@@ -299,7 +299,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     var moving: usize = 0;
     var waiting: usize = 0;
     var joined: usize = 0;
-    var deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+    var schedule: host.timing.Schedule = .init(std.Io.Clock.now(.awake, init.io).nanoseconds);
     var missing_sum: usize = 0;
     var complete_ticks: usize = 0;
     var peak_scratch: usize = 0;
@@ -438,8 +438,8 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
         }
         try simulation.poll();
         if (process.exporter) |*exporter| try exporter.poll(init.io);
-        deadline = host.timing.nextTick(deadline, std.Io.Clock.now(.awake, init.io).nanoseconds);
-        try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }, init.io);
+        const start = schedule.next(std.Io.Clock.now(.awake, init.io).nanoseconds).start;
+        try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = start } } }, init.io);
     }
     var os_memory: [8192]u8 = undefined;
     const rollup = try std.Io.Dir.cwd().readFile(init.io, "/proc/self/smaps_rollup", &os_memory);

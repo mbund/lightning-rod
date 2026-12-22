@@ -43,7 +43,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             try network.start();
             defer network.stop();
             try process.ready();
-            var deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+            var schedule: host.timing.Schedule = .init(std.Io.Clock.now(.awake, init.io).nanoseconds);
             while (!process.interrupted.requested()) {
                 try network.poll();
                 try terrain.poll();
@@ -85,7 +85,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                     if (process.exporter) |*value| try value.restart(init.io);
                     request.result = .rolled_back;
                     request.elapsed_ms = host.elapsedMs(init.io, request.started_ns);
-                    deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+                    schedule.restart(std.Io.Clock.now(.awake, init.io).nanoseconds);
                     continue;
                 }
                 _ = try process.store.pollMaintenance(process.store.maintenanceBudget());
@@ -100,16 +100,16 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                         try terrain.poll();
                         try network.poll();
                     }
-                    deadline = moment;
+                    schedule.restart(moment);
                     continue;
                 }
-                deadline = host.timing.nextTick(deadline, moment);
-                while (terrain.chunks.ready().isSet() and std.Io.Clock.now(.awake, init.io).nanoseconds < deadline) {
+                const start = schedule.next(moment).start;
+                while (terrain.chunks.ready().isSet() and std.Io.Clock.now(.awake, init.io).nanoseconds < start) {
                     terrain.chunks.ready().reset();
                     try terrain.poll();
                     try network.poll();
                 }
-                if (!process.interrupted.requested()) try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }, init.io);
+                if (!process.interrupted.requested()) try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = start } } }, init.io);
             }
         }
     };

@@ -131,7 +131,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             try network.start();
             defer network.stop();
             try process.ready();
-            var deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+            var schedule: host.timing.Schedule = .init(std.Io.Clock.now(.awake, init.io).nanoseconds);
             while (!process.interrupted.requested()) {
                 try network.check();
                 try background.check();
@@ -185,7 +185,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                     if (process.exporter) |*value| try value.restart(init.io);
                     request.result = .rolled_back;
                     request.elapsed_ms = host.elapsedMs(init.io, request.started_ns);
-                    deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
+                    schedule.restart(std.Io.Clock.now(.awake, init.io).nanoseconds);
                     continue;
                 }
                 try simulation.poll();
@@ -194,11 +194,11 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 // A sprint starts the next tick at once, after the network and background work
                 // had their turn, as vanilla's does between its ticks.
                 if (simulation.sprinting()) {
-                    deadline = moment;
+                    schedule.restart(moment);
                     continue;
                 }
-                deadline = host.timing.nextTick(deadline, moment);
-                if (!process.interrupted.requested()) try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }, init.io);
+                const start = schedule.next(moment).start;
+                if (!process.interrupted.requested()) try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = start } } }, init.io);
             }
             // A clean stop: the terrain thread makes the light the tick had in memory into frames,
             // so a start after it solves none, then the threads stop and the simulation's stop
