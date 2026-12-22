@@ -396,6 +396,31 @@ test "prepared column metadata equals section prefixes and rejects malformed mas
     try std.testing.expect(!bounded.has_induced_failure);
 }
 
+test "a whole section made mixed while forgotten is learned again after its column's metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var world = try World.init(arena.allocator(), .{ .columns = 1, .views = 1, .radius = 0, .summary_columns = 4 });
+    const key: Column = .{ .world = 0, .x = 0, .z = 0, .minimum = 0 };
+    world.learnSection(key, 2, 0, .{ .uniform = 0 });
+    world.learnSection(key, 2, 1, .{ .uniform = 0 });
+    // A block placed in the air of the lower section forgets it until its blocks are read again.
+    world.changed(0, 0, .{ .minimum = .{ 0, 0, 0 }, .maximum = .{ 1, 1, 1 } }, false);
+    // The column's metadata, made after the edit, says it is mixed, with the paths of open air.
+    var input: chunks.classification.ColumnSummary = .{ .known = 3, .prefixed = 1, .prefix_bytes = prepared_codec.prefix_bytes };
+    std.mem.writeInt(u40, input.prefixes[0][0..visibility.Section.prefix_bytes], disclosure.Topology.open.paths, .little);
+    input.common[1] = open_property | air_property;
+    var bytes: [column_metadata_bytes]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, try prepareColumn(&input, &bytes));
+    try std.testing.expect(try world.learnPreparedColumn(key, 2, &bytes));
+    try std.testing.expect(!world.known(.{ .world = 0, .x = 0, .z = 0, .y = 0 }, 0, 2));
+    var states: [4096]u16 = @splat(0);
+    states[0] = game_data.registry.block_stone_default_state;
+    world.learnSection(key, 2, 0, .{ .dense = &states });
+    try std.testing.expect(world.known(.{ .world = 0, .x = 0, .z = 0, .y = 0 }, 0, 2));
+    const tile = &world.tiles[world.lookup.get(key).?];
+    try std.testing.expect(tile.open & 1 == 0 and tile.closed & 1 == 0 and tile.sections[0] != no_section);
+}
+
 test "a column known in part learns from stored summaries only what it did not know" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1058,6 +1083,11 @@ pub const World = struct {
                 const index = tile.sections[@ctz(pending)];
                 if (index != no_section) self.releaseMixed(index);
             }
+            // A section held whole that the column now has mixed, as after an edit forgot it,
+            // keeps no blocks of its own to compare against: it is learned again from its blocks.
+            const unshaped = (tile.open | tile.closed) & ~uniform;
+            tile.known &= ~unshaped;
+            tile.initialized &= ~unshaped;
             self.restored += @popCount(all & ~tile.topology_known);
             tile.topology = value.topology;
             tile.topology_known = all;
@@ -1066,6 +1096,8 @@ pub const World = struct {
             tile.initialized |= uniform;
             tile.open = open;
             tile.closed = closed;
+            var mixed = tile.initialized & ~uniform;
+            while (mixed != 0) : (mixed &= mixed - 1) assert(tile.sections[@ctz(mixed)] != no_section);
             tile.air = air;
             tile.stone = stone;
             self.remember(tile);
