@@ -724,6 +724,7 @@ pub const Streaming = struct {
     classifications: []chunks.encoding.Classification,
     column_summaries: []chunks.classification.ColumnSummary,
     column_prefixes: [chunks.classification.column_batch_max][chunks.Light.prefix_bytes + 32 + section_visibility_world.prepared_codec.column.?.maximum]u8 = undefined,
+    turned_down: TurnedDown = .{},
     classification_requests: []chunks.Chunks.ClassificationRequest,
     prepared_classifications: []chunks.classification.Prepared,
     geometry_revision: u64 = 0,
@@ -1461,6 +1462,31 @@ pub const Streaming = struct {
     /// A read of the flood that learned nothing: the flood by the count of those started, the tile
     /// it named, and the tiles kept and generation's completions before it read.
     const Stall = struct { started: u64, world: u32, at: Position, kept: u64, generated: u64 };
+
+    /// The columns whose light prefix the flood's last read turned down: the flood by the count of
+    /// those started, and the tiles kept before it read. A prefix is turned down for want of a frame
+    /// kept for its blocks as they are, which only a frame kept ends, and every frame kept counts in
+    /// `tiles_kept`. So a read of the same flood with none kept since reads the others alone, and a
+    /// flood each generated section wakes does not read its whole batch's prefixes again each time.
+    const TurnedDown = struct {
+        started: u64 = 0,
+        kept: u64 = 0,
+        count: usize = 0,
+        columns: [chunks.classification.column_batch_max]chunks.classification.Column = undefined,
+
+        fn add(self: *TurnedDown, column: chunks.classification.Column) void {
+            assert(self.count < self.columns.len);
+            self.columns[self.count] = column;
+            self.count += 1;
+        }
+
+        /// Looked for first where the same batch read again has it.
+        fn contains(self: *const TurnedDown, column: chunks.classification.Column, index: usize) bool {
+            if (index < self.count and std.meta.eql(self.columns[index], column)) return true;
+            for (self.columns[0..self.count]) |turned| if (std.meta.eql(turned, column)) return true;
+            return false;
+        }
+    };
 
     /// Whether the stalled flood still waits, skipping its reads. It reads again once its blocks
     /// change, which outdates it, a frame is kept anywhere, a section it found not ready finishes
@@ -3700,26 +3726,48 @@ pub const Streaming = struct {
         var unresolved_count: usize = 0;
         var learned = false;
         if (self.deps.lighting.classification != null) {
+            // Counted before the read, as a prefix turned down stays so until a frame is kept.
+            const kept = self.deps.lighting.tiles_kept.load(.acquire);
+            const memo = &self.turned_down;
+            const again = memo.started == self.geometry.started and memo.kept == kept;
             var requests: [chunks.classification.column_batch_max]chunks.Light.PrefixRequest = undefined;
             var snapshots: [chunks.classification.column_batch_max]chunks.Light.PrefixSnapshot = undefined;
-            for (columns, self.column_prefixes[0..columns.len], requests[0..columns.len]) |column, *buffer, *request| request.* = .{ .column = .{ .world = column.world, .x = column.x, .z = column.z }, .minimum = column.minimum, .count = column.count, .destination = buffer };
-            try self.deps.chunks.lightPrefixes(requests[0..columns.len], snapshots[0..columns.len]);
-            for (columns, snapshots[0..columns.len], self.column_prefixes[0..columns.len]) |column, snapshot, *buffer| {
-                const accepted = prepared: {
-                    if (!snapshot.clean) break :prepared false;
-                    const length = snapshot.length orelse break :prepared false;
+            var read: [chunks.classification.column_batch_max]bool = undefined;
+            var read_count: usize = 0;
+            for (columns, read[0..columns.len], 0..) |column, *reading, index| {
+                reading.* = !again or !memo.contains(column, index);
+                if (!reading.*) continue;
+                requests[read_count] = .{ .column = .{ .world = column.world, .x = column.x, .z = column.z }, .minimum = column.minimum, .count = column.count, .destination = &self.column_prefixes[read_count] };
+                read_count += 1;
+            }
+            if (read_count != 0) try self.deps.chunks.lightPrefixes(requests[0..read_count], snapshots[0..read_count]);
+            // The memo is read above only, so this read's columns take its place as they are judged.
+            memo.* = .{ .started = self.geometry.started, .kept = kept };
+            var next: usize = 0;
+            for (columns, read[0..columns.len]) |column, reading| {
+                const Outcome = enum { learned, declined, turned_down };
+                const outcome: Outcome = outcome: {
+                    if (!reading) break :outcome .turned_down;
+                    const snapshot = snapshots[next];
+                    const buffer = &self.column_prefixes[next];
+                    next += 1;
+                    if (!snapshot.clean) break :outcome .turned_down;
+                    const length = snapshot.length orelse break :outcome .turned_down;
                     const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
-                    if (prefix.minimum != column.minimum or prefix.count != column.count or !std.mem.eql(u8, &prefix.rules, &self.deps.lighting.rules)) break :prepared false;
-                    const metadata = prefix.metadata orelse break :prepared false;
-                    if (!std.mem.eql(u8, &metadata.identity, &self.classification.identity)) break :prepared false;
-                    break :prepared try self.geometry.learnPreparedColumn(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count, metadata.bytes);
+                    if (prefix.minimum != column.minimum or prefix.count != column.count or !std.mem.eql(u8, &prefix.rules, &self.deps.lighting.rules)) break :outcome .turned_down;
+                    const metadata = prefix.metadata orelse break :outcome .turned_down;
+                    if (!std.mem.eql(u8, &metadata.identity, &self.classification.identity)) break :outcome .turned_down;
+                    const accepted = try self.geometry.learnPreparedColumn(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count, metadata.bytes);
+                    break :outcome if (accepted) .learned else .declined;
                 };
-                learned = learned or accepted;
-                if (!accepted) {
+                if (outcome == .turned_down) memo.add(column);
+                learned = learned or outcome == .learned;
+                if (outcome != .learned) {
                     unresolved[unresolved_count] = column;
                     unresolved_count += 1;
                 }
             }
+            assert(next == read_count);
         } else {
             @memcpy(unresolved[0..columns.len], columns);
             unresolved_count = columns.len;
