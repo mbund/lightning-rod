@@ -86,7 +86,7 @@ const Probe = struct {
     fn message(self: *Probe, handle: sessions.Handle, text: []const u8) !e2e.Control.Result {
         if (!std.mem.eql(u8, text, "terrain_ready")) return .unhandled;
         const player = &self.deps.players.records[handle.index];
-        if (player.handle == null or !std.meta.eql(player.handle.?, handle) or player.stage != .ready) return error.ReloadPlayerNotReady;
+        if (player.handle == null or !std.meta.eql(player.handle.?, handle)) return error.ReloadUnknownSender;
         const name = player.name[0..player.name_len];
         const index: u1 = if (std.mem.eql(u8, name, player_names[0])) 0 else if (std.mem.eql(u8, name, player_names[1])) 1 else return error.UnexpectedReloadPlayer;
         if (self.ready & (@as(u2, 1) << index) != 0 or self.telling[index] != null) return error.DuplicateReloadReadiness;
@@ -101,6 +101,10 @@ const Probe = struct {
             const pending = waiting.* orelse continue;
             const player = &self.deps.players.records[pending.handle.index];
             if (player.handle == null or !std.meta.eql(player.handle.?, pending.handle)) return error.ReloadLostPlayer;
+            // A client tells once it stands where it was sent. The server may not hold it ready yet:
+            // a confirm that came after the teleport was sent again is ignored, and the next one
+            // is awaited. Its terrain is judged once the server holds it ready.
+            if (player.stage != .ready) continue;
             if (!self.terrainSent(pending.handle, player)) {
                 if (pending.ticks == 20) return error.ReloadTerrainIncomplete;
                 waiting.* = .{ .handle = pending.handle, .ticks = pending.ticks + 1 };
