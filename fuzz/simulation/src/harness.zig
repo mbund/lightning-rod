@@ -1273,10 +1273,11 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
         server.stopKeeper() catch |err| break :stop err;
         break :stop {};
     };
-    // A disk that fills as it stops halts it, as in a tick: it is let go as a crash would leave
-    // it, its cuts are of a stop that never finished, and no stop anchors the last tick.
+    // A disk that fills as it stops halts it, as in a tick, and a kernel that dies as it stops
+    // stops it with an I/O error: it is let go as a crash would leave it, its cuts are of a stop
+    // that never finished, and no stop anchors the last tick.
     stopped catch |err| {
-        server.haltedStopping(err);
+        if (!deterministic.disk.failed) server.haltedStopping(err);
         deterministic.disk.hook = null;
         cuts.server = null;
         while (cuts.pop()) |cut| cut.disk.release();
