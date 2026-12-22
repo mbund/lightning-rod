@@ -53,8 +53,14 @@ pub const JoinLeaveMessages = struct {
 
                 if (player.announced) {
                     const message = std.fmt.bufPrint(&text, "{s} left the game", .{player.name[0..player.name_len]}) catch unreachable;
-                    if (!self.deps.chat.broadcastTo(.{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1)) }, message))
-                        std.log.warn("event=join_leave_message_dropped player={s}", .{player.name[0..player.name_len]});
+                    const audience: lightning_rod.system.bit_sets.Selection = .{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1)) };
+                    // With the queue full, what it holds goes now to make room: the player is gone,
+                    // so this cannot wait for a later tick the way a join does.
+                    if (!self.deps.chat.broadcastTo(audience, message)) {
+                        try self.deps.chat.flush();
+                        const queued = self.deps.chat.broadcastTo(audience, message);
+                        std.debug.assert(queued);
+                    }
                 }
                 player.* = .{};
             },
