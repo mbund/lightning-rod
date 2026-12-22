@@ -758,7 +758,13 @@ pub const Tnt = struct {
         for (self.ids()) |entity| {
             const row = self.primed.ref(self.primed.slotOf(entity).?).get();
             var hasher = std.hash.Wyhash.init(entity);
-            inline for (.{ "fuse", "owner", "power" }) |name| hasher.update(std.mem.asBytes(&@field(row.tnt, name)));
+            // The owner by value and whether there is one: a null optional's payload is undefined,
+            // whatever the memory last held.
+            hasher.update(std.mem.asBytes(&row.tnt.fuse));
+            const owner: u128 = row.tnt.owner orelse 0;
+            hasher.update(&.{@intFromBool(row.tnt.owner != null)});
+            hasher.update(std.mem.asBytes(&owner));
+            hasher.update(std.mem.asBytes(&row.tnt.power));
             hasher.update(std.mem.asBytes(&row.body.on_ground));
             inline for (.{ "fall_distance", "stuck", "fire_ticks", "touching_water" }) |name| hasher.update(std.mem.asBytes(&@field(row.entity, name)));
             hasher.update(std.mem.asBytes(&row.body.removed));
