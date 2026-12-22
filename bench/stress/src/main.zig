@@ -533,8 +533,10 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
     var lighting_states: usize = 0;
     inline for (.{lighting.tiles}) |workspace| {
         lighting_states += std.mem.sliceAsBytes(workspace.states).len;
-        inline for (.{ "materials", "rows", "blocks", "links", "sources", "cursors" }) |field|
+        inline for (.{ "materials", "rows", "blocks", "sources", "cursors" }) |field|
             lighting_engines += std.mem.sliceAsBytes(@field(workspace.engine, field)).len;
+        // Links are reserved room, all of it counted.
+        lighting_engines += std.mem.sliceAsBytes(workspace.engine.links.room).len;
     }
     try output.writeAll("\nReservation breakdown                         bytes       MiB\n");
     const rows = .{
