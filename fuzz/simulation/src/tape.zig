@@ -166,11 +166,13 @@ pub const Tape = struct {
         try self.rows.append(self.allocator, hashes);
     }
 
-    /// The tick's rows, if the keeper has them, when a run ended in it: a bound or a failed disk
-    /// may have come after its commit.
+    /// The tick's rows, if its commit reached the keeper, when a run ended in it: a bound or a
+    /// failed disk may have come after its commit. The keeper takes what it was handed first, as
+    /// the stop that lets the server go would: a full disk elsewhere leaves the log its commit.
     pub fn keepRowsIfCommitted(self: *Tape, keeper: *Keeper, tick: u64) !void {
         if (self.rows.items.len + 1 != tick) return;
-        if (keeper.audited(&self.audits).tick < tick) return;
+        if (keeper.tick.load(.acquire) < tick) return;
+        while (keeper.audited(&self.audits).tick < tick) if (!keeper.step(std.math.maxInt(usize))) return;
         try self.keepRows(keeper, tick);
     }
 
