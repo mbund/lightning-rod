@@ -114,3 +114,11 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+      - name: Count fuzz inputs
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ matrix.directory }}
+        run: |
+          # The timeout ends the fuzzer before Zig's report: one more input prints the runs the
+          # cache holds, the warm build's and the 15 minutes' together.
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build -j1 --seed=0 --release=safe -Dverify coverage --fuzz=1 2>&1 | grep -E '^(Runs|Unique runs|Coverage):'
