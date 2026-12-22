@@ -648,13 +648,16 @@ pub const Explosions = struct {
         // Each block goes with all its reactions before the next: those who follow the world's
         // blocks hear of them together.
         blocks.hold();
-        errdefer blocks.release() catch {};
-        for (positions) |position| {
-            const state = (try blocks.read(1, request.world, .{position}))[0];
-            if (self.air[state]) continue;
-            if (!self.keeps_drops[state]) collected = try self.drop(request, position, state, by_player, collected);
-            try blocks.set(request.world, &.{.{ .position = position, .state = self.air_state }}, .{});
-            if (self.exploded[state]) |exploded| try exploded.run(exploded.context, request.world, position, state, request.owner);
+        {
+            // Released once: a failure after the release, its own or the drops', is not another.
+            errdefer blocks.release() catch {};
+            for (positions) |position| {
+                const state = (try blocks.read(1, request.world, .{position}))[0];
+                if (self.air[state]) continue;
+                if (!self.keeps_drops[state]) collected = try self.drop(request, position, state, by_player, collected);
+                try blocks.set(request.world, &.{.{ .position = position, .state = self.air_state }}, .{});
+                if (self.exploded[state]) |exploded| try exploded.run(exploded.context, request.world, position, state, request.owner);
+            }
         }
         try blocks.release();
         try self.deps.loot.pop(request.world, self.collected[0..collected]);
