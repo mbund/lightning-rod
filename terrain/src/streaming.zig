@@ -6,6 +6,7 @@ const SpatialIndex = @import("players").player_spatial.Grid(64);
 const metrics = @import("metrics");
 const std = @import("std");
 const section_views = @import("lighting").section_views;
+const Light = @import("lighting").patch.Light;
 /// Columns a side of the storage tiles views are prepared by.
 const warm_tile = section_views.tile;
 const wire_1_21_5 = @import("wire_1_21_5");
@@ -245,6 +246,86 @@ pub const Streaming = struct {
         }
     };
 
+    /// Of the sections around a patched column, the faces that pass light into the section beside
+    /// them: a face with a cell lit 2 or more, in either layer, lights the cell across it. A client
+    /// holds a hidden section as air lit 0, which passes none, so where a hidden section's face
+    /// feeds a changed one the client's own relight of that one goes wrong. A face of opaque blocks
+    /// holds 0 unless they glow, and a face lit 1 passes 0: either is as the stand-in has it.
+    const Feeds = struct {
+        /// Light sections of the column whose top face feeds the section above.
+        up: u32 = 0,
+        /// Light sections of the column whose bottom face feeds the section below.
+        down: u32 = 0,
+        /// Light sections of the columns west, east, north and south of it whose face toward it
+        /// feeds it.
+        sides: [4]u32 = @splat(0),
+
+        const Face = enum { top, bottom, east, west, south, north };
+        /// The neighbours in `sides`, and the face of each toward the column.
+        const offsets = [4][2]i32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } };
+        const toward = [4]Face{ .east, .west, .south, .north };
+
+        /// Whether a face of a light section has a cell lit 2 or more. Cells lie in YZX order,
+        /// two to a byte, the even one low.
+        fn lit(light: Light, face: Face) bool {
+            const bytes = switch (light) {
+                .uniform => |level| return level >= 2,
+                .dense => |levels| levels,
+            };
+            switch (face) {
+                .top, .bottom => {
+                    const start: usize = if (face == .top) 15 * 128 else 0;
+                    for (bytes[start..][0..128]) |byte| if (byte & 0xee != 0) return true;
+                },
+                .south, .north => {
+                    const offset: usize = if (face == .south) 120 else 0;
+                    for (0..16) |y| for (bytes[y * 128 + offset ..][0..8]) |byte| if (byte & 0xee != 0) return true;
+                },
+                .east, .west => {
+                    // x 15 is the high cell of the last byte of a row, x 0 the low cell of its first.
+                    const offset: usize, const mask: u8 = if (face == .east) .{ 7, 0xe0 } else .{ 0, 0x0e };
+                    for (0..16 * 16) |row| if (bytes[row * 8 + offset] & mask != 0) return true;
+                },
+            }
+            return false;
+        }
+
+        /// What feeds the changed sections of a column, from its light and its neighbours'. A
+        /// neighbour whose light is not in memory feeds every changed section, as nothing says
+        /// it does not.
+        fn of(changed: [2]u32, count: usize, light: *const memory_light.Sections, neighbours: [4]?*const memory_light.Sections) Feeds {
+            const all = (@as(u32, 1) << @intCast(count)) - 1;
+            const touched = (changed[0] | changed[1]) & all;
+            var feeds: Feeds = .{};
+            // Below a changed section, the top face. Above one, the bottom face. One that changed
+            // too may have fed it before, which a client never saw go.
+            feeds.up = touched & (touched >> 1);
+            feeds.down = touched & (touched << 1);
+            var below = (touched >> 1) & ~touched & all;
+            while (below != 0) : (below &= below - 1) {
+                const section = @ctz(below);
+                if (lit(light.light[0][section], .top) or lit(light.light[1][section], .top)) feeds.up |= @as(u32, 1) << @intCast(section);
+            }
+            var above = (touched << 1) & ~touched & all;
+            while (above != 0) : (above &= above - 1) {
+                const section = @ctz(above);
+                if (lit(light.light[0][section], .bottom) or lit(light.light[1][section], .bottom)) feeds.down |= @as(u32, 1) << @intCast(section);
+            }
+            for (&feeds.sides, neighbours, toward) |*side, neighbour, face| {
+                const beside = neighbour orelse {
+                    side.* = touched;
+                    continue;
+                };
+                var bits = touched;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const section = @ctz(bits);
+                    if (lit(beside.light[0][section], face) or lit(beside.light[1][section], face)) side.* |= @as(u32, 1) << @intCast(section);
+                }
+            }
+            return feeds;
+        }
+    };
+
     /// Light sections a patch changed in one column, with the light they now hold.
     const LightDelta = struct {
         world: u32,
@@ -255,6 +336,8 @@ pub const Streaming = struct {
         dense: [2]u32,
         /// The level of a uniform section, or the index of its buffer in the mail.
         slots: [2][memory_light.sections_max]u16,
+        /// What feeds the changed sections from beside them.
+        feeds: Feeds,
     };
 
     /// Patched light on its way from the simulation thread to the players who hold the
@@ -318,7 +401,7 @@ pub const Streaming = struct {
         }
 
         /// Copies the changed sections of one column in. False without room.
-        fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const memory_light.Sections) bool {
+        fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const memory_light.Sections, feeds: Feeds) bool {
             assert(sections[0] | sections[1] != 0);
             if (self.count == self.deltas.len) return false;
             var needed: usize = 0;
@@ -328,7 +411,7 @@ pub const Streaming = struct {
             }
             if (self.bytes.len - self.used < needed) return false;
             const delta = &self.deltas[self.count];
-            delta.* = .{ .world = world, .at = at, .sections = sections, .dense = .{ 0, 0 }, .slots = undefined };
+            delta.* = .{ .world = world, .at = at, .sections = sections, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
             for (0..2) |layer| {
                 var bits = sections[layer];
                 while (bits != 0) : (bits &= bits - 1) {
@@ -2576,6 +2659,15 @@ pub const Streaming = struct {
         const at: Position = .{ .x = x, .z = z };
         // The sections are copied only when somebody is near enough to be sent them.
         const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
+        const feeds: Feeds = if (near) feeds: {
+            const dimension = (self.deps.worlds.get(world) orelse break :feeds .{}).dimension;
+            var beside: [4]memory_light.Sections = undefined;
+            var neighbours: [4]?*const memory_light.Sections = undefined;
+            for (&beside, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
+                neighbour.* = if (self.deps.lighting.storedLight(world, at.x + offset[0], at.z + offset[1], held)) held else null;
+            }
+            break :feeds .of(sections, dimension.sectionCount() + 2, &light, neighbours);
+        } else .{};
         const published = self.published;
         published.mutex.lockUncancelable(self.native_io);
         defer published.mutex.unlock(self.native_io);
@@ -2583,7 +2675,7 @@ pub const Streaming = struct {
             published.light_mail.lose(world, at);
             return true;
         }
-        if (!published.light_mail.add(world, at, sections, &light)) {
+        if (!published.light_mail.add(world, at, sections, &light, feeds)) {
             // An empty mail has room for any column, so no column waits forever.
             assert(published.light_mail.count != 0);
             self.light_edit_counts.waited.add(1);
@@ -2677,7 +2769,7 @@ pub const Streaming = struct {
             // already waited on an older change needs more than these sections.
             var holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
             while (holders.next()) |index| {
-                if (!self.owesLight(index, at, delta.sections)) {
+                if (!self.owesLight(index, at, delta.sections, &delta.feeds)) {
                     self.light_fresh[index] = false;
                     self.light_edit_counts.relit_by_client.add(1);
                     continue;
@@ -2761,45 +2853,69 @@ pub const Streaming = struct {
 
     /// Whether a holder's client is owed a column's changed light. Vanilla sends it only where the
     /// column is on the border of what a player holds (ChunkMap.isChunkOnTrackedBorder): a client
-    /// relights the rest itself from the block changes it is sent. A section hidden from the player
-    /// beside a changed one is a stand-in it cannot relight from, so then it is owed too.
-    fn owesLight(self: *const Streaming, index: usize, at: Position, changed: [2]u32) bool {
+    /// relights the rest itself from the block changes it is sent. A client holds a section hidden
+    /// from its player as air lit 0, so it relights a changed section beside one wrongly only where
+    /// the hidden section's face feeds it (`Feeds`): then it is owed too. Without `feeds`, which
+    /// sections changed and what feeds them is not known, so any hidden section in the column or
+    /// one beside it owes it.
+    fn owesLight(self: *const Streaming, index: usize, at: Position, changed: [2]u32, feeds: ?*const Feeds) bool {
         const stream = self.streams[index];
         for (0..9) |offset| {
             if (offset == 4) continue;
             const neighbour: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
             if (!chunk_horizon.contains(self.streamRadius(index), stream.center, neighbour) or !self.hasSent(index, neighbour)) return true;
         }
-        // Light section i lies over block section i - 1, and reaches a section to either side.
-        const sections = (changed[0] | changed[1]) >> 1;
-        const near = (sections | sections << 1 | sections >> 1) & ((@as(u32, 1) << @intCast(stream.section_count)) - 1);
-        for (0..9) |offset| {
-            const column: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
-            if (self.occludedMask(index, column) & near != 0) return true;
+        // Light section i lies over block section i - 1, and those beyond the world are never hidden.
+        const world_sections = (@as(u32, 1) << @intCast(stream.section_count)) - 1;
+        const hidden = (self.occludedMask(index, at) & world_sections) << 1;
+        const known = feeds orelse {
+            if (hidden != 0) return true;
+            for (Feeds.offsets) |offset| {
+                if (self.occludedMask(index, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) & world_sections != 0) return true;
+            }
+            return false;
+        };
+        // The changed sections the client holds, relit from what lies beside them.
+        const shown = (changed[0] | changed[1]) & ~hidden;
+        if (shown & ((hidden & known.down) >> 1) != 0) return true;
+        if (shown & ((hidden & known.up) << 1) != 0) return true;
+        for (Feeds.offsets, known.sides) |offset, side| {
+            const beside = (self.occludedMask(index, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) & world_sections) << 1;
+            if (shown & beside & side != 0) return true;
         }
         return false;
     }
 
-    /// Owes every holder of a column the mail lost all of its light, from a solve. Runs
-    /// once the deltas of the mail are dealt with, so that no older delta follows it.
+    /// Owes every holder of a column the mail lost all of its light, from a solve, where it is owed
+    /// (`owesLight`). Runs once the deltas of the mail are dealt with, so that no older delta
+    /// follows it.
     fn markLostLight(self: *Streaming) bool {
         const mail = self.light_mail;
         assert(mail.next == mail.count);
         var marked = false;
         if (mail.lost_all) {
-            // Nobody knows which columns changed, so every column anybody was sent is owed.
-            for (self.sent, 0..) |bits, word| {
-                if (bits == 0) continue;
-                self.light_pending.bits[word] |= bits;
-                self.light_pending.words.insert(word);
-                marked = true;
+            // Nobody knows which columns changed, so every column anybody was sent may have.
+            for (self.views, 0..) |view, index| {
+                if (view.handle == null) continue;
+                for (index * self.grid.words..(index + 1) * self.grid.words) |word| {
+                    var bits = self.sent[word];
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const at = self.sentPosition(index, (word % self.grid.words) * 64 + @ctz(bits)) orelse continue;
+                        if (!self.owesLight(index, at, @splat(std.math.maxInt(u32)), null)) {
+                            self.light_edit_counts.relit_by_client.add(1);
+                            continue;
+                        }
+                        self.light_pending.mark(.{ .word = word, .mask = bits & -%bits });
+                        marked = true;
+                    }
+                }
             }
         } else {
             for (mail.lost[0..mail.lost_count]) |column| {
                 var holders = self.visibleObservers(self.views, column.world, column.at.x, column.at.z);
                 while (holders.next()) |index| {
                     // Which sections changed is not known: any of them may have.
-                    if (!self.owesLight(index, column.at, @splat(std.math.maxInt(u32)))) {
+                    if (!self.owesLight(index, column.at, @splat(std.math.maxInt(u32)), null)) {
                         self.light_edit_counts.relit_by_client.add(1);
                         continue;
                     }
@@ -2812,6 +2928,21 @@ pub const Streaming = struct {
         mail.lost_count = 0;
         mail.lost_all = false;
         return marked;
+    }
+
+    /// The column a bit of a player's sent grid stands for, as its stream is centred now, or null
+    /// past the grid's side.
+    fn sentPosition(self: *const Streaming, index: usize, bit: usize) ?Position {
+        const side: i32 = @intCast(self.grid.width);
+        if (bit >= @as(usize, @intCast(side * side))) return null;
+        const stream = self.streams[index];
+        const radius = self.deliveryRadius();
+        const left = stream.center.x - radius;
+        const top = stream.center.z - radius;
+        return .{
+            .x = left + @mod(@as(i32, @intCast(bit % @as(usize, @intCast(side)))) - @mod(left, side), side),
+            .z = top + @mod(@as(i32, @intCast(bit / @as(usize, @intCast(side)))) - @mod(top, side), side),
+        };
     }
 
     pub fn pollLight(self: *Streaming) !bool {
@@ -2860,18 +2991,12 @@ pub const Streaming = struct {
             }
             looked |= bits & -%bits;
             const bit = (word % self.grid.words) * 64 + @ctz(bits);
-            const side: i32 = @intCast(self.grid.width);
-            const radius = self.deliveryRadius();
-            const left = stream.center.x - radius;
-            const top = stream.center.z - radius;
-            const at: Position = .{
-                .x = left + @mod(@as(i32, @intCast(bit % @as(usize, @intCast(side)))) - @mod(left, side), side),
-                .z = top + @mod(@as(i32, @intCast(bit / @as(usize, @intCast(side)))) - @mod(top, side), side),
-            };
-            if (bit >= @as(usize, @intCast(side * side)) or !self.visibleView(index, view, view.world, at.x, at.z)) {
+            const position = self.sentPosition(index, bit);
+            if (position == null or !self.visibleView(index, view, view.world, position.?.x, position.?.z)) {
                 self.light_pending.bits[word] &= ~(@as(u64, 1) << @intCast(bit % 64));
                 continue;
             }
+            const at = position.?;
             const slot = self.sentIndex(index, at);
             if (!self.visibilityReady(index, at)) continue;
             var duplicate = false;
@@ -3287,7 +3412,7 @@ pub const Streaming = struct {
         return index * self.grid.columns + self.grid.at(at);
     }
 
-    fn occludedMask(self: *const Streaming, index: usize, at: Position) u32 {
+    pub fn occludedMask(self: *const Streaming, index: usize, at: Position) u32 {
         return if (self.hasSent(index, at)) self.occluded[self.columnIndex(index, at)] else std.math.maxInt(u32);
     }
 
@@ -4413,11 +4538,11 @@ test "light mail carries each patched section as it was and refuses what it has 
     light.light[0][2] = .{ .dense = &dense[0] };
     light.light[0][5] = .{ .uniform = 7 };
     light.light[1][2] = .{ .dense = &dense[1] };
-    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b100 }, &light));
+    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b100 }, &light, .{}));
     // The mail holds its own copy. What the store does next cannot change it.
     @memset(&dense[0], 0xee);
     light.light[1][0] = .{ .dense = &dense[2] };
-    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0, 0b1 }, &light));
+    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0, 0b1 }, &light, .{}));
     try std.testing.expect(!mail.empty());
     try std.testing.expectEqual(@as(usize, 3), mail.used);
 
@@ -4438,19 +4563,61 @@ test "light mail carries each patched section as it was and refuses what it has 
     };
     const all = (@as(u32, 1) << memory_light.sections_max) - 1;
     var taken: usize = 0;
-    while (mail.add(0, .{ .x = @intCast(taken), .z = 0 }, .{ all, all }, &everything)) taken += 1;
+    while (mail.add(0, .{ .x = @intCast(taken), .z = 0 }, .{ all, all }, &everything, .{})) taken += 1;
     try std.testing.expect(taken >= 1);
     try std.testing.expectEqual(@as(usize, 2 + taken), mail.count);
     try std.testing.expectEqual(@as(usize, 3 + taken * 2 * memory_light.sections_max), mail.used);
     // Uniform sections need none, so they still fit until the list of columns is full.
-    try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light));
-    while (mail.add(0, .{ .x = 0, .z = 2 }, .{ 0b100000, 0 }, &light)) {}
+    try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light, .{}));
+    while (mail.add(0, .{ .x = 0, .z = 2 }, .{ 0b100000, 0 }, &light, .{})) {}
     try std.testing.expectEqual(mail.deltas.len, mail.count);
 
     mail.next = mail.count;
     try std.testing.expect(mail.empty());
     mail.clear();
     try std.testing.expectEqual(@as(usize, 0), mail.used);
+}
+
+test "a face feeds the section across it where a cell of it holds light 2 or more" {
+    var bytes: [memory_light.section_bytes]u8 = undefined;
+    const faces = [_]Streaming.Feeds.Face{ .top, .bottom, .east, .west, .south, .north };
+    // One cell on each face, lit 2 in the even or odd half of its byte, the rest lit 1: only the
+    // face it lies on feeds.
+    const cells = [_][3]usize{ .{ 5, 15, 9 }, .{ 6, 0, 3 }, .{ 15, 7, 2 }, .{ 0, 11, 14 }, .{ 4, 3, 15 }, .{ 9, 12, 0 } };
+    for (cells) |cell| {
+        @memset(&bytes, 0x11);
+        const index = cell[1] * 256 + cell[2] * 16 + cell[0];
+        bytes[index / 2] = if (index % 2 == 0) 0x12 else 0x21;
+        for (faces) |other| {
+            const on = switch (other) {
+                .top => cell[1] == 15,
+                .bottom => cell[1] == 0,
+                .east => cell[0] == 15,
+                .west => cell[0] == 0,
+                .south => cell[2] == 15,
+                .north => cell[2] == 0,
+            };
+            try std.testing.expectEqual(on, Streaming.Feeds.lit(.{ .dense = &bytes }, other));
+        }
+    }
+    try std.testing.expect(!Streaming.Feeds.lit(.{ .uniform = 1 }, .top));
+    try std.testing.expect(Streaming.Feeds.lit(.{ .uniform = 2 }, .north));
+
+    // A column with sections 2 and 3 changed, a lit section 1 under them and a dark section 4
+    // over them, a lit neighbour to the west and one whose light is not in memory to the south.
+    var light: memory_light.Sections = undefined;
+    for (&light.light) |*layer| for (layer) |*section| {
+        section.* = .{ .uniform = 0 };
+    };
+    light.light[1][1] = .{ .uniform = 15 };
+    var west = light;
+    west.light[0][3] = .{ .uniform = 14 };
+    const dark = light;
+    const feeds: Streaming.Feeds = .of(.{ 0b1000, 0b100 }, 6, &light, .{ &west, &dark, &dark, null });
+    // Section 2 feeds 3 and 3 feeds 2, as both changed and may have fed each other before.
+    try std.testing.expectEqual(@as(u32, 0b0110), feeds.up);
+    try std.testing.expectEqual(@as(u32, 0b1000), feeds.down);
+    try std.testing.expectEqual([4]u32{ 0b1000, 0, 0, 0b1100 }, feeds.sides);
 }
 
 test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {

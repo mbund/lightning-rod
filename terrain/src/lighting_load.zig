@@ -53,8 +53,20 @@ pub const Scene = struct {
     noisy: bool = false,
     /// Section 4 of every column is stone round a coal ore at its middle, which the hull hides.
     buried: bool = false,
+    /// A column whose section 3 is stone round a glowstone at the middle of its top, under a pocket
+    /// of air in section 4's floor capped with stone: a lit cave nobody sees into, whose glow lights
+    /// the pocket across the face it shares with section 4.
+    cave: ?[2]i32 = null,
 
     pub const buried_ore: usize = 8 * 256 + 8 * 16 + 8;
+    /// The glowstone at the top of the cave, and the pocket over it in section 4's floor.
+    pub const cave_glow: usize = 15 * 256 + 8 * 16 + 8;
+    pub const cave_pocket: usize = 8 * 16 + 8;
+
+    fn inCave(self: *const @This(), section: chunks.Section) bool {
+        const cave = self.cave orelse return false;
+        return section.x == cave[0] and section.z == cave[1];
+    }
 
     pub fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
         for (batch.requests) |*request| {
@@ -81,12 +93,30 @@ pub const Scene = struct {
                 request.result = chunks.encoding.maximum_decoded_bytes;
                 continue;
             }
+            if (self.inCave(request.section) and request.section.y == 3) {
+                blocks[0] = 1;
+                for (0..4096) |local| {
+                    const value: u16 = if (local == cave_glow) @intCast(game_data.registry.block_glowstone_default_state) else @intCast(game_data.registry.block_stone_default_state);
+                    std.mem.writeInt(u16, blocks[1 + local * 2 ..][0..2], value, .little);
+                }
+                request.result = chunks.encoding.maximum_decoded_bytes;
+                continue;
+            }
             if (self.empty or request.section.y != 4) {
                 request.result = chunks.encoding.biome_header_bytes + chunks.uniform(0, blocks);
                 continue;
             }
             blocks[0] = 1;
-            for (0..4096) |local| std.mem.writeInt(u16, blocks[1 + local * 2 ..][0..2], state(request.section, local), .little);
+            const cave = self.inCave(request.section);
+            for (0..4096) |local| {
+                const value: u16 = if (cave and local == cave_pocket)
+                    0
+                else if (cave and local == cave_pocket + 256)
+                    @intCast(game_data.registry.block_stone_default_state)
+                else
+                    state(request.section, local);
+                std.mem.writeInt(u16, blocks[1 + local * 2 ..][0..2], value, .little);
+            }
             request.result = chunks.encoding.maximum_decoded_bytes;
         }
     }
@@ -247,8 +277,12 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     defer deterministic.deinit();
     const io = deterministic.io();
     const count = 2;
-    const radius = 2;
+    const radius = 3;
     const window = 2 * radius + 1;
+    // Within both views, not on their border, and past the columns around the players, whose
+    // sections are never hidden: there the section under the floor is hidden.
+    const cave = [2]i32{ 2, 0 };
+    const dark = [2]i32{ -2, 1 };
     const path = "edited-light";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -280,7 +314,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     try players.initIndexes(allocator);
     try players.rebuildIndexes();
     const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + 144, .cache_groups = 8 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = resources });
-    var source: Scene = .{};
+    var source: Scene = .{ .cave = cave };
     terrain.setSource(chunks.Source.init(&source, Scene.read));
     const light_rules = try test_blocks.vanilla(allocator);
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
@@ -288,7 +322,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     digests.* = .{};
     const inputs = try idleInputs(allocator);
     const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .digests = digests, .inputs = inputs });
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);
     const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
@@ -312,6 +346,13 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         fn border(x: i32, z: i32) bool {
             return @abs(x) == radius or @abs(z) == radius;
         }
+
+        /// The column whose hidden cave feeds the section over it: its clients hold the cave as air
+        /// lit 0 and cannot relight what its glow reaches. Every other column within the border
+        /// has a hidden section too, the dark one under its floor, which feeds nothing.
+        fn fed(x: i32, z: i32) bool {
+            return x == cave[0] and z == cave[1];
+        }
     };
 
     // Deliver the whole horizon to both players before any edit.
@@ -333,6 +374,13 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         if (delivered and !streaming.pending) break;
     }
     try std.testing.expect(delivered);
+    // The section under the floor is hidden from both players but in the columns around them,
+    // whose sections are never hidden.
+    for (0..count) |player| for (0..window * window) |index| {
+        const at: Streaming.Position = .{ .x = @as(i32, @intCast(index % window)) - radius, .z = @as(i32, @intCast(index / window)) - radius };
+        const near = @abs(at.x) <= 1 and @abs(at.z) <= 1;
+        try std.testing.expectEqual(!near, streaming.occludedMask(player, at) & 1 != 0);
+    };
 
     const glowstone: u16 = @intCast(game_data.registry.block_glowstone_default_state);
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
@@ -355,7 +403,17 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         // mail then carries sections for some columns and only the names of others.
         &.{&.{ .{ .x = 8, .y = 72, .z = 8, .state = glowstone }, .{ .x = 40, .y = 72, .z = 40, .state = glowstone } }},
         &.{&.{ .{ .x = 8, .y = 72, .z = 8, .state = 0 }, .{ .x = 40, .y = 72, .z = 40, .state = stone }, .{ .x = -24, .y = 72, .z = 40, .state = glowstone } }},
+        // Over the cave's pocket, in a column within the border. The section the light changes in
+        // is fed by the cave, which its clients hold as air lit 0.
+        &.{&.{.{ .x = cave[0] * 16 + 8, .y = 67, .z = cave[1] * 16 + 8, .state = glowstone }}},
+        &.{&.{.{ .x = cave[0] * 16 + 8, .y = 67, .z = cave[1] * 16 + 8, .state = 0 }}},
+        // Over the dark column's floor, under which the hidden section is lit 0: its clients
+        // relight it themselves.
+        &.{&.{.{ .x = dark[0] * 16 + 8, .y = 66, .z = dark[1] * 16 + 8, .state = glowstone }}},
+        &.{&.{.{ .x = dark[0] * 16 + 8, .y = 66, .z = dark[1] * 16 + 8, .state = 0 }}},
     };
+    // The rounds over the cave, whose holders are each owed its light.
+    const cave_rounds = [_]usize{ scripted.len - 4, scripted.len - 3 };
     var random: u64 = 0x1f2e3d4c5b6a7988;
     var light_packets: usize = 0;
     var edited_columns: usize = 0;
@@ -383,11 +441,15 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     random ^= random << 13;
                     random ^= random >> 7;
                     random ^= random << 17;
-                    // Cluster around the borders of the centre column, where light crosses.
+                    // Half cluster around the borders of the centre column, where light crosses,
+                    // half spread over the view, its border and the columns hidden sections lie in.
+                    // All over the floors, which keep what lies under them hidden.
+                    const spread = (random >> 32) % 2 == 0;
+                    const span: u64, const from: i32 = if (spread) .{ 16 * window, -16 * radius } else .{ 26, -5 };
                     edit.* = .{
-                        .x = @as(i32, @intCast(random % 26)) - 5,
-                        .y = 64 + @as(i32, @intCast((random >> 8) % 30)),
-                        .z = @as(i32, @intCast((random >> 16) % 26)) - 5,
+                        .x = @as(i32, @intCast(random % span)) + from,
+                        .y = 65 + @as(i32, @intCast((random >> 8) % 29)),
+                        .z = @as(i32, @intCast((random >> 16) % span)) + from,
                         .state = switch ((random >> 24) % 5) {
                             0, 1 => glowstone,
                             2 => stone,
@@ -420,6 +482,8 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             service.endTick(true);
         }
         edited_columns += touched_count;
+        // The players sent the cave column's light this round.
+        var fed_holders: [count]bool = @splat(false);
         var settled = false;
         for (0..512) |_| {
             try background.poll();
@@ -441,7 +505,9 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     var near = false;
                     for (touched[0..touched_count]) |column| near = near or (@abs(x - column[0]) <= 1 and @abs(z - column[1]) <= 1);
                     try std.testing.expect(near);
-                    try std.testing.expect(Harness.border(x, z));
+                    // Within the border only where a hidden section feeds what changed.
+                    try std.testing.expect(Harness.border(x, z) or Harness.fed(x, z));
+                    if (Harness.fed(x, z)) fed_holders[handle.index] = true;
                     try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
                 }
             }
@@ -455,6 +521,9 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             service.endTick(true);
         }
         try std.testing.expect(settled);
+        if (std.mem.indexOfScalar(usize, &cave_rounds, round) != null) {
+            for (fed_holders) |fed| try std.testing.expect(fed);
+        }
         for (0..window * window) |index| {
             const x = @as(i32, @intCast(index % window)) - radius;
             const z = @as(i32, @intCast(index / window)) - radius;
@@ -464,7 +533,11 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                 const client = &clients[Harness.slot(player, x, z)];
                 // The client relit it from the block changes it was sent.
                 if (!Harness.border(x, z)) client.* = truth.*;
+                // Light section i lies over world section i - 1. One hidden from the player the
+                // client holds as air lit 0, which nothing shows it.
+                const hidden = streaming.occludedMask(player, .{ .x = x, .z = z }) << 1;
                 for (0..2) |layer| for (0..light_sections) |section| {
+                    if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
                     if (std.mem.eql(u8, &truth.layers[layer][section], &client.layers[layer][section])) continue;
                     std.debug.print("stale light round={d} player={d} column={d},{d} layer={d} section={d}\n", .{ round, player, x, z, layer, section });
                     return error.StaleClientLight;
