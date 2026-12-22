@@ -39,12 +39,6 @@ pub const Ring = struct {
         reason: ?network.CloseReason = null,
     };
 
-    const ReceiveRing = struct {
-        ring: linux.io_uring_buf_ring align(std.heap.page_size_min) = std.mem.zeroes(linux.io_uring_buf_ring),
-        registered: bool = false,
-        dirty: bool = false,
-    };
-
     const Op = struct {
         used: bool = false,
         queued: bool = false,
@@ -60,7 +54,6 @@ pub const Ring = struct {
         bytes: []u8 = undefined,
         length: usize = 0,
         received: usize = 0,
-        buffer_pending: bool = true,
         message: linux.msghdr_const = undefined,
     };
 
@@ -82,7 +75,6 @@ pub const Ring = struct {
     allocator: std.mem.Allocator,
     connections: []Conn,
     operations: []Op,
-    receive_rings: []ReceiveRing,
     events: []network.Event,
     event_head: usize = 0,
     event_count: usize = 0,
@@ -102,9 +94,6 @@ pub const Ring = struct {
         const operations = try allocator.alloc(Op, config.connections * 2);
         errdefer allocator.free(operations);
         for (operations, 0..) |*operation, index| operation.* = .{ .next = if (index + 1 < operations.len) index + 1 else null };
-        const receive_rings = try allocator.alloc(ReceiveRing, config.connections);
-        errdefer allocator.free(receive_rings);
-        for (receive_rings) |*provided| provided.* = .{};
         const events = try allocator.alloc(network.Event, config.connections * 4 + 1);
         errdefer allocator.free(events);
         if (config.ring_entries < 4)
@@ -127,18 +116,16 @@ pub const Ring = struct {
         const enabled: c_int = 1;
         const configured = linux.setsockopt(listening, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&enabled), @sizeOf(c_int));
         if (linux.errno(configured) != .SUCCESS) return posix.unexpectedErrno(linux.errno(configured));
-        var self: Self = .{
+        const self: Self = .{
             .allocator = allocator,
             .connections = connections,
             .operations = operations,
-            .receive_rings = receive_rings,
             .free_operations = operations.len,
             .events = events,
             .ring = ring,
             .listener = listening,
             .wake_fd = wake_fd,
         };
-        try self.prepareReceiveRing(0);
         return self;
     }
 
@@ -147,7 +134,6 @@ pub const Ring = struct {
         if (!self.aborted) self.ring.deinit();
         self.allocator.free(self.events);
         self.allocator.free(self.operations);
-        self.allocator.free(self.receive_rings);
         fdClose(self.listener);
         fdClose(self.wake_fd);
 
@@ -240,44 +226,7 @@ pub const Ring = struct {
         if (connection.recv != null) return error.Busy;
         if (self.free_operation == null) return error.Full;
         assert(b.len > 0 and b.len <= std.math.maxInt(u32));
-        self.prepareReceiveRing(h.index) catch return error.Closed;
         try self.queue(h, .receive, b);
-        const provided = &self.receive_rings[h.index];
-        linux.IoUring.buf_ring_add(&provided.ring, b, 0, 0, 0);
-        linux.IoUring.buf_ring_advance(&provided.ring, 1);
-    }
-
-    fn prepareReceiveRing(self: *Self, index: usize) !void {
-        const provided = &self.receive_rings[index];
-        if (provided.registered and !provided.dirty) return;
-        var registration: linux.io_uring_buf_reg = .{
-            .ring_addr = @intFromPtr(&provided.ring),
-            .ring_entries = 1,
-            .bgid = @intCast(index),
-            .flags = .{ .inc = true },
-            .resv = @splat(0),
-        };
-        if (provided.registered) {
-            var unregistration = std.mem.zeroes(linux.io_uring_buf_reg);
-            unregistration.bgid = @intCast(index);
-            while (true) {
-                const result = linux.io_uring_register(self.ring.fd, .UNREGISTER_PBUF_RING, &unregistration, 1);
-                if (linux.errno(result) == .INTR) continue;
-                if (linux.errno(result) != .SUCCESS) return error.BufferRingFailure;
-                break;
-            }
-            provided.registered = false;
-        }
-        provided.ring = std.mem.zeroes(linux.io_uring_buf_ring);
-        while (true) {
-            const result = linux.io_uring_register(self.ring.fd, .REGISTER_PBUF_RING, &registration, 1);
-            if (linux.errno(result) == .INTR) continue;
-            if (linux.errno(result) == .INVAL) return error.IncrementalReceiveUnsupported;
-            if (linux.errno(result) != .SUCCESS) return error.BufferRingFailure;
-            break;
-        }
-        provided.registered = true;
-        provided.dirty = false;
     }
 
     pub fn queueSend(self: *Self, io: std.Io, handle: network.Handle, vectors: []const posix.iovec_const) network.QueueError!void {
@@ -422,10 +371,10 @@ pub const Ring = struct {
             const sqe = self.ring.get_sqe() catch return;
             switch (op.kind) {
                 .receive => {
-                    sqe.prep_recv(c.fd, &.{}, 0);
-                    sqe.ioprio |= linux.IORING_RECV_MULTISHOT;
-                    sqe.flags |= linux.IOSQE_BUFFER_SELECT;
-                    sqe.buf_index = @intCast(op.handle.index);
+                    // Straight into the connection's input. A buffer ring would pin a page of
+                    // locked memory for each connection, which the system's limit runs out of
+                    // long before players do.
+                    sqe.prep_recv(c.fd, op.bytes, 0);
                 },
                 .send => sqe.prep_sendmsg(c.fd, &op.message, linux.MSG.NOSIGNAL),
             }
@@ -511,14 +460,7 @@ pub const Ring = struct {
         }
         const bytes: usize = if (cqe.res > 0) @intCast(cqe.res) else 0;
         assert(bytes <= op.length - op.received);
-        if (op.kind == .receive) {
-            op.received += bytes;
-            if (cqe.flags & linux.IORING_CQE_F_BUFFER != 0) {
-                assert(cqe.flags >> linux.IORING_CQE_BUFFER_SHIFT == 0);
-                op.buffer_pending = cqe.flags & linux.IORING_CQE_F_BUF_MORE != 0;
-            }
-            if (!more) self.receive_rings[op.handle.index].dirty = op.buffer_pending;
-        }
+        if (op.kind == .receive) op.received += bytes;
         const result: network.Result = .{ .bytes = bytes, .errno = if (cqe.res < 0) -cqe.res else null, .more = more };
         const h = op.handle;
         const canceled = op.cancel and cqe.res == -@as(i32, @backingInt(linux.E.CANCELED));
@@ -526,10 +468,9 @@ pub const Ring = struct {
             .receive => .{ .received = .{ .handle = h, .result = result } },
             .send => .{ .sent = .{ .handle = h, .result = result } },
         });
-        const exhausted = op.kind == .receive and cqe.res == -@as(i32, @backingInt(linux.E.NOBUFS));
         if (!more) self.release(i);
 
-        if (cqe.res <= 0 and !canceled and !exhausted)
+        if (cqe.res <= 0 and !canceled)
             self.beginClose(h, if (cqe.res == 0) .peer_closed else .io_failure);
     }
 
@@ -556,7 +497,6 @@ pub const Ring = struct {
         const handle = op.handle;
         const c = self.owner(handle) orelse unreachable;
         if (op.kind == .receive) {
-            self.receive_rings[handle.index].dirty = self.receive_rings[handle.index].dirty or op.buffer_pending;
             assert(c.recv == i);
             c.recv = null;
         } else {

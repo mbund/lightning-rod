@@ -875,7 +875,6 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                             assert(connection.receiving);
                             connection.receiving = result.result.more;
 
-                            if (!result.result.more and result.result.errno == @backingInt(std.posix.E.NOBUFS)) continue;
                             if (self.reloading and result.result.errno == @backingInt(std.posix.E.CANCELED)) continue;
                             if (result.result.errno != null or result.result.bytes == 0 or result.result.bytes > self.inputBuffer(handle.index).len - connection.input_end) {
                                 markClosing(connection, .receive_failed);
