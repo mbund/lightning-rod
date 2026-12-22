@@ -65,9 +65,11 @@ pub const BlockChanges = struct {
         return self;
     }
 
-    /// After the packets players sent: what they changed goes in this tick, as vanilla's step 8.
+    /// After the packets players sent: what they changed goes in this tick, as vanilla's step 8,
+    /// and goes out now rather than after the tick, as vanilla sends it while handling them.
     pub fn tick(self: *BlockChanges) !void {
         try self.send();
+        self.deps.sessions.publishEarly();
     }
 
     /// The tick's end: what changed since, then the acknowledgements, as vanilla's step 15 sends them.

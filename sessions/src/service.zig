@@ -131,6 +131,8 @@ pub const Service = struct {
     batch: []Event,
     input_events: []const Event = &.{},
     tick_active: bool = false,
+    /// The tick under way published what it wrote up to the block changes' turn.
+    published_early: bool = false,
     /// The tick under way takes its events from a record, not from the connections.
     replayed: bool = false,
     /// A tick's packets are published and the next has not begun, held under `publication`: what
@@ -1049,6 +1051,20 @@ pub const Service = struct {
         }
     }
 
+    /// The tick, at the block changes' turn: what it wrote so far may be read before it ends, as
+    /// vanilla sends what answers the players' packets as it handles them, ahead of the tick.
+    /// Once a tick, there and nowhere else. The tick's end publishes the rest. A tick that fails
+    /// after was seen in part, and the server stops on it as it would have.
+    pub fn publishEarly(self: *Service) void {
+        // Run without a boundary, as unit tests are, whoever takes the packets publishes them.
+        if (!self.tick_active) return;
+        assert(!self.published_early);
+        self.published_early = true;
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.flushLocked();
+    }
+
     pub fn flushLocked(self: *Service) void {
         if (self.published_since_flush.swap(0, .acq_rel) == 0) return;
         self.log.publish();
@@ -1465,6 +1481,7 @@ pub const Service = struct {
 
         self.input_events = &.{};
         self.tick_active = false;
+        self.published_early = false;
 
         while (self.staged_move) |index| {
             const move = &self.moves[index];

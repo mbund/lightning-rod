@@ -265,3 +265,106 @@ test "endpoint readiness coalesces publication across bitmap words and rolls bac
     try std.testing.expectEqual(@as(usize, 1), worker.output_ready[0].load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), worker.output_ready[1].load(.acquire));
 }
+
+/// Answers a player in the tick's input phase, publishes early as the block changes do, then
+/// sends a bundle, and fails the tick when told to.
+const Answer = struct {
+    pub const id = "test:answer";
+    pub const Configuration = struct { ready: ?*std.atomic.Value(usize) = null };
+    pub const Dependencies = struct { sessions: *service_module.Service };
+    const handle: network.Handle = .{ .index = 0, .generation = 1 };
+
+    deps: Dependencies,
+    ready: *std.atomic.Value(usize),
+    fail: bool = false,
+    /// Before the early publish, after it, and after the bundle the tick wrote last.
+    hidden: bool = false,
+    shown: bool = false,
+    woken: bool = false,
+    bundle_hidden: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Answer {
+        const self = try allocator.create(Answer);
+        self.* = .{ .deps = deps, .ready = config.ready.? };
+        return self;
+    }
+
+    pub fn tick(self: *Answer) !void {
+        const service = self.deps.sessions;
+        const log = &service.log;
+        var update = try service.reserve(1);
+        update.bytes[0] = 'u';
+        try update.publish(1, &.{handle});
+        self.hidden = log.published.load(.acquire) < log.position();
+        _ = self.ready.swap(0, .acq_rel);
+        service.publishEarly();
+        self.shown = log.published.load(.acquire) == log.position();
+        self.woken = self.ready.load(.acquire) != 0;
+        var to: [3][1]network.Handle = @splat(.{handle});
+        const bundle = [_]service_module.Service.Plain{ .{ .bytes = "[", .recipients = &to[0] }, .{ .bytes = "b", .recipients = &to[1] }, .{ .bytes = "]", .recipients = &to[2] } };
+        var accepted: [3]usize = undefined;
+        service.publishInOrder(&.{.{ .plain = .{ .packets = &bundle, .accepted = &accepted } }});
+        try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &accepted);
+        self.bundle_hidden = log.published.load(.acquire) < log.position();
+        if (self.fail) return error.TickFailed;
+    }
+};
+
+test "an answer published at the block changes' turn is read before the tick ends, failed or not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const storage = @import("lightning_rod").storage;
+    const deterministic = try arena.allocator().create(storage.system.DeterministicIo);
+    deterministic.* = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    var store = try storage.Store.init(std.testing.allocator, deterministic.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 1024 });
+    defer store.deinit();
+
+    var hooks: Hooks = .{};
+    var router: router_module.SingleSimulation = .{};
+    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
+    defer endpoint.deinit();
+    const worker = try createWorker(std.testing.allocator, &hooks, &router, &.{endpoint});
+    defer {
+        worker.abort(std.testing.io);
+        worker.deinit();
+    }
+    endpoint.credit[Answer.handle.index].store((@as(u64, Answer.handle.generation) << 32) | service_module.Service.active | 512, .release);
+
+    const lightning_rod = @import("lightning_rod");
+    const plugins = .{ lightning_rod.plugin.configured(@import("plugin.zig").World, .{ .endpoint = endpoint }), lightning_rod.plugin.configured(Answer, .{ .ready = &worker.output_ready[0] }) };
+    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, store.io, &store, .{
+        .boundary = lightning_rod.Boundary.init(service_module.Service, endpoint, service_module.Service.beginRecorded, service_module.Service.endAndFlush),
+        .memory_bytes = 4 * 1024 * 1024,
+        .temporary_bytes = 1024,
+        .metrics = .{ .enabled = false },
+    });
+    defer simulation.deinit(std.testing.allocator);
+    try simulation.initialize(plugins, .{});
+    const answer = simulation.get(Answer);
+
+    // The answer can be read, and the drain is woken for it, while the tick goes on. What the
+    // tick wrote after waits for its end, the bundle whole and after the answer.
+    try simulation.tick(.{ .milliseconds = 0 });
+    try std.testing.expect(answer.hidden and answer.shown and answer.woken and answer.bundle_hidden);
+    try std.testing.expectEqual(endpoint.log.position(), endpoint.log.published.load(.acquire));
+    var scratch: [16]u8 = undefined;
+    var at: u64 = 0;
+    for ("u[b]") |expected| {
+        const entry = endpoint.log.next(&at).?;
+        try std.testing.expect(entry.has(Answer.handle.index));
+        try std.testing.expectEqualSlices(u8, &.{expected}, entry.bytes.whole(&scratch));
+    }
+    try std.testing.expectEqual(null, endpoint.log.next(&at));
+
+    // A tick that fails after the answer went out was seen in part. It is not committed, and the
+    // simulation stays failed, so nothing runs it again as if it had not been.
+    answer.fail = true;
+    try std.testing.expectError(error.TickFailed, simulation.tick(.{ .milliseconds = 0 }));
+    try std.testing.expect(answer.shown and answer.woken);
+    try std.testing.expectEqual(.failed, simulation.state);
+    try std.testing.expect(!endpoint.tick_active and !endpoint.published_early);
+    try std.testing.expectEqualSlices(u8, "u", endpoint.log.next(&at).?.bytes.whole(&scratch));
+    try simulation.close(.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(5) }));
+    try std.testing.expectEqual(@as(u64, 1), store.durableTick());
+}

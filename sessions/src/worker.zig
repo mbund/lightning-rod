@@ -1406,6 +1406,15 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             service.beginTick();
             for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
             if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
+            // What the tick sent so far goes out before it ends, and is read while it goes on.
+            if (random.boolean()) {
+                service.publishEarly();
+                for (0..random.uintLessThan(usize, 3)) |_| {
+                    try output.owner.deliver(std.testing.io);
+                    for (&output.clients, 0..) |*client, index| if (client.open and client.reads) try output.taken(index);
+                }
+                for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
+            }
             if (random.uintLessThan(u8, 10) == 0) output.forget(random.uintLessThan(usize, OutputTest.connections));
             if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
             try output.endTick();
