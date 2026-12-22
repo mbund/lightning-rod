@@ -143,6 +143,9 @@ jobs:
           seed=$((GITHUB_RUN_ID % 4294967296))
           printf 'Fuzz seed: %s\n' "$seed"
           printf 'Corpus inputs restored: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' 2>/dev/null | wc -l)"
+          # The cache keeps the whole directory, so an earlier run's failed input and the inputs
+          # its fuzzers were running come back with the corpus: they are this run's to make.
+          rm -f "$ZIG_LOCAL_CACHE_DIR/f/crash" "$ZIG_LOCAL_CACHE_DIR"/f/in*
           status=0
           bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 1800s zig build -j1 --seed="$seed" --release=safe -Dverify coverage --fuzz || status=$?
           printf 'Fuzzer exit status: %s (124 means the 30-minute budget elapsed)\n' "$status"
