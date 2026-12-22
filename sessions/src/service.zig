@@ -45,11 +45,9 @@ pub const Configuration = struct {
     /// background lane of a batch of them.
     staging: ?*staging_module.Staging = null,
     tick_pages: usize = 8,
-    /// Memory the output log draws on, its own of `output_bytes` unless worlds share one.
+    /// Memory the output log draws on, its own unless worlds share one: what one tick may add, and
+    /// a largest packet for each connection to be behind by, as `output_log.memoryBytes` derives.
     output_memory: ?*output_log.Memory = null,
-    output_bytes: usize = 32 * 1024 * 1024,
-    /// Kept free for what one tick sends: a client so far behind that less is left is cut off.
-    output_reserve: usize = 8 * 1024 * 1024,
     max_input_bytes: usize = 512 * 1024 - 3,
     input_work: system.work.Limits = Service.default_input_work,
     protocols: []const engine.Protocol,
@@ -244,12 +242,12 @@ pub const Service = struct {
         errdefer log_arena.deinit();
         const owned_memory: ?*output_log.Memory = if (config.output_memory == null) owned: {
             const memory = try log_arena.allocator().create(output_log.Memory);
-            memory.* = try .init(log_arena.allocator(), config.output_bytes);
+            memory.* = try .init(log_arena.allocator(), output_log.memoryBytes(config.connections, packet_bytes_max, 1));
             break :owned memory;
         } else null;
-        const log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, config.output_reserve);
+        const log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, packet_bytes_max);
         // What the background adds lands in the room kept for what a tick sends.
-        const background = try output_log.OutputLog.initSide(log_arena.allocator(), config.output_memory orelse owned_memory.?, config.output_reserve);
+        const background = try output_log.OutputLog.initSide(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, output_log.reserveBytes(config.connections, packet_bytes_max));
         const forgotten = try log_arena.allocator().alloc(bool, config.connections);
         @memset(forgotten, false);
         // Whoever takes packets in a test may have counted what is allocated.
@@ -639,31 +637,30 @@ pub const Service = struct {
         if (self.stopping.load(.acquire)) return error.Closed;
         const kept = self.log_recipients[0..recipients.len];
         var count: usize = 0;
-        var ascending = true;
         for (recipients) |handle| {
             if (role == .background and self.forgotten[handle.index]) continue;
             kept[count] = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
-            ascending = ascending and (count == 0 or kept[count - 1].index < kept[count].index);
             count += 1;
         }
         if (count == 0) return;
         if (role == .background) {
-            const recipients_kept = kept[0..count];
-            if (!ascending) std.sort.pdq(output_log.Handle, recipients_kept, {}, before);
-            self.background.append(recipients_kept, meta, bytes) catch {
+            self.background.append(kept[0..count], meta, bytes) catch {
                 // The background waits for the tick's end, which splices it and empties the side.
                 self.background_retry.store(true, .release);
                 return error.OutputExhausted;
             };
             return;
         }
-        if (!ascending) std.sort.pdq(output_log.Handle, kept[0..count], {}, before);
-        self.log.append(kept[0..count], meta, bytes) catch return error.OutputExhausted;
+        self.log.append(kept[0..count], meta, bytes) catch {
+            // The tick added more than the memory holds while others are behind. Whoever it was for
+            // goes, named, rather than playing on without it.
+            for (recipients) |handle| {
+                std.log.warn("event=session_output_exhausted connection={d}:{d} bytes={d}", .{ handle.index, handle.generation, self.log.memory.pool.pageCount() * output_log.Pages.page_bytes });
+                self.disconnect(handle);
+            }
+            return;
+        };
         _ = self.published_since_flush.fetchAdd(1, .release);
-    }
-
-    fn before(_: void, a: output_log.Handle, b: output_log.Handle) bool {
-        return a.index < b.index;
     }
 
     /// The tick. A player went to another world or life: what the background prepared for their
@@ -1066,41 +1063,31 @@ pub const Service = struct {
         meta: output_log.Meta,
     };
 
+    /// Whom a taken packet is for: its audience, each with the generation its slot has now.
     pub const TakenRecipients = struct {
-        handles: []const output_log.Handle,
+        audience: []const u64,
+        credit: []const std.atomic.Value(u64),
         len: usize,
 
-        pub fn at(self: TakenRecipients, index: usize) network.Handle {
-            return .{ .index = @intCast(self.handles[index].index), .generation = @intCast(self.handles[index].generation) };
+        fn handle(self: TakenRecipients, index: u32) network.Handle {
+            return .{ .index = @intCast(index), .generation = @intCast(self.credit[index].load(.acquire) >> 32) };
         }
 
         pub fn first(self: TakenRecipients) ?network.Handle {
-            return if (self.len > 0) self.at(0) else null;
-        }
-
-        /// Whether it is for these, in whatever order they are.
-        pub fn eqlSlice(self: TakenRecipients, handles: []const network.Handle) bool {
-            for (handles) |handle| if (!self.contains(handle.index)) return false;
-            return handles.len == self.len;
-        }
-
-        pub fn contains(self: TakenRecipients, index: usize) bool {
-            for (self.handles) |handle| if (handle.index == index) return true;
-            return false;
+            var slots: output_log.Entry.Slots = .{ .audience = self.audience, .bits = self.audience[0] };
+            return self.handle(slots.next() orelse return null);
         }
 
         pub fn iterator(self: TakenRecipients) Iterator {
-            return .{ .recipients = self };
+            return .{ .recipients = self, .slots = .{ .audience = self.audience, .bits = self.audience[0] } };
         }
 
         pub const Iterator = struct {
             recipients: TakenRecipients,
-            next_index: usize = 0,
+            slots: output_log.Entry.Slots,
 
             pub fn next(self: *Iterator) ?network.Handle {
-                if (self.next_index == self.recipients.len) return null;
-                self.next_index += 1;
-                return self.recipients.at(self.next_index - 1);
+                return self.recipients.handle(self.slots.next() orelse return null);
             }
         };
     };
@@ -1118,6 +1105,12 @@ pub const Service = struct {
         return .{ .service = self };
     }
 
+    fn popCount(audience: []const u64) usize {
+        var count: usize = 0;
+        for (audience) |word| count += @popCount(word);
+        return count;
+    }
+
     /// The next packet sent, published or not, in order, for whoever runs without a worker, as tests
     /// and benches do. Everyone it is for counts as having been given it.
     pub fn take(self: *Service) ?Taken {
@@ -1132,7 +1125,7 @@ pub const Service = struct {
             return null;
         };
         if (self.take_scratch.len < packet_bytes_max) self.take_scratch = self.log_arena.allocator().alloc(u8, packet_bytes_max) catch unreachable;
-        return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = .{ .handles = entry.recipients, .len = entry.recipients.len }, .meta = entry.meta };
+        return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = .{ .audience = entry.audience, .credit = self.credit, .len = popCount(entry.audience) }, .meta = entry.meta };
     }
 
     pub fn next(self: *Service) ?Event {

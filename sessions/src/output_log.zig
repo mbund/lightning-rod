@@ -8,9 +8,9 @@
 //! ends, the connection furthest behind is cut off, then the next. What one tick alone may add is
 //! bounded by the memory kept free for it: more fails the tick.
 //!
-//! Whom packets are for is written once where many follow for the same: a packet says where in its
-//! own page its recipients are, so they are there as long as it is. Several logs may draw on one
-//! memory, as those of worlds that tick on threads of their own.
+//! Whom a packet is for is a bit for each connection, written before it in the same page, so it is
+//! there as long as the packet is, and costs the same for one recipient as for all. Several logs may
+//! draw on one memory, as those of worlds that tick on threads of their own.
 //!
 //! What another thread prepares goes in a side log of its own, which no connection reads, and the
 //! tick splices it in whole where it chooses: its pages join the log as they are, nothing is copied.
@@ -22,21 +22,16 @@ const assert = std.debug.assert;
 
 pub const Pages = system.Pages(64 * 1024);
 
-/// A connection, as a packet's recipients are kept.
+/// A connection, as a packet is appended for it.
 pub const Handle = extern struct { index: u32, generation: u32 };
-
-/// A recipient a packet is no longer for: no connection has this generation.
-pub const forgotten = std.math.maxInt(u32);
 
 /// A place in the log. Places only rise, so a later one is later sent.
 pub const Position = u64;
 
-/// Before each packet: its length, who it is for, and how its bytes are framed.
+/// Before each packet: its length and how its bytes are framed. Its audience follows, a bit for
+/// each connection, then the packet.
 const Header = extern struct {
     length: u32,
-    /// How many it is for, and where in its page they are, by connection.
-    recipients: u32,
-    audience: u32,
     protocol: i32,
     decoded: u32,
     pieces: u16,
@@ -88,16 +83,57 @@ pub const Kind = enum(u8) {
 
 pub const Entry = struct {
     at: Position,
-    recipients: []const Handle,
+    /// A bit for each connection slot it is for. Whoever opened a slot after the packet was
+    /// written reads from past it, so a slot's bit is for whoever reads there.
+    audience: []const u64,
     meta: Meta,
     /// The packet, in as many parts as it spans pages.
     bytes: Bytes,
 
-    pub fn has(self: Entry, handle: Handle) bool {
-        const at = std.sort.lowerBound(Handle, self.recipients, handle, order);
-        return at < self.recipients.len and std.meta.eql(self.recipients[at], handle);
+    pub fn has(self: Entry, index: u32) bool {
+        return self.audience[index / 64] >> @intCast(index % 64) & 1 != 0;
     }
+
+    /// The slots it is for, in order.
+    pub fn slots(self: Entry) Slots {
+        return .{ .audience = self.audience, .bits = self.audience[0] };
+    }
+
+    pub const Slots = struct {
+        audience: []const u64,
+        word: usize = 0,
+        bits: u64,
+
+        pub fn next(self: *Slots) ?u32 {
+            while (self.bits == 0) {
+                self.word += 1;
+                if (self.word == self.audience.len) return null;
+                self.bits = self.audience[self.word];
+            }
+            const bit = @ctz(self.bits);
+            self.bits &= self.bits - 1;
+            return @intCast(self.word * 64 + bit);
+        }
+    };
 };
+
+/// The words of an audience for so many connections.
+pub fn audienceWords(connections: usize) usize {
+    return std.math.divCeil(usize, connections, 64) catch unreachable;
+}
+
+/// Memory one append may take: a header, an audience and the largest packet. It is kept free for
+/// what one tick adds, and a log draws on that much for each connection it holds back besides.
+pub fn reserveBytes(connections: usize, packet_max: usize) usize {
+    const pages = std.math.divCeil(usize, @sizeOf(Header) + audienceWords(connections) * 8 + packet_max, Pages.page_bytes) catch unreachable;
+    return pages * Pages.page_bytes;
+}
+
+/// Memory for the logs of so many connections: what each tick may add, and a largest packet for
+/// every connection to be behind by.
+pub fn memoryBytes(connections: usize, packet_max: usize, logs: usize) usize {
+    return (connections + logs) * reserveBytes(connections, packet_max);
+}
 
 pub const Bytes = struct {
     log: *const OutputLog,
@@ -128,10 +164,6 @@ pub const Bytes = struct {
     }
 };
 
-fn order(a: Handle, b: Handle) std.math.Order {
-    return std.math.order(a.index, b.index).differ() orelse std.math.order(a.generation, b.generation);
-}
-
 pub const OutputLog = struct {
     /// What a connection's cursor says: where it stands, or that it reads no more.
     const nobody = std.math.maxInt(Position);
@@ -149,6 +181,8 @@ pub const OutputLog = struct {
     /// The pages held, a ring by number.
     held: []u32,
     slots: []Slot,
+    /// The words of every packet's audience, a bit for each connection.
+    words: usize,
     /// The first page not freed, by number, and where the next packet goes. The tick's.
     first: u64 = 0,
     end: Position = 0,
@@ -158,39 +192,41 @@ pub const OutputLog = struct {
     reserve: usize,
     /// The most pages a side log may hold.
     limit: usize = std.math.maxInt(usize),
-    /// Recipients written in the page being filled, the last of them, for those that follow.
-    audiences: [audiences_max]struct { at: Position, count: u32 } = undefined,
-    audience_count: usize = 0,
+    /// The longest packet, which the reserve holds.
+    packet_max: usize = std.math.maxInt(usize),
 
     const page_bytes = Pages.page_bytes;
-    const audiences_max = 8;
 
-    pub fn init(allocator: std.mem.Allocator, connections: usize, memory: *Memory, reserve: usize) !OutputLog {
+    /// A log for so many connections, none of whose packets is longer than `packet_max`.
+    pub fn init(allocator: std.mem.Allocator, connections: usize, memory: *Memory, packet_max: usize) !OutputLog {
         const pages = memory.pool.pageCount();
-        const kept = std.math.divCeil(usize, reserve, page_bytes) catch unreachable;
-        if (connections == 0 or kept == 0 or pages <= kept) return error.InvalidConfiguration;
+        if (connections == 0 or @sizeOf(Header) + audienceWords(connections) * 8 > page_bytes) return error.InvalidConfiguration;
+        const kept = reserveBytes(connections, packet_max) / page_bytes;
+        if (pages <= kept) return error.InvalidConfiguration;
         const self: OutputLog = .{
             .memory = memory,
             .held = try allocator.alloc(u32, pages),
             .slots = try allocator.alloc(Slot, connections),
+            .words = audienceWords(connections),
             .reserve = kept,
+            .packet_max = packet_max,
         };
         for (self.slots) |*slot| slot.* = .{};
         return self;
     }
 
     /// A log another thread fills for the tick to splice in, holding at most `limit` bytes.
-    pub fn initSide(allocator: std.mem.Allocator, memory: *Memory, limit: usize) !OutputLog {
+    pub fn initSide(allocator: std.mem.Allocator, connections: usize, memory: *Memory, limit: usize) !OutputLog {
         const pages = std.math.divCeil(usize, limit, page_bytes) catch unreachable;
+        if (connections == 0 or @sizeOf(Header) + audienceWords(connections) * 8 > page_bytes) return error.InvalidConfiguration;
         if (pages == 0 or pages > memory.pool.pageCount()) return error.InvalidConfiguration;
-        return .{ .memory = memory, .held = try allocator.alloc(u32, pages), .slots = &.{}, .reserve = 0, .limit = pages };
+        return .{ .memory = memory, .held = try allocator.alloc(u32, pages), .slots = &.{}, .words = audienceWords(connections), .reserve = 0, .limit = pages };
     }
 
     /// The tick. A connection reads from here on.
     pub fn open(self: *OutputLog, handle: Handle) void {
         const slot = &self.slots[handle.index];
         assert(!slot.open);
-        assert(handle.generation != forgotten);
         slot.* = .{ .cursor = .init(self.end), .generation = handle.generation, .open = true };
     }
 
@@ -207,42 +243,27 @@ pub const OutputLog = struct {
         return self.end;
     }
 
-    /// The tick. A packet for the connections, in order by connection, each once.
+    /// The tick. A packet for the connections, each once.
     pub fn append(self: *OutputLog, recipients: []const Handle, meta: Meta, packet: []const u8) error{MemoryExhausted}!void {
         if (recipients.len == 0) return;
-        for (recipients[1..], recipients[0 .. recipients.len - 1]) |handle, before| assert(order(before, handle) == .lt);
-        assert(packet.len <= std.math.maxInt(u32) and packet.len > 0);
-        const listed = recipients.len * @sizeOf(Handle);
-        assert(listed + @sizeOf(Header) <= page_bytes);
+        assert(packet.len <= std.math.maxInt(u32) and packet.len > 0 and packet.len <= self.packet_max);
         var start = std.mem.alignForward(Position, self.end, 8);
-        var audience = self.audienceAt(start, recipients);
         // Whom it is for and what it is lie in one page, so both are read where they are, and the one
         // is there as long as the other.
-        const lead = @sizeOf(Header) + if (audience == null) listed else 0;
+        const lead = @sizeOf(Header) + self.words * 8;
         const room = page_bytes - start % page_bytes;
         const skipped = start;
-        if (lead > room) {
-            start += room;
-            audience = null;
+        if (lead > room) start += room;
+        const bytes = start + lead;
+        try self.hold(bytes + packet.len);
+        if (start != skipped and room >= @sizeOf(Header)) self.headerAt(skipped).* = .{ .length = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
+        self.headerAt(start).* = .{ .length = @intCast(packet.len), .protocol = meta.protocol, .decoded = meta.decoded, .pieces = meta.pieces, .kind = .packet };
+        const audience = self.audienceAt(start);
+        @memset(audience, 0);
+        for (recipients) |handle| {
+            assert(handle.index < self.words * 64 and audience[handle.index / 64] >> @intCast(handle.index % 64) & 1 == 0);
+            audience[handle.index / 64] |= @as(u64, 1) << @intCast(handle.index % 64);
         }
-        const header_at = if (audience == null) start + @sizeOf(Header) + listed else start + @sizeOf(Header);
-        try self.hold(header_at + packet.len);
-        if (start != skipped and room >= @sizeOf(Header)) self.headerAt(skipped).* = .{ .length = 0, .recipients = 0, .audience = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
-        const bytes = header_at;
-        if (audience == null) {
-            audience = start + @sizeOf(Header);
-            @memcpy(self.recipientsAt(audience.?, recipients.len), recipients);
-            self.remember(audience.?, @intCast(recipients.len));
-        }
-        self.headerAt(start).* = .{
-            .length = @intCast(packet.len),
-            .recipients = @intCast(recipients.len),
-            .audience = @intCast(audience.? % page_bytes),
-            .protocol = meta.protocol,
-            .decoded = meta.decoded,
-            .pieces = meta.pieces,
-            .kind = .packet,
-        };
         var done: usize = 0;
         while (done < packet.len) {
             const into = self.part(bytes + done, packet.len - done);
@@ -250,25 +271,6 @@ pub const OutputLog = struct {
             done += into.len;
         }
         self.end = bytes + packet.len;
-    }
-
-    /// Where the same recipients are in the page a packet begins in.
-    fn audienceAt(self: *OutputLog, start: Position, recipients: []const Handle) ?Position {
-        if (start % page_bytes == 0) return null;
-        for (self.audiences[0..self.audience_count]) |known| {
-            if (known.at / page_bytes != start / page_bytes or known.count != recipients.len) continue;
-            if (std.mem.eql(u8, std.mem.sliceAsBytes(self.recipientsAt(known.at, recipients.len)), std.mem.sliceAsBytes(recipients))) return known.at;
-        }
-        return null;
-    }
-
-    fn remember(self: *OutputLog, at: Position, count: u32) void {
-        if (self.audience_count == audiences_max) {
-            std.mem.copyForwards(@TypeOf(self.audiences[0]), self.audiences[0 .. audiences_max - 1], self.audiences[1..]);
-            self.audience_count -= 1;
-        }
-        self.audiences[self.audience_count] = .{ .at = at, .count = count };
-        self.audience_count += 1;
     }
 
     /// The tick. What `side` holds follows what this log holds, its pages with it, and `side` is
@@ -281,25 +283,22 @@ pub const OutputLog = struct {
             // The rest of the page being written is passed over.
             const start = std.mem.alignForward(Position, at, 8);
             if (start % page_bytes != 0 and page_bytes - start % page_bytes >= @sizeOf(Header))
-                self.headerAt(start).* = .{ .length = 0, .recipients = 0, .audience = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
+                self.headerAt(start).* = .{ .length = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
             at = std.mem.alignForward(Position, at, page_bytes);
         }
         const pages = std.math.divCeil(u64, side.end, page_bytes) catch unreachable;
         assert(pages <= side.held.len);
         for (0..pages) |number| self.held[@intCast((at / page_bytes + number) % self.held.len)] = side.held[number];
         self.end = at + side.end;
-        self.audience_count = 0;
         side.end = 0;
-        side.audience_count = 0;
     }
 
     /// What this log holds is no longer for a connection slot, whatever its generation.
     pub fn forget(self: *OutputLog, index: u32) void {
         var at: Position = self.first * page_bytes;
         while (self.nextBefore(&at, self.end)) |entry| {
-            const recipients = @constCast(entry.recipients);
-            const found = std.sort.lowerBound(Handle, recipients, Handle{ .index = index, .generation = 0 }, order);
-            if (found < recipients.len and recipients[found].index == index) recipients[found].generation = forgotten;
+            const audience = @constCast(entry.audience);
+            audience[index / 64] &= ~(@as(u64, 1) << @intCast(index % 64));
         }
     }
 
@@ -402,9 +401,10 @@ pub const OutputLog = struct {
         return @ptrCast(@alignCast(self.pageAt(at)[@intCast(at % page_bytes)..][0..@sizeOf(Header)]));
     }
 
-    fn recipientsAt(self: *const OutputLog, at: Position, count: usize) []Handle {
-        const bytes = self.pageAt(at)[@intCast(at % page_bytes)..][0 .. count * @sizeOf(Handle)];
-        return @alignCast(std.mem.bytesAsSlice(Handle, bytes));
+    /// The audience of the packet whose header is at a place, after it in its page.
+    fn audienceAt(self: *const OutputLog, start: Position) []u64 {
+        const bytes = self.pageAt(start)[@intCast(start % page_bytes + @sizeOf(Header))..][0 .. self.words * 8];
+        return @alignCast(std.mem.bytesAsSlice(u64, bytes));
     }
 
     // The network thread's.
@@ -424,13 +424,11 @@ pub const OutputLog = struct {
                 continue;
             }
             const header = self.headerAt(start).*;
-            assert(header.kind == .packet and header.recipients > 0);
-            // Recipients of its own lie between, unless it goes by some written before.
-            const own = header.audience == (start + @sizeOf(Header)) % page_bytes;
-            const bytes = start + @sizeOf(Header) + if (own) header.recipients * @sizeOf(Handle) else 0;
+            assert(header.kind == .packet);
+            const bytes = start + @sizeOf(Header) + self.words * 8;
             at.* = bytes + header.length;
             const meta: Meta = .{ .protocol = header.protocol, .decoded = header.decoded, .pieces = header.pieces };
-            return .{ .at = start, .recipients = self.recipientsAt(start - start % page_bytes + header.audience, header.recipients), .meta = meta, .bytes = .{ .log = self, .at = bytes, .length = header.length } };
+            return .{ .at = start, .audience = self.audienceAt(start), .meta = meta, .bytes = .{ .log = self, .at = bytes, .length = header.length } };
         }
     }
 
@@ -495,13 +493,12 @@ test "each connection is given exactly what is for it, in order, however far beh
         const random = prng.random();
         const connections = 6;
         var memory = try Memory.init(allocator, 64 * Pages.page_bytes);
-        var log = try OutputLog.init(allocator, connections, &memory, 16 * Pages.page_bytes);
+        var log = try OutputLog.init(allocator, connections, &memory, 256 * 1024);
         // What another thread prepares, spliced in as each tick ends, less what was forgotten.
-        var side = try OutputLog.initSide(allocator, &memory, 8 * Pages.page_bytes);
+        var side = try OutputLog.initSide(allocator, connections, &memory, 8 * Pages.page_bytes);
         var side_due: [connections]std.ArrayList(u32) = @splat(.empty);
         var spliced: usize = 0;
         var forgotten_count: usize = 0;
-        var reused: usize = 0;
         var clients: [connections]Client = @splat(.{});
         const buffer = try allocator.alloc(u8, 256 * 1024);
         const scratch = try allocator.alloc(u8, 256 * 1024);
@@ -533,10 +530,7 @@ test "each connection is given exactly what is for it, in order, however far beh
                     count += 1;
                     try client.due.append(allocator, number);
                 };
-                const before = log.end;
-                const packet = packetOf(number, buffer);
-                try log.append(recipients[0..count], metaOf(number), packet);
-                if (count > 0) reused += @intFromBool(log.end - before < @sizeOf(Header) + count * @sizeOf(Handle) + packet.len);
+                try log.append(recipients[0..count], metaOf(number), packetOf(number, buffer));
                 number += 1;
             }
             for (0..random.uintLessThan(usize, 6)) |_| {
@@ -591,7 +585,7 @@ test "each connection is given exactly what is for it, in order, however far beh
                 var at = log.cursor(handle);
                 for (0..random.uintLessThan(usize, 60)) |_| {
                     const entry = log.next(&at) orelse break;
-                    if (entry.has(handle)) {
+                    if (entry.has(handle.index)) {
                         const expected = client.due.items[client.given];
                         const packet = entry.bytes.whole(scratch);
                         try testing.expectEqualSlices(u8, packetOf(expected, truth), packet);
@@ -608,7 +602,7 @@ test "each connection is given exactly what is for it, in order, however far beh
             if (!client.open or log.slots[index].cut.load(.monotonic)) continue;
             const handle: Handle = .{ .index = @intCast(index), .generation = client.generation };
             var at = log.cursor(handle);
-            while (log.next(&at)) |entry| client.given += @intFromBool(entry.has(handle));
+            while (log.next(&at)) |entry| client.given += @intFromBool(entry.has(handle.index));
             log.advance(handle, at);
             try testing.expectEqual(client.due.items.len, client.given);
         }
@@ -620,7 +614,7 @@ test "each connection is given exactly what is for it, in order, however far beh
         _ = log.finishTick(&.{});
         // The page being written is all that stays.
         try testing.expect(memory.pool.pageCount() - memory.pool.freeCount() <= 1);
-        try testing.expect(cuts > 0 and spanned > 20 and reused > 500 and spliced > 500 and forgotten_count > 100);
+        try testing.expect(cuts > 0 and spanned > 20 and spliced > 500 and forgotten_count > 100);
     }
 }
 
@@ -628,7 +622,7 @@ test "a tick that adds more than there is memory for fails, and adds nothing by 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var memory = try Memory.init(arena.allocator(), 8 * Pages.page_bytes);
-    var log = try OutputLog.init(arena.allocator(), 2, &memory, Pages.page_bytes);
+    var log = try OutputLog.init(arena.allocator(), 2, &memory, 3 * Pages.page_bytes);
     const handle: Handle = .{ .index = 1, .generation = 3 };
     log.open(handle);
     const packet = try arena.allocator().alloc(u8, 3 * Pages.page_bytes);
@@ -659,7 +653,7 @@ test "a thread reads what another sends, in order and whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var memory = try Memory.init(arena.allocator(), 32 * Pages.page_bytes);
-    var log = try OutputLog.init(arena.allocator(), 1, &memory, 4 * Pages.page_bytes);
+    var log = try OutputLog.init(arena.allocator(), 1, &memory, 256);
     const handle: Handle = .{ .index = 0, .generation = 1 };
     log.open(handle);
     const total = 20_000;
@@ -750,7 +744,7 @@ test "logs of two threads draw on one memory, and neither sees the other's" {
     };
     var senders: [2]Sender = undefined;
     for (&senders, 1..) |*sender, mark| {
-        sender.* = .{ .log = try .init(arena.allocator(), 1, &memory, Pages.page_bytes), .mark = @intCast(mark) };
+        sender.* = .{ .log = try .init(arena.allocator(), 1, &memory, 5000), .mark = @intCast(mark) };
         sender.log.open(.{ .index = 0, .generation = 1 });
     }
     const thread = try std.Thread.spawn(.{}, Sender.run, .{&senders[0]});

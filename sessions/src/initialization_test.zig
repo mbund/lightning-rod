@@ -64,8 +64,6 @@ fn createEndpoint(allocator: std.mem.Allocator, hooks: *Hooks) !*service_module.
 fn createEndpointWithInputWork(allocator: std.mem.Allocator, hooks: *Hooks, input_work: system.work.Limits) !*service_module.Service {
     return service_module.Service.init(allocator, std.testing.io, transport(hooks), .{
         .connections = 2,
-        .output_bytes = 1024 * 1024,
-        .output_reserve = 256 * 1024,
         .page_bytes = 128,
         .protocols = &protocols.values,
         .max_input_bytes = 509,

@@ -412,10 +412,12 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 const framed = self.frame(index, entry) orelse continue;
                 const fanout = self.instruments.fanout.start();
                 defer fanout.end();
-                for (entry.recipients) |recipient| {
-                    const handle = handleOf(recipient);
-                    const native = endpoint.routes[handle.index] orelse continue;
-                    if (!log.isOpen(recipient) or self.behind.contains(native.index)) continue;
+                var slots = entry.slots();
+                while (slots.next()) |slot| {
+                    const native = endpoint.routes[slot] orelse continue;
+                    const recipient: output_log.Handle = .{ .index = slot, .generation = log.slots[slot].generation };
+                    // Whoever opened the slot after the packet was written reads from past it.
+                    if (!log.isOpen(recipient) or log.cursor(recipient) > entry.at or self.behind.contains(native.index)) continue;
                     const room = self.engine.playRoom(native) orelse continue;
                     if (room < framed.len) {
                         // It stands here from now on, until its ring took all there is.
@@ -437,10 +439,6 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 const recipient = recipientOf(binding.handle);
                 if (log.isOpen(recipient) and log.cursor(recipient) < at) log.advance(recipient, at);
             }
-        }
-
-        fn handleOf(recipient: output_log.Handle) network.Handle {
-            return .{ .index = @intCast(recipient.index), .generation = @intCast(recipient.generation) };
         }
 
         fn recipientOf(handle: network.Handle) output_log.Handle {
@@ -511,7 +509,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 var at = log.cursor(recipient);
                 if (at >= self.heads[source]) return true;
                 const entry = log.next(&at).?;
-                if (!entry.has(recipient)) {
+                if (!entry.has(recipient.index)) {
                     log.advance(recipient, at);
                     continue;
                 }
@@ -1134,11 +1132,11 @@ const OutputTest = struct {
     mark: u32 = 0,
     given: usize = 0,
 
-    fn init(self: *OutputTest, memory: usize, reserve: usize) !void {
+    fn init(self: *OutputTest) !void {
         // Small packets pack, as they do for protocols whose frames add so little.
         for (&self.protocols.values) |*protocol| protocol.frame_bound = .{ .plain_overhead = 2 };
         const transport: network.Transport = .{ .context = &self.hooks, .vtable = network.Transport.adapter(TestHooks) };
-        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
+        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .page_bytes = 12_000, .protocols = &self.protocols.values, });
         errdefer self.endpoints[0].deinit();
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,
@@ -1386,7 +1384,7 @@ const OutputTest = struct {
 test "each connection is given exactly what was sent to it, in order, whatever its pace" {
     for (0..3) |seed| {
         var output: OutputTest = .{};
-        try output.init(4 * 1024 * 1024, 256 * 1024);
+        try output.init();
         defer output.deinit();
         const service = output.endpoints[0];
         var broadcast = try Service.Broadcast.init(std.testing.allocator, service, 128);

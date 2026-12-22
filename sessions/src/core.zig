@@ -47,9 +47,6 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             background_threads: usize = 1,
             /// Pages a tick's sends hold at once: a group of packets of a page each, at the most.
             tick_pages: usize = 8,
-            /// What every endpoint's output waits in for the clients furthest behind. Kept free of it for
-            /// what one tick sends is `Service.Configuration.output_reserve`.
-            output_memory_bytes: usize = 32 * 1024 * 1024,
             plugin_memory_bytes: usize = 64 * 1024,
             metrics: metrics.Registry.Configuration = .{},
         };
@@ -99,7 +96,10 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 self.staging = try .init(owned, .{ .lanes = lanes });
             }
             errdefer self.staging.deinit(owned);
-            self.output_memory = try .init(owned, config.output_memory_bytes);
+            // What every endpoint.s output waits in for the clients furthest behind, as
+            // `output_log.memoryBytes` derives it from the connections and the longest packet.
+            const output_bytes = output_log.memoryBytes(connections, sessions.packet_bytes_max, config.endpoints.len);
+            self.output_memory = try .init(owned, output_bytes);
             errdefer self.output_memory.pool.deinit(owned);
             self.profiles = try sessions.Profiles.init(owned, connections);
             var inherited: ?i32 = null;
@@ -164,7 +164,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 try self.worker.restorePlayers(io);
             }
             const allocated = try options.metrics.gauge(.{ .namespace = id, .name = "owned_buffers", .description = "Preallocated endpoint, engine, and protocol plugin buffers", .unit = .bytes });
-            var buffer_bytes = self.hooks.memoryBytes() + self.staging.memoryBytes() + config.output_memory_bytes + self.profiles.memoryBytes();
+            var buffer_bytes = self.hooks.memoryBytes() + self.staging.memoryBytes() + self.output_memory.pool.pageCount() * output_log.Pages.page_bytes + self.profiles.memoryBytes();
             for (endpoints) |endpoint| buffer_bytes += endpoint.memoryBytes();
             const worker = self.worker;
             buffer_bytes += worker.compressed.len + worker.storage.len + worker.heads.len * @sizeOf(@TypeOf(worker.heads[0])) + worker.partial.len * @sizeOf(@TypeOf(worker.partial[0]));
