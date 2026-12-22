@@ -22,7 +22,10 @@ final class ReloadWorldFixture extends Fixture {
     private static final double BOB_INITIAL_X = 8.5;
     private static final double BOB_RESUMED_X = 12.5;
     private static final float BOB_RESUMED_HEALTH = 14;
-    private static final long ONE_WAY_LATENCY_MS = 500;
+    // A server sends an unconfirmed teleport again as a new one after 20 ticks, a second, and
+    // ignores the confirm of the old one. Bob's round trip stays half of that, so his teleports
+    // are confirmed before they go again and the server holds him ready when he says so.
+    private static final long ONE_WAY_LATENCY_MS = 250;
     private boolean installed;
     private final RenderReadiness renderReadiness = new RenderReadiness();
     private boolean readinessReleased;
