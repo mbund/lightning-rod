@@ -606,6 +606,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
             tape.bound = .{ .reason = reason, .armed = armed, .reached = tick };
             break;
         }
+        try tape.keepLogEnd(server.keeper);
         if (options.mode == .replay) continue;
         // Taking the tick's rows steps the keeper through its commit, which a full disk can fail.
         if (try boundOf(server.failure(tape.keepRows(server.keeper, tick)))) |reason| {
@@ -701,6 +702,7 @@ fn replayTo(allocator: std.mem.Allocator, explorers: []const Explorer, swarm: *c
         if (reached == null) {
             if (!try straight.agrees(server.simulation, index + 1, "the replay", writer)) return false;
             reached = try boundOf(server.failure(interleave(&server, turns.random())));
+            if (reached == null and !try straight.logAgrees(server.keeper, index + 1, "the replay", writer)) return false;
         }
         const reason = reached orelse continue;
         open = false;
@@ -813,6 +815,7 @@ fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
         if (reached == null) {
             try after.record(server.simulation);
             reached = try boundOf(server.failure(interleave(&server, turns.random())));
+            if (reached == null) try after.keepLogEnd(server.keeper);
         }
         if (reached) |reason| {
             after.bound = .{ .reason = reason, .armed = 0, .reached = index + 1 };
@@ -857,6 +860,7 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
         if (reached == null) {
             if (!try after.agrees(server.simulation, index + 1, label, writer)) return false;
             reached = try boundOf(server.failure(interleave(&server, turns.random())));
+            if (reached == null and !try after.logAgrees(server.keeper, index + 1, label, writer)) return false;
         }
         const reason = reached orelse continue;
         open = false;

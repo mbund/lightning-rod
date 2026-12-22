@@ -70,6 +70,9 @@ pub const Tape = struct {
     names: [Digests.parts_max][]const u8 = undefined,
     count: usize = 0,
     digests: std.ArrayList(Digests.Snapshot) = .empty,
+    /// Where the keeper's log ended as each tick's turns did: a run that follows writes the same
+    /// bytes, so its log ends there too.
+    log_ends: std.ArrayList(u64) = .empty,
     events: std.ArrayList(Event) = .empty,
     /// What reached each tick from outside the simulation, as the tick recorded it, and how many
     /// ticks of them a replay has taken.
@@ -106,6 +109,7 @@ pub const Tape = struct {
         for (self.inputs.items) |bytes| self.allocator.free(bytes);
         self.inputs.deinit(self.allocator);
         self.digests.deinit(self.allocator);
+        self.log_ends.deinit(self.allocator);
         self.events.deinit(self.allocator);
         self.crashes.deinit(self.allocator);
         for (self.rows.items) |hashes| self.allocator.free(hashes);
@@ -129,6 +133,11 @@ pub const Tape = struct {
     /// The tick digest as the tick ends, every part of it.
     pub fn record(self: *Tape, simulation: *Simulation) !void {
         try self.digests.append(self.allocator, try self.take(simulation));
+    }
+
+    /// Where the keeper's log ends as the tick's turns end.
+    pub fn keepLogEnd(self: *Tape, keeper: *const Keeper) !void {
+        try self.log_ends.append(self.allocator, keeper.log.end());
     }
 
     fn take(self: *Tape, simulation: *Simulation) !Digests.Snapshot {
@@ -273,6 +282,17 @@ pub const Tape = struct {
         try writer.writeAll(", after");
         for (self.events.items) |event| if (event.tick <= tick and event.tick + 20 >= tick) try writer.print(" {s}.{s}@{d}", .{ event.explorer, event.what, event.tick });
         try writer.writeAll("\n");
+        return false;
+    }
+
+    /// Holds another run's log to this run's as the tick's turns end. A tick this run reached a
+    /// bound in has no end kept: the bounds are held to each other instead.
+    pub fn logAgrees(self: *const Tape, keeper: *const Keeper, tick: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+        if (tick > self.log_ends.items.len) return true;
+        const kept = self.log_ends.items[tick - 1];
+        const other = keeper.log.end();
+        if (kept == other) return true;
+        try writer.print("fuzz seed={d}: {s} parted from the run it follows at tick {d} in its log, which ends at {d} where that one's ended at {d}\n", .{ self.seed, label, tick, other, kept });
         return false;
     }
 };
