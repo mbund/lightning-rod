@@ -1261,12 +1261,27 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
     // go.
     open = false;
     deterministic.disk.hook = null;
-    server.leaveLight();
-    deterministic.disk.hook = cuts.hook();
-    cuts.begin(cuts.tick, true);
-    server.stopThreads(false);
-    server.closeSimulation();
-    server.stopKeeper();
+    const stopped: anyerror!void = stop: {
+        server.leaveLight() catch |err| break :stop err;
+        deterministic.disk.hook = cuts.hook();
+        cuts.begin(cuts.tick, true);
+        server.stopThreads(false);
+        server.closeSimulation() catch |err| break :stop err;
+        server.stopKeeper() catch |err| break :stop err;
+        break :stop {};
+    };
+    // A disk that fills as it stops halts it, as in a tick: it is let go as a crash would leave
+    // it, its cuts are of a stop that never finished, and no stop anchors the last tick.
+    stopped catch |err| {
+        server.haltedStopping(err);
+        deterministic.disk.hook = null;
+        cuts.server = null;
+        while (cuts.pop()) |cut| cut.disk.release();
+        _ = server.letGo();
+        checked.operations = deterministic.disk.operations;
+        checked.not_taken = cuts.not_taken;
+        return checked;
+    };
     cuts.after(deterministic.disk);
     cuts.server = null;
     deterministic.disk.hook = null;

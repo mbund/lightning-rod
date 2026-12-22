@@ -412,14 +412,14 @@ pub const Server = struct {
 
     /// As it stops, after its last tick: terrain makes the light the tick had in memory into frames,
     /// so a start after it solves none. What terrain writes meanwhile the stop's commit takes.
-    pub fn leaveLight(self: *Server) void {
-        if (streamed == &self.terrain) self.terrain.leave() catch |err| std.debug.panic("terrain stop failed: {t}", .{err});
+    pub fn leaveLight(self: *Server) !void {
+        if (streamed == &self.terrain) try self.terrain.leave();
     }
 
     /// The simulation's stop commit, which goes through the keeper, terrain stopped before it.
-    pub fn closeSimulation(self: *Server) void {
+    pub fn closeSimulation(self: *Server) !void {
         std.debug.assert(streamed != &self.terrain);
-        self.simulation.close(deadline(self.io)) catch @panic("fuzz shutdown failed");
+        try self.simulation.close(deadline(self.io));
         self.closed_commits = self.keeper.commits.load(.acquire);
     }
 
@@ -441,14 +441,20 @@ pub const Server = struct {
     /// The keeper last, after the simulation's stop commit went through it and nothing after it
     /// did. The store's last commit is then the keeper's, and recovery to an earlier one finds the
     /// log segment it named was cut.
-    pub fn stopKeeper(self: *Server) void {
+    pub fn stopKeeper(self: *Server) !void {
         std.debug.assert(self.simulation.state == .closed);
         std.debug.assert(streamed != &self.terrain);
         if (self.keeper.commits.load(.acquire) != self.closed_commits.?) std.debug.panic("a commit after the simulation closed", .{});
         if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
         self.keeper.stop();
-        self.keeper.check() catch |err| std.debug.panic("keeper stop failed: {t}", .{err});
+        try self.keeper.check();
         self.maintenance.stop();
+    }
+
+    /// A stop that failed failed of a full disk or a full WAL, which halts it as in a tick, to be
+    /// let go as a crash would leave it. Any other failure to stop is a bug.
+    pub fn haltedStopping(self: *const Server, err: anyerror) void {
+        if (!self.damage.full and !self.damage.wal) std.debug.panic("fuzz shutdown failed: {t}", .{err});
     }
 
     /// What failed a step: once the disk was full, or a tick's pages passed the WAL's budget,
@@ -518,7 +524,7 @@ pub const Server = struct {
     /// and the server is let go as a crash would leave it. Any other failure to stop is a bug.
     pub fn close(self: *Server) void {
         self.stop() catch |err| {
-            if (!self.damage.full and !self.damage.wal) std.debug.panic("fuzz shutdown failed: {t}", .{err});
+            self.haltedStopping(err);
             _ = self.letGo();
             return;
         };
