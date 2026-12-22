@@ -336,6 +336,24 @@ fn Entry(comptime Value: type) type {
     return struct { key: u8, value: Value };
 }
 
+/// What of the parts a client is owed a catch-up sends: ServerEntity sends a head only as it turns
+/// and passengers only as they change, so a head that never turned and what never carries leave
+/// their clients as their spawn did. An item is caught up by its place, motion and data alone.
+fn resent(owed: Parts, head_turned: bool, carries: bool) Parts {
+    var result = owed;
+    result.head = owed.head and head_turned;
+    result.passengers = owed.passengers and carries;
+    return result;
+}
+
+test "a catch-up resends a head only once it turned and passengers only for what carries" {
+    const item = resent(.whole, false, false);
+    try std.testing.expect(item.place and item.velocity and item.data and item.equipment);
+    try std.testing.expect(!item.head and !item.passengers);
+    try std.testing.expectEqual(Parts.whole, resent(.whole, true, true));
+    try std.testing.expectEqual(Parts{ .data = true }, resent(.{ .data = true, .head = true }, false, true));
+}
+
 /// What befell an entity, sent to whoever has it as it is in memory, before anything after.
 /// The entities an entity carries, by their network ids in its order, as
 /// ClientboundSetPassengersPacket lists them: the first steers.
@@ -1493,8 +1511,8 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
                 anyone = anyone or word.* != 0;
             }
             if (!anyone) return;
-            const owed = view.owed;
-            assert(owed.any());
+            assert(view.owed.any());
+            const owed = resent(view.owed, view.head_turned, self.spec.passengers != null);
             tracking.caughtUp(slot, self.set(caught));
             if (!tracking.stale(slot).any()) view.owed = .{};
             // What a packet of these misses leaves its client with, until one sets it anew.
