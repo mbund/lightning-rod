@@ -28,14 +28,39 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe "$TARGET" --fuzz=1
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      # Restored after the warm builds, whose one input would otherwise rerun the whole corpus.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .zig-cache/f
+            !.zig-cache/f/crash
+            !.zig-cache/f/in*
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz for 15 minutes
         working-directory: fuzz
         run: |
+          # A new seed every run, so a push that leaves the fuzzed code alone still searches new
+          # inputs. A rerun of the same run keeps its seed and its failure.
+          seed=$((GITHUB_RUN_ID % 4294967296))
+          printf 'Fuzz seed: %s\n' "$seed"
+          printf 'Corpus inputs restored: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' 2>/dev/null | wc -l)"
           status=0
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed=0 --release=safe "$TARGET" --fuzz || status=$?
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed="$seed" --release=safe "$TARGET" --fuzz || status=$?
           printf 'Fuzzer exit status: %s (124 means the 15-minute budget elapsed)\n' "$status"
+          printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .zig-cache/f
+            !.zig-cache/f/crash
+            !.zig-cache/f/in*
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
       - name: Preserve fuzz failure input
         if: failure()
         uses: actions/upload-artifact@v7
@@ -97,14 +122,40 @@ jobs:
           # are alike, so run together they write one file while a compile reads it.
           bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build -j1 --release=safe -Dverify coverage --fuzz=1
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      # Restored after the warm build, whose one input would otherwise rerun the whole corpus.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .zig-cache/f
+            !.zig-cache/f/crash
+            !.zig-cache/f/in*
+          key: coverage-corpus-${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: coverage-corpus-${{ matrix.name }}-
       - name: Fuzz for 15 minutes
         working-directory: ${{ matrix.directory }}
         run: |
+          # A new seed every run, so a push that leaves the fuzzed code alone still searches new
+          # inputs. A rerun of the same run keeps its seed and its failure. The fuzzer first reruns
+          # every restored input, about 2 s each, before it mutates.
+          seed=$((GITHUB_RUN_ID % 4294967296))
+          printf 'Fuzz seed: %s\n' "$seed"
+          printf 'Corpus inputs restored: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' 2>/dev/null | wc -l)"
           status=0
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed=0 --release=safe -Dverify coverage --fuzz || status=$?
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed="$seed" --release=safe -Dverify coverage --fuzz || status=$?
           printf 'Fuzzer exit status: %s (124 means the 15-minute budget elapsed)\n' "$status"
+          printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .zig-cache/f
+            !.zig-cache/f/crash
+            !.zig-cache/f/in*
+          key: coverage-corpus-${{ matrix.name }}-${{ github.run_id }}
       - name: Preserve fuzz failure input
         if: failure()
         uses: actions/upload-artifact@v7
@@ -114,11 +165,3 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
-      - name: Count fuzz inputs
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ matrix.directory }}
-        run: |
-          # The timeout ends the fuzzer before Zig's report: one more input prints the runs the
-          # cache holds, the warm build's and the 15 minutes' together.
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build -j1 --seed=0 --release=safe -Dverify coverage --fuzz=1 2>&1 | grep -E '^(Runs|Unique runs|Coverage):'
