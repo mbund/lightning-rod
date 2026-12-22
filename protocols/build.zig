@@ -93,13 +93,15 @@ fn addRelease(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     const snapshotter = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = version.minecraft_version });
     const snapshot = snapshotter.namedLazyPath("snapshot");
     const baseline = std.mem.eql(u8, version.minecraft_version, game_data.minecraft_version);
-    const wire = if (baseline) gameplay.module("schema") else generator.schema(.{ .input = snapshotter.namedLazyPath("protocol"), .output = "schema.zig" });
+    // Outputs named by release: under --fuzz every run reruns into a directory hashed from its
+    // arguments alone, not its input files, so runs alike but for their inputs would share it.
+    const wire = if (baseline) gameplay.module("schema") else generator.schema(.{ .input = snapshotter.namedLazyPath("protocol"), .output = b.fmt("schema_{s}.zig", .{name}) });
     const registry = if (baseline) gameplay.module("registry") else generator.registry(.{
         .data = snapshotter.namedLazyPath("data"),
         .snapshot = snapshot,
         .canonical_data = gameplay.namedLazyPath("extracted"),
         .canonical_snapshot = gameplay.namedLazyPath("snapshot"),
-        .output = "registry.zig",
+        .output = b.fmt("registry_{s}.zig", .{name}),
     });
     // The registry packets are encoded once, at build time, by a host program over the same
     // packets.
