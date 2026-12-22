@@ -243,6 +243,21 @@ pub const Tape = struct {
         try self.events.append(self.allocator, .{ .tick = tick, .explorer = explorer, .what = what });
     }
 
+    /// Whether the harness let the guest join at `tick`. Events are noted in tick order.
+    pub fn guestJoined(self: *const Tape, tick: u64) bool {
+        const Order = struct {
+            fn compare(at: u64, event: Event) std.math.Order {
+                return std.math.order(at, event.tick);
+            }
+        };
+        const first = std.sort.lowerBound(Event, self.events.items, tick, Order.compare);
+        for (self.events.items[first..]) |event| {
+            if (event.tick != tick) return false;
+            if (std.mem.eql(u8, event.explorer, "harness") and std.mem.eql(u8, event.what, "guest_join")) return true;
+        }
+        return false;
+    }
+
     pub fn crashAfter(self: *Tape, tick: u64, why: Why, ground: Ground) !void {
         try self.crashes.append(self.allocator, .{ .tick = tick, .why = why, .ground = ground });
     }

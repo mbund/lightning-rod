@@ -216,6 +216,9 @@ const Events = struct {
     generations: [2]u32 = .{ 1, 0 },
     sequence: i32 = 0,
     begun: bool = false,
+    /// The run a replay follows: the guest joins when it joined there. The replay's sessions take
+    /// no comings and goings, so its own slots never say.
+    following: ?*const Tape = null,
 
     /// A fresh world has the host placed in it, a restarted one has it come back as a client does.
     fn init(explorers: []const Explorer, source: std.Random, start: Server.Start) Events {
@@ -273,7 +276,8 @@ fn fuzzTick(server: *Server, events: *Events, tape: *Tape, warm: usize, index: u
         events.begun = true;
         events.sequence = world.sequence;
         // The last guest's slot is held until every observer forgot it.
-        if (world.presence == .join and server.service.occupied[1].load(.acquire)) world.presence = null;
+        const held = if (events.following) |followed| !followed.guestJoined(tick) else server.service.occupied[1].load(.acquire);
+        if (world.presence == .join and held) world.presence = null;
         if (world.presence) |change| try presence(server, events, tape, tick, 1, change);
         for (&events.players, &lists) |*player, *list| if (player.present) {
             list.* = try player.finish();
@@ -675,6 +679,7 @@ fn replayTo(allocator: std.mem.Allocator, explorers: []const Explorer, swarm: *c
     straight.replayed = 0;
     // The events again, as the explorers' own changes to the world are made again.
     var events: Events = .init(explorers, source, .fresh);
+    events.following = straight;
     var counters: [3]u64 = @splat(0);
     var turns = turnsOf(straight.seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = straight.seed };
@@ -839,6 +844,7 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
     after.replayed = 0;
     var generator: std.Random.DefaultPrng = .init(after_seed);
     var events: Events = .init(explorers, generator.random(), .restart);
+    events.following = after;
     var counters: [3]u64 = @splat(0);
     var turns = turnsOf(after_seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = after_seed };
