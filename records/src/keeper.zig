@@ -7,6 +7,14 @@
 //! marker, synced while the keeper goes on. The store commits its pages now and then, at a marker
 //! that is synced and with nothing past it applied, and the log before that is not needed again.
 //!
+//! Every commit writes its marker, but only a commit with rows, or the first one without rows after
+//! one with rows, is synced. A commit without rows after one without rows changes nothing a crash
+//! could lose, so it counts as durable once the commits before it are: an idle server writes a
+//! marker a tick and syncs nothing. A power cut can then take back the markers past the last sync,
+//! so the tick a store opened again recovers may be earlier than the last durable one, but only by
+//! ticks with no rows: the world is the same, and only the tick count goes back. A process that
+//! dies without the power going keeps every marker it wrote, as the kernel holds them.
+//!
 //! What is handed over lies in a ring of bytes. With it full, whoever hands over waits: a disk far
 //! slower than the game slows the game, and nothing is lost.
 
@@ -174,11 +182,17 @@ pub const Keeper = struct {
     commits: std.atomic.Value(u64) = .init(0),
     tick: std.atomic.Value(u64),
     rows_since_commit: std.atomic.Value(bool) = .init(false),
-    /// Commits in the log, those synced, and those the sync under way covers.
+    /// Commits in the log, those durable, and those the sync under way covers. A commit is durable
+    /// once synced, or once the commits before it are if it needs no sync of its own.
     logged: u64 = 0,
     synced: std.atomic.Value(u64) = .init(0),
     syncing: u64 = 0,
     syncing_tick: u64 = 0,
+    /// The last commit that must be synced to be durable: one with rows, or the first after one.
+    sync_through: u64 = 0,
+    /// Whether the last commit had rows. A start counts as one that had, so the first commit
+    /// after it is synced whatever it holds.
+    rows_before: bool = true,
     durable_tick: std.atomic.Value(u64),
     sync_active: bool = false,
     synced_mutex: std.Io.Mutex = .init,
@@ -218,6 +232,8 @@ pub const Keeper = struct {
         tables: [tables_max]Audit = @splat(.{}),
         committed: [tables_max]Audit = @splat(.{}),
         committed_tick: u64 = 0,
+        /// Whether that commit had rows.
+        committed_rows: bool = false,
         /// A stored value, read back to be held to the row that replaces it.
         value: []u8,
     };
@@ -343,14 +359,15 @@ pub const Keeper = struct {
         return space;
     }
 
-    /// Auditing's count as of the last commit, by table number, and the tick of that commit.
-    pub fn audited(self: *Keeper, output: []Audit) struct { tables: []Audit, tick: u64 } {
+    /// Auditing's count as of the last commit, by table number, the tick of that commit, and whether
+    /// it had rows.
+    pub fn audited(self: *Keeper, output: []Audit) struct { tables: []Audit, tick: u64, rows: bool } {
         const audit = self.audit.?;
         self.audit_mutex.lockUncancelable(self.io);
         defer self.audit_mutex.unlock(self.io);
         const count = @min(output.len, self.tables_count);
         @memcpy(output[0..count], audit.committed[0..count]);
-        return .{ .tables = output[0..count], .tick = audit.committed_tick };
+        return .{ .tables = output[0..count], .tick = audit.committed_tick, .rows = audit.committed_rows };
     }
 
     /// The table a number names.
@@ -510,6 +527,7 @@ pub const Keeper = struct {
         try self.settleNow();
         self.syncs = try .init(self.io, self.store.io_mode, self.store.resources.simulated);
         self.stepped = stepped;
+        self.rows_before = true;
         self.stopping.store(false, .release);
         self.running.store(true, .release);
         self.store.journal = &self.journal;
@@ -1017,14 +1035,17 @@ pub const Keeper = struct {
         self.last_tick = tick;
         self.counters.commits.add(1);
         if (!self.rows_in_commit) self.counters.empty_commits.add(1);
-        self.rows_in_commit = false;
+        if (self.rows_in_commit or self.rows_before) self.sync_through = self.logged;
+        self.rows_before = self.rows_in_commit;
         if (self.audit) |audit| {
             self.audit_mutex.lockUncancelable(self.io);
             defer self.audit_mutex.unlock(self.io);
             audit.committed = audit.tables;
             audit.committed_tick = tick;
+            audit.committed_rows = self.rows_in_commit;
         }
-        if (!self.sync_active) try self.beginSync();
+        self.rows_in_commit = false;
+        if (!self.sync_active) try self.syncOrPublish();
         // The store commits its pages only here, between one commit and the next, and only once
         // the log has all of it synced: when what a crash would replay reaches its budget.
         if (self.settling == null and self.unsettled() >= self.settleBudget()) {
@@ -1049,12 +1070,24 @@ pub const Keeper = struct {
             self.syncs.drain() catch |err| return self.logFailure(err);
         } else if (!(self.syncs.poll() catch |err| return self.logFailure(err))) return;
         self.sync_active = false;
+        self.publishDurable(self.syncing, self.syncing_tick);
+        try self.syncOrPublish();
+    }
+
+    /// With no sync under way: one begun if a commit logged since the last needs it, or else every
+    /// commit logged durable at once, as none since the last synced holds rows a crash could lose.
+    fn syncOrPublish(self: *Keeper) !void {
+        assert(!self.sync_active);
+        if (self.sync_through > self.synced.load(.monotonic)) return self.beginSync();
+        if (self.logged > self.synced.load(.monotonic)) self.publishDurable(self.logged, self.last_tick);
+    }
+
+    fn publishDurable(self: *Keeper, commits: u64, tick: u64) void {
         self.synced_mutex.lockUncancelable(self.io);
-        self.synced.store(self.syncing, .release);
-        self.durable_tick.store(self.syncing_tick, .release);
+        self.synced.store(commits, .release);
+        self.durable_tick.store(tick, .release);
         self.synced_changed.broadcast(self.io);
         self.synced_mutex.unlock(self.io);
-        if (self.logged > self.syncing) try self.beginSync();
     }
 
     /// What a crash would have recovery redo: the log since the store last committed its pages, and

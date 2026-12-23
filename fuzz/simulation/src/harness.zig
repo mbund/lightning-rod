@@ -763,6 +763,7 @@ fn replayTo(allocator: std.mem.Allocator, explorers: []const Explorer, swarm: *c
 /// it stopped cleanly. Whether it did.
 fn stoppedAtBound(allocator: std.mem.Allocator, check: *const Check, server: *Server, disk: *SimulatedDisk, tape: *Tape, rows: bool, writer: *std.Io.Writer) !bool {
     const durable = @max(server.keeper.durable_tick.load(.acquire), server.store.durableTick());
+    const settled = server.store.published_durable.load(.acquire);
     if (rows) {
         try tape.keepRowsIfCommitted(server.keeper, tape.bound.?.reached);
         if (tape.rows.items.len > 0) try tape.keepTables(server.keeper, &server.store);
@@ -771,7 +772,7 @@ fn stoppedAtBound(allocator: std.mem.Allocator, check: *const Check, server: *Se
     disk.lift();
     if (!rows) return true;
     if (clean) return keepStopped(allocator, check, tape, disk, writer);
-    return powerCut(allocator, check, tape, .{ .disk = disk.image(.{ .mode = .persist }), .operation = null, .tick = tape.bound.?.reached, .durable = durable, .committed = tape.rows.items.len, .policy = .{ .mode = .persist }, .stopping = false }, writer);
+    return powerCut(allocator, check, tape, .{ .disk = disk.image(.{ .mode = .persist }), .operation = null, .tick = tape.bound.?.reached, .durable = durable, .settled = settled, .committed = tape.rows.items.len, .policy = .{ .mode = .persist }, .stopping = false }, writer);
 }
 
 /// Ticks each fresh start after a crash runs on, once its host is back.
@@ -1026,8 +1027,10 @@ const Cut = struct {
     operation: ?u64,
     /// The tick under way, or just ended.
     tick: u64,
-    /// What it must hold: a commit synced by then at least, and no commit not yet made.
+    /// What it must hold: the last commit durable by then, less any commits before it with no rows
+    /// that were not synced, the store's last durable commit at least, and no commit not yet made.
     durable: u64,
+    settled: u64,
     committed: u64,
     policy: SimulatedDisk.Crash,
     /// Cut while the server stops: it may hold the stop's commit of the last tick instead.
@@ -1130,7 +1133,7 @@ const Cuts = struct {
         const keeper = server.keeper;
         const durable = @max(keeper.durable_tick.load(.acquire), server.store.durableTick());
         const committed = @max(keeper.tick.load(.acquire), server.store.lastTick());
-        return .{ .disk = disk.image(policy), .operation = at, .tick = self.tick, .durable = durable, .committed = committed, .policy = policy, .stopping = self.stopping };
+        return .{ .disk = disk.image(policy), .operation = at, .tick = self.tick, .durable = durable, .settled = server.store.published_durable.load(.acquire), .committed = committed, .policy = policy, .stopping = self.stopping };
     }
 };
 
@@ -1195,8 +1198,9 @@ fn kernelDied(allocator: std.mem.Allocator, check: *const Check, server: *Server
     const committed = @max(server.keeper.tick.load(.acquire), server.store.lastTick());
     const policy: SimulatedDisk.Crash = .{ .mode = cuts.swarm.disk.mode(cuts.random), .seed = cuts.random.int(u64) };
     const image = disk.image(policy);
+    const settled = server.store.published_durable.load(.acquire);
     _ = server.letGo();
-    return powerCut(allocator, check, tape, .{ .disk = image, .operation = disk.cut, .tick = bound.reached, .durable = durable, .committed = committed, .policy = policy, .stopping = false }, writer);
+    return powerCut(allocator, check, tape, .{ .disk = image, .operation = disk.cut, .tick = bound.reached, .durable = durable, .settled = settled, .committed = committed, .policy = policy, .stopping = false }, writer);
 }
 
 /// A seed's straight run, power cut at operations and after ticks as drawn, each disk the cut
@@ -1381,8 +1385,11 @@ fn powerCut(allocator: std.mem.Allocator, check: *const Check, straight: *Tape, 
     };
     defer keeper.close();
     const held = store.lastTick();
-    if (held < cut.durable or held > cut.committed) {
-        try writer.print(where ++ " recovered tick {d}, not one of {d} to {d}\n", arguments ++ .{ held, cut.durable, cut.committed });
+    // The log syncs only commits with rows and the first after each: those past the last such one
+    // that a cut takes back changed nothing, so it may go back by them and no further.
+    const lowest = @max(straight.mustHold(cut.durable), cut.settled);
+    if (held < lowest or held > cut.committed) {
+        try writer.print(where ++ " recovered tick {d}, not one of {d} to {d} (durable {d})\n", arguments ++ .{ held, lowest, cut.committed, cut.durable });
         return false;
     }
     if (held != 0 and !try straight.rowsAgree(&store, keeper.resources, .{ .tick = held, .why = if (cut.stopping) .stop else .operation }, writer)) {

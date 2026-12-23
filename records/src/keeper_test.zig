@@ -197,7 +197,7 @@ const Cuts = struct {
     }
 };
 
-test "a stepped keeper leaves a whole commit, at least the last synced, wherever power is cut" {
+test "a stepped keeper leaves a whole commit, at least the last synced but for ticks with no rows, wherever power is cut" {
     for (0..3) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
@@ -209,6 +209,8 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
         defer for (cuts.images[0..cuts.count]) |image| image.release();
         var states: std.ArrayList(Model) = .empty;
         defer states.deinit(testing.allocator);
+        var had_rows: std.ArrayList(bool) = .empty;
+        defer had_rows.deinit(testing.allocator);
         var model: Model = .{};
         try states.append(testing.allocator, model);
         {
@@ -223,7 +225,10 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
             defer deterministic.disk.hook = null;
             var count: u32 = 0;
             for (1..160) |tick| {
-                for (0..1 + random.uintLessThan(usize, 6)) |_| try write(&world.tables, &model, random, &count);
+                // A third of the ticks have no rows, so some follow others with none.
+                const rows = random.uintLessThan(u8, 3) != 0;
+                if (rows) for (0..1 + random.uintLessThan(usize, 6)) |_| try write(&world.tables, &model, random, &count);
+                try had_rows.append(testing.allocator, rows);
                 _ = try world.store.commit(tick);
                 try states.append(testing.allocator, model);
                 // The keeper and maintenance take their turns between the ticks, as many as drawn.
@@ -245,13 +250,53 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
             try copy.openSized(restarted.io(), 256, 64 * 1024);
             defer copy.close();
             const held: usize = @intCast(copy.store.lastTick());
-            if (held < durable or held > committed) {
-                std.debug.print("seed {d}: a cut with ticks {d} to {d} durable held tick {d}\n", .{ seed, durable, committed, held });
+            // Ticks with no rows after one with none are not synced: a cut may take them back.
+            var lowest: usize = @intCast(durable);
+            while (lowest > 0 and !had_rows.items[lowest - 1] and !(lowest >= 2 and had_rows.items[lowest - 2])) lowest -= 1;
+            if (held < lowest or held > committed) {
+                std.debug.print("seed {d}: a cut with ticks {d} to {d} durable held tick {d}, at least {d}\n", .{ seed, durable, committed, held, lowest });
                 return error.TestUnexpectedResult;
             }
             try expectHolds(&copy.tables, &states.items[held]);
         }
     }
+}
+
+test "commits with no rows after one with none are durable unsynced, and a cut takes back only them" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = 7, .bounds = .{ .disks_max = 4 } });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var model: Model = .{};
+    // Ticks 1 and 5 have rows. Ticks 2 and 6 are the first with none after them, so synced too.
+    // Ticks 3, 4 and 7 to 40 have none after one with none: a cut that keeps nothing unsynced
+    // takes those after 6 back, and every tick was durable once the next began.
+    const image = image: {
+        var world: World = undefined;
+        try world.open(io);
+        defer world.close();
+        try world.keeper.startStepped();
+        var count: u32 = 0;
+        for (1..41) |tick| {
+            if (tick == 1 or tick == 5) for (0..4) |_| try write(&world.tables, &model, random, &count);
+            _ = try world.store.commit(tick);
+            try world.store.waitDurable(world.store.lastCommit());
+            try testing.expectEqual(tick, world.store.durableTick());
+        }
+        const image = deterministic.disk.image(.{ .mode = .discard });
+        world.keeper.stop();
+        try world.keeper.check();
+        break :image image;
+    };
+    defer image.release();
+    var restarted: DeterministicIo = try .init(testing.allocator, .{ .disk = image.image(.{ .mode = .persist }) });
+    defer restarted.deinit();
+    var copy: World = undefined;
+    try copy.open(restarted.io());
+    defer copy.close();
+    try testing.expectEqual(6, copy.store.lastTick());
+    try expectHolds(&copy.tables, &model);
 }
 
 test "a WAL far smaller than what is written is committed early and waits for checkpoints, never full" {

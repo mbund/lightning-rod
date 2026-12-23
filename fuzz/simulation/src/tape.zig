@@ -86,6 +86,8 @@ pub const Tape = struct {
     crashes: std.ArrayList(Crash) = .empty,
     /// Each tick's rows as committed: every table's hash by its number, none for one never written.
     rows: std.ArrayList([]?u64) = .empty,
+    /// Whether each tick's commit had rows, which decides whether the keeper syncs it.
+    had_rows: std.ArrayList(bool) = .empty,
     tables: std.ArrayList(TableName) = .empty,
     /// Room for the largest value a table holds, taken at the first check of rows and kept.
     value: ?[]u8 = null,
@@ -114,6 +116,7 @@ pub const Tape = struct {
         self.crashes.deinit(self.allocator);
         for (self.rows.items) |hashes| self.allocator.free(hashes);
         self.rows.deinit(self.allocator);
+        self.had_rows.deinit(self.allocator);
         for (self.tables.items) |table| self.allocator.free(table.space);
         self.tables.deinit(self.allocator);
     }
@@ -163,7 +166,21 @@ pub const Tape = struct {
         assert(found.tick == tick);
         const hashes = try self.allocator.alloc(?u64, found.tables.len);
         for (hashes, found.tables) |*hash, audit| hash.* = if (audit.begun) audit.rows_hash else null;
+        try self.had_rows.append(self.allocator, found.rows);
         try self.rows.append(self.allocator, hashes);
+    }
+
+    /// The tick a power cut must leave when the keeper called `durable` durable: the last tick at or
+    /// before it whose commit the keeper syncs, one with rows or the first after one with rows. Those
+    /// after it hold no rows, and their markers may be lost. A tick not kept yet counts as synced.
+    pub fn mustHold(self: *const Tape, durable: u64) u64 {
+        var tick = durable;
+        while (tick > 0 and tick <= self.had_rows.items.len) : (tick -= 1) {
+            const rows = self.had_rows.items[tick - 1];
+            const after_rows = tick >= 2 and self.had_rows.items[tick - 2];
+            if (rows or after_rows) break;
+        }
+        return tick;
     }
 
     /// The tick's rows, if its commit reached the keeper, when a run ended in it: a bound or a
