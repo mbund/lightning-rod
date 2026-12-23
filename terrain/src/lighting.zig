@@ -1340,6 +1340,18 @@ pub const Lighting = struct {
         return memory.awaited(.{ .world = world, .x = x, .z = z });
     }
 
+    /// Terrain thread. Every column `frameAwaited` answers yes for now, sorted, at most
+    /// `framesAwaitedCapacity` of them.
+    pub fn framesAwaited(self: *Lighting, out: []memory_light.Key) []memory_light.Key {
+        const memory = self.memory orelse return out[0..0];
+        return memory.awaitedKeys(out);
+    }
+
+    pub fn framesAwaitedCapacity(self: *const Lighting) usize {
+        const memory = self.memory orelse return 0;
+        return memory.awaitedCapacity();
+    }
+
     /// Terrain thread. Whether the frame of a column of the tile at this first column is to be made
     /// from light handed from memory.
     pub fn handedIn(self: *Lighting, world: u32, x: i32, z: i32) bool {

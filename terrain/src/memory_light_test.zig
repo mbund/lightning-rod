@@ -384,12 +384,27 @@ test "a frame made from the light a column had as it went equals one solved from
             compared += try fixture.expectHandedSolved(allocator, &read);
             // A read that found no frame asks for one made from the light in memory as it is now.
             fixture.handed_count = 0;
-            for (0..3) |_| _ = fixture.memory().askFrame(.{ .world = 0, .x = at[0] + random.intRangeAtMost(i32, -1, 1), .z = at[1] + random.intRangeAtMost(i32, -1, 1) });
+            var keys: [3]memory_light.Key = undefined;
+            for (&keys) |*key| {
+                key.* = .{ .world = 0, .x = at[0] + random.intRangeAtMost(i32, -1, 1), .z = at[1] + random.intRangeAtMost(i32, -1, 1) };
+                _ = fixture.memory().askFrame(key.*);
+            }
+            try expectAwaitedListed(allocator, fixture.memory(), &keys);
             try fixture.settle();
             asked += try fixture.expectHandedSolved(allocator, &read);
         }
     }
     try testing.expect(compared > 0 and asked > 0);
+}
+
+/// The columns listed as awaited are sorted, each awaited, and these keys listed when awaited.
+fn expectAwaitedListed(allocator: std.mem.Allocator, memory: *memory_light.MemoryLight, keys: []const memory_light.Key) !void {
+    const listed = memory.awaitedKeys(try allocator.alloc(memory_light.Key, memory.awaitedCapacity()));
+    for (listed, 0..) |key, at| {
+        try testing.expect(memory.awaited(key));
+        if (at != 0) try testing.expectEqual(std.math.Order.lt, listed[at - 1].order(key));
+    }
+    for (keys) |key| try testing.expectEqual(memory.awaited(key), std.sort.binarySearch(memory_light.Key, listed, key, memory_light.Key.order) != null);
 }
 
 /// Every light section of a column, both layers, as levels.
@@ -523,6 +538,7 @@ test "a delivery for a column whose light is on its way waits for it, and its fr
         try testing.expect(!fixture.memory().light.isLit(row));
         // A delivery that found no frame is told it comes, never to solve the tile.
         try testing.expectEqual(memory_light.Coming.coming, fixture.memory().askFrame(key));
+        try expectAwaitedListed(allocator, fixture.memory(), &.{key});
         asked += 1;
     }
     try testing.expect(asked > 8);

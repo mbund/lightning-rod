@@ -54,6 +54,16 @@ pub const Key = struct {
         return a.z < b.z;
     }
 
+    fn lessThan(_: void, a: Key, b: Key) bool {
+        return a.before(b);
+    }
+
+    pub fn order(a: Key, b: Key) std.math.Order {
+        if (a.before(b)) return .lt;
+        if (b.before(a)) return .gt;
+        return .eq;
+    }
+
     fn near(a: Key, b: Key) bool {
         return a.world == b.world and @abs(@as(i64, a.x) - b.x) <= 1 and @abs(@as(i64, a.z) - b.z) <= 1;
     }
@@ -1333,6 +1343,33 @@ pub const MemoryLight = struct {
             if (used and entry.ready and std.meta.eql(entry.key, key)) return true;
         }
         return false;
+    }
+
+    /// Terrain thread. Every column `awaited` answers yes for now, sorted, at most
+    /// `awaitedCapacity` of them.
+    pub fn awaitedKeys(self: *MemoryLight, out: []Key) []Key {
+        assert(out.len >= self.awaitedCapacity());
+        var count: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+            defer self.mutex.unlock(self.owner.deps.chunks.io);
+            for (self.requests[0..self.request_count]) |request| {
+                if (request.answer != .asked) continue;
+                out[count] = request.key;
+                count += 1;
+            }
+            if (self.handed_any) for (self.handover.entries, self.handover.used) |entry, used| {
+                if (!used or !entry.ready) continue;
+                out[count] = entry.key;
+                count += 1;
+            };
+        }
+        std.mem.sortUnstable(Key, out[0..count], {}, Key.lessThan);
+        return out[0..count];
+    }
+
+    pub fn awaitedCapacity(self: *const MemoryLight) usize {
+        return self.requests.len + self.handover.entries.len;
     }
 
     /// Terrain thread. A read found no frame kept for this column. Answers whether its frame comes

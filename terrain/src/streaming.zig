@@ -923,7 +923,11 @@ pub const Streaming = struct {
     /// Where each player's look through its unsent columns stopped, and the pass it stopped in:
     /// the pass's next round goes on from there instead of looking at the same columns again.
     cohort_ranks: []CohortRank,
-    awaited_memo: AwaitedMemo,
+    /// The columns whose frames light in memory had on their way when the pass first asked,
+    /// sorted, and that pass.
+    awaited_frames: []memory_light.Key,
+    awaited_count: usize = 0,
+    awaited_pass: u64 = 0,
     passes: u64 = 0,
     setup_players: lightning_rod.system.IndexSet,
     publication_players: lightning_rod.system.IndexSet,
@@ -1180,7 +1184,7 @@ pub const Streaming = struct {
             .occupied_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .urgent_waits = try allocator.alloc(?u64, streams.len),
             .cohort_ranks = try allocator.alloc(CohortRank, streams.len),
-            .awaited_memo = try .init(allocator),
+            .awaited_frames = try allocator.alloc(memory_light.Key, deps.lighting.framesAwaitedCapacity()),
             .setup_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .publication_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .source_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
@@ -1611,40 +1615,6 @@ pub const Streaming = struct {
 
     /// Passes start at 1, so the zero pass marks a rank no pass left.
     const CohortRank = struct { pass: u64 = 0, rank: usize = 0 };
-
-    /// Whether a column's frame is on its way, as a pass first found it, by column. Players who
-    /// stand together look at the same columns, and the pass's planning changes none of the
-    /// answers. A column another takes the slot of is asked again.
-    const AwaitedMemo = struct {
-        const slots = 4096;
-        const Entry = struct { pass: u64 = 0, world: u32 = 0, at: Position = .{ .x = 0, .z = 0 }, awaited: bool = false };
-        entries: *[slots]Entry,
-
-        fn init(allocator: std.mem.Allocator) !AwaitedMemo {
-            const entries = try allocator.create([slots]Entry);
-            @memset(entries, .{});
-            return .{ .entries = entries };
-        }
-
-        fn slot(self: AwaitedMemo, world: u32, at: Position) *Entry {
-            const x: u32 = @bitCast(at.x);
-            const z: u32 = @bitCast(at.z);
-            const hash = (x *% 0x9e3779b1) ^ (z *% 0x85ebca77) ^ (world *% 0xc2b2ae3d);
-            return &self.entries[(hash ^ (hash >> 16)) % slots];
-        }
-
-        fn get(self: AwaitedMemo, pass: u64, world: u32, at: Position) ?bool {
-            assert(pass != 0);
-            const entry = self.slot(world, at);
-            if (entry.pass != pass or entry.world != world or !std.meta.eql(entry.at, at)) return null;
-            return entry.awaited;
-        }
-
-        fn put(self: AwaitedMemo, pass: u64, world: u32, at: Position, coming: bool) void {
-            assert(pass != 0);
-            self.slot(world, at).* = .{ .pass = pass, .world = world, .at = at, .awaited = coming };
-        }
-    };
 
     /// A read found no current frame for a column: it is made from light in memory, or else its
     /// tile is.
@@ -3706,24 +3676,32 @@ pub const Streaming = struct {
 
     /// Whether a column's frame is on its way: from light in memory, or its tile queued.
     fn awaited(self: *const Streaming, world: u32, at: Position) bool {
+        return self.tileAwaited(world, at) or self.deps.lighting.frameAwaited(world, at.x, at.z);
+    }
+
+    /// Whether a column's tile is queued for this thread to produce.
+    fn tileAwaited(self: *const Streaming, world: u32, at: Position) bool {
         const tile: Position = .{ .x = @divFloor(at.x, warm_tile), .z = @divFloor(at.z, warm_tile) };
         if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, tile)) return true;
         for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, tile)) return true;
-        return self.deps.lighting.frameAwaited(world, at.x, at.z);
+        return false;
     }
 
-    /// `awaited` as the pass's planning first found it. Light in memory changes only between
-    /// ticks, which any answer may already be behind, and what this thread waits on does not
-    /// change while it plans.
+    /// `awaited` with light in memory as the pass first found it, taken whole at once. Light in
+    /// memory changes only between ticks, which any answer may already be behind.
     fn awaitedThisPass(self: *Streaming, world: u32, at: Position) bool {
-        if (self.awaited_memo.get(self.passes, world, at)) |known| return known;
-        const answer = self.awaited(world, at);
-        self.awaited_memo.put(self.passes, world, at, answer);
-        return answer;
+        assert(self.passes != 0);
+        if (self.tileAwaited(world, at)) return true;
+        if (self.awaited_pass != self.passes) {
+            self.awaited_count = self.deps.lighting.framesAwaited(self.awaited_frames).len;
+            self.awaited_pass = self.passes;
+        }
+        const key: memory_light.Key = .{ .world = world, .x = at.x, .z = at.z };
+        return std.sort.binarySearch(memory_light.Key, self.awaited_frames[0..self.awaited_count], key, memory_light.Key.order) != null;
     }
 
     /// The nearest column a stream is still to send whose frame is not on its way.
-    fn nearestUnsent(self: *const Streaming, index: usize) ?Position {
+    fn nearestUnsent(self: *Streaming, index: usize) ?Position {
         const side: usize = @intCast(2 * self.deliveryRadius() + 1);
         const stream = self.streams[index];
         const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
@@ -3738,7 +3716,7 @@ pub const Streaming = struct {
             rank = word * 64 + @as(usize, @ctz(available));
             if (rank >= side * side) return null;
             const at = self.order.at(stream.center, rank);
-            if (!self.awaited(self.views[index].world, at)) return at;
+            if (!self.awaitedThisPass(self.views[index].world, at)) return at;
             rank += 1;
         }
         return null;
@@ -4725,25 +4703,4 @@ test "a tick's batches count once against what may go unacknowledged, as vanilla
     sender.pace(view, 0, .client);
     try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
     try std.testing.expectEqual(@as(f32, 1), sender.quota);
-}
-
-test "a column's awaited answer is kept for its pass alone, and a column taking its slot is asked again" {
-    const memo = try Streaming.AwaitedMemo.init(std.testing.allocator);
-    defer std.testing.allocator.destroy(memo.entries);
-    const at: Streaming.Position = .{ .x = 3, .z = -7 };
-    try std.testing.expectEqual(null, memo.get(1, 0, at));
-    memo.put(1, 0, at, true);
-    try std.testing.expectEqual(true, memo.get(1, 0, at).?);
-    // Another pass, world or column asks again.
-    try std.testing.expectEqual(null, memo.get(2, 0, at));
-    try std.testing.expectEqual(null, memo.get(1, 1, at));
-    try std.testing.expectEqual(null, memo.get(1, 0, .{ .x = 3, .z = -6 }));
-    // A column sharing the slot replaces it, and the first is asked again.
-    const other = for (0..Streaming.AwaitedMemo.slots * 16) |offset| {
-        const candidate: Streaming.Position = .{ .x = @intCast(offset), .z = 0 };
-        if (memo.slot(0, candidate) == memo.slot(0, at) and !std.meta.eql(candidate, at)) break candidate;
-    } else unreachable;
-    memo.put(1, 0, other, false);
-    try std.testing.expectEqual(false, memo.get(1, 0, other).?);
-    try std.testing.expectEqual(null, memo.get(1, 0, at));
 }
