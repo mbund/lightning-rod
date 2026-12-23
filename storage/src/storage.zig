@@ -606,7 +606,7 @@ pub const DiskCache = struct {
         assert(store.inflight_reads == 0 and store.writing_pages.len == 0);
         store.failed = true;
         // A new identity makes every lookup derived from the old pages stale.
-        var metadata: format.Metadata = .{ .identity = undefined };
+        var metadata: format.Metadata = .{ .identity = undefined, .boot = store.boot };
         try store.io.randomSecure(&metadata.identity);
         for (&metadata.spaces, store.metadata.spaces) |*fresh, space| {
             fresh.name = space.name;
@@ -618,6 +618,8 @@ pub const DiskCache = struct {
         const page = metadata.encode();
         format.seal(block, 0, 0, 0, &page);
         try store.database.writePositionalAll(store.io, block, 0);
+        if (store.header == .closed) try store.syncDisposable();
+        store.header = .open;
         // A page still pinned by a borrower stays valid for that borrower and is never found again.
         for (store.cache, 0..) |*entry, index| {
             if (entry.token != store.cache_token) continue;
@@ -627,7 +629,6 @@ pub const DiskCache = struct {
         store.locations.clear();
         store.metadata = metadata;
         store.saved = metadata;
-        store.ahead = false;
         store.mutation += 1;
         store.failed = false;
         // A write that failed latched the file as unusable. The file is a new one now, and
@@ -664,11 +665,35 @@ pub const DiskCache = struct {
             }
             try store.writeDisposable(ids[0..count], owners[0..count], bytes[0..count]);
         }
-        if (!store.ahead and std.meta.eql(store.metadata, store.saved)) return;
-        const page = store.metadata.encode();
-        try store.writeDisposable(&.{0}, &.{0}, &.{&page});
+        if (store.header != .ahead and std.meta.eql(store.metadata, store.saved)) return;
+        try store.writeHeader(store.metadata, .open);
         store.saved = store.metadata;
-        store.ahead = false;
+    }
+
+    /// Publishes, syncs the file and its directory, and marks the file closed, synced too: the next
+    /// process trusts it after any restart, the machine's too. Writes after it open it again. For a
+    /// clean stop, once every other user is done: a damaged or discarded file is left as it is.
+    pub fn close(self: *DiskCache) Error!void {
+        const store = &self.store;
+        const io = store.io;
+        self.users.lockUncancelable(io);
+        defer self.users.unlock(io);
+        if (self.state.load(.acquire) != .ready) return;
+        try self.publish();
+        if (store.header == .closed) return;
+        const mutation = store.beginMutation();
+        defer mutation.end();
+        const operation = store.enter(.pages);
+        defer operation.end();
+        const lease = store.resources.acquireBuffers(store.cache_token);
+        defer lease.end();
+        errdefer store.failed = true;
+        try store.check();
+        // Everything the mark vouches for is on the disk before it, the file's name too.
+        try store.syncDisposable();
+        Store.syncDirectory(io, store.directory) catch |err| return Store.fileFailure(err);
+        try store.writeHeader(store.saved, .closed);
+        try store.syncDisposable();
     }
 };
 
@@ -763,6 +788,20 @@ pub const Damage = struct {
 var openings: std.atomic.Value(u64) = .init(0);
 
 pub const Store = struct {
+    /// What a disposable store's header says of its pages, in its sequence, which only a store with
+    /// a WAL counts. A cache is never synced while it runs, so a power cut or an OS crash can keep
+    /// any of its writes and lose any other: opened again, it is trusted closed, or open in the
+    /// boot it was written in, whose writes all reached the kernel, and never ahead.
+    pub const Header = enum(u64) {
+        /// Published: the pages it names are the ones written.
+        open = 0,
+        /// Pages were written in place since it was published, which the next publish ends.
+        ahead = 1,
+        /// Published, synced, then marked so and synced again by a clean close. A header that
+        /// replaces it is synced before any page is written after it.
+        closed = 2,
+    };
+
     pub const Mutation = struct {
         store: *Store,
         owns: bool,
@@ -918,9 +957,10 @@ pub const Store = struct {
     opened: u64,
     caches: ?*DiskCache = null,
     disposable: bool = false,
-    /// A disposable store's header on disk says pages were written in place since it was
-    /// published. The next publish clears it.
-    ahead: bool = false,
+    /// What a disposable store's header written last says.
+    header: Header = .open,
+    /// The boot a disposable store was opened in, which every header it writes names.
+    boot: system.boot.Id = system.boot.unknown,
     mutex: std.Io.Mutex = .init,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
     writer: std.Thread.Id = 0,
@@ -1036,7 +1076,7 @@ pub const Store = struct {
         const configuration: Options = .{ .path = path, .io_mode = self.io_mode, .readers = 2, .maximum_wal_pages = 256, .maximum_pages = options.maximum_pages, .damage = self.damage };
         child.* = DiskCache.init(self.allocator, self.io, configuration) catch |err| reset: {
             switch (err) {
-                error.Corrupt, error.UnsupportedFormat, error.NoSpace => {},
+                error.Corrupt, error.UnsupportedFormat, error.NoSpace, error.Rebooted => {},
                 else => return err,
             }
             // Everything in it can be derived again, at the cost of a cold start. An
@@ -1055,6 +1095,15 @@ pub const Store = struct {
         child.next = self.caches;
         self.caches = child;
         return child;
+    }
+
+    /// Closes every cache it opened, as a clean stop does, so each is trusted after any restart.
+    /// One that fails to is not, and the next process starts it cold after a power cut.
+    pub fn closeCaches(self: *Store) void {
+        var cache = self.caches;
+        while (cache) |entry| : (cache = entry.next) entry.close() catch |err| {
+            std.log.warn("event=disk_cache_close_failed reason={t} file={s}", .{ err, entry.store.name });
+        };
     }
 
     fn initialize(self: *Store, allocator: std.mem.Allocator, io: std.Io, options: Options, disposable: bool) !void {
@@ -1111,10 +1160,11 @@ pub const Store = struct {
         var metadata: format.Metadata = undefined;
         const new = (try database.stat(io)).size == 0;
         var valid_database = true;
+        const boot = if (disposable) system.boot.id(io) else system.boot.unknown;
         if (new) {
             var identity: [16]u8 = undefined;
             try io.randomSecure(&identity);
-            metadata = .{ .identity = identity };
+            metadata = .{ .identity = identity, .boot = boot };
             var block: format.Block = undefined;
             const page = metadata.encode();
             format.seal(&block, 0, 0, 0, &page);
@@ -1194,8 +1244,17 @@ pub const Store = struct {
         resources.maintenance_owner.store(cache_token, .release);
         defer self.releaseMaintenanceBuffers();
         if (disposable) {
-            if (!valid_database or self.metadata.sequence != 0 or self.metadata.pages > options.maximum_pages) return error.Corrupt;
+            if (!valid_database or self.metadata.pages > options.maximum_pages) return error.Corrupt;
+            self.header = std.enums.fromInt(Header, self.metadata.sequence) orelse return error.Corrupt;
+            if (!new) switch (self.header) {
+                .open => if (std.mem.eql(u8, &boot, &system.boot.unknown) or !std.mem.eql(u8, &self.metadata.boot, &boot)) return error.Rebooted,
+                .ahead => return error.Corrupt,
+                .closed => {},
+            };
             if ((try database.stat(io)).size != self.metadata.pages * format.block_size) return error.Corrupt;
+            self.metadata.sequence = 0;
+            self.saved.sequence = 0;
+            self.boot = boot;
         } else try self.recover(valid_database, options.metrics);
         recovery_started.end();
         if (options.metrics) |registry| {
@@ -2086,17 +2145,28 @@ pub const Store = struct {
         self.wal_bytes.add(count * @sizeOf(format.Frame));
     }
 
+    /// A disposable store's header, saying `header` of `metadata`'s pages. One that replaces a
+    /// closed header is synced: nothing written after it may reach the disk before it.
+    fn writeHeader(self: *Store, metadata: format.Metadata, header: Header) Error!void {
+        var marked = metadata;
+        marked.sequence = @intFromEnum(header);
+        marked.boot = self.boot;
+        const page = marked.encode();
+        try self.writeDisposable(&.{0}, &.{0}, &.{&page});
+        if (self.header == .closed) try self.syncDisposable();
+        self.header = header;
+    }
+
+    fn syncDisposable(self: *Store) Error!void {
+        assert(self.disposable);
+        self.database.sync(self.io) catch |err| return self.writeFailure(fileFailure(err), self.name);
+    }
+
     fn writeDisposable(self: *Store, ids: []const u64, owners: []const u32, pages: []const []const u8) Error!void {
         assert(self.disposable and ids.len <= batch_size);
         // The header says so before the first page goes ahead of it, and opening refuses a
         // file whose header says so.
-        if (!self.ahead and std.mem.indexOfNone(u64, ids, &.{0}) != null) {
-            var marked = self.saved;
-            marked.sequence = 1;
-            const header = marked.encode();
-            try self.writeDisposable(&.{0}, &.{0}, &.{&header});
-            self.ahead = true;
-        }
+        if (self.header != .ahead and std.mem.indexOfNone(u64, ids, &.{0}) != null) try self.writeHeader(self.saved, .ahead);
         var requests: [batch_size]backend.Io.Write = undefined;
         var numbers: [batch_size]u64 = undefined;
         var count: usize = 0;

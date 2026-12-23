@@ -131,7 +131,7 @@ fn follow(io: std.Io, segment: []const u8) !void {
 /// `followed` if one is named: the server refuses to start, with the file named and every byte on
 /// the disk as it was after the flip.
 fn expectRefused(allocator: std.mem.Allocator, disk: *storage.system.SimulatedDisk, file: []const u8, offset: u64, blamed: []const u8, followed: ?[]const u8) !void {
-    var copy: DeterministicIo = try .init(allocator, .{ .seed = 2, .disk = disk.image(.{ .mode = .persist }) });
+    var copy: DeterministicIo = try .init(allocator, .{ .seed = 2, .disk = disk.image(.{ .mode = .persist, .power = false }) });
     defer copy.deinit();
     const io = copy.io();
     if (followed) |segment| try follow(io, segment);
@@ -196,7 +196,7 @@ test "a damaged world file stops the server, named, with nothing written, and a 
 
     // The cache is derived: damaged, it is replaced and the server starts.
     {
-        var copy: DeterministicIo = try .init(allocator, .{ .seed = 2, .disk = deterministic.disk.image(.{ .mode = .persist }) });
+        var copy: DeterministicIo = try .init(allocator, .{ .seed = 2, .disk = deterministic.disk.image(.{ .mode = .persist, .power = false }) });
         defer copy.deinit();
         const copy_io = copy.io();
         try flip(copy_io, "world.cache", 100);
@@ -221,7 +221,7 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     // After a crash the log holds ticks the store does not, in the segment the store's control
     // names. A clean stop leaves it empty and unneeded.
     {
-        var crashed: DeterministicIo = try .init(allocator, .{ .seed = 3, .disk = deterministic.disk.image(.{ .mode = .persist }) });
+        var crashed: DeterministicIo = try .init(allocator, .{ .seed = 3, .disk = deterministic.disk.image(.{ .mode = .persist, .power = false }) });
         defer crashed.deinit();
         {
             var running: Server = undefined;

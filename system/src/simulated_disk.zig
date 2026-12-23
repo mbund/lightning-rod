@@ -24,7 +24,14 @@ pub const SimulatedDisk = struct {
     /// What a counted operation does: writes, lengths set, syncs of a file or a directory, names
     /// created, renamed or removed.
     pub const Kind = enum { writes, lengths, syncs, names, directory_syncs };
-    pub const Crash = struct { mode: Mode, seed: u64 = 0 };
+    /// What a crash keeps, by `mode`. `power`: the kernel went down with it, a power cut or an OS
+    /// crash, so the restart is a new boot. Without, only the process ended: the kernel lives on
+    /// with every write it was given, so nothing is lost, and the boot is the same.
+    pub const Crash = struct {
+        mode: Mode,
+        seed: u64 = 0,
+        power: bool = true,
+    };
 
     /// Holds the reads or writes at an offset of a file, on one thread, until released: for tests
     /// of what another thread does meanwhile.
@@ -66,6 +73,10 @@ pub const SimulatedDisk = struct {
     const nobody = std.math.maxInt(u32);
     /// A block of zeros nothing stores: holes and growth cost nothing.
     const zero: u32 = std.math.maxInt(u32);
+    /// Where Linux gives the boot's id, a file of its own here: what `boot` says, whatever
+    /// the disk holds. Its handle names `boot_node`.
+    pub const boot_id_path = "/proc/sys/kernel/random/boot_id";
+    const boot_node: u32 = nobody - 1;
 
     pub const Bounds = struct {
         /// What the files of one disk hold at most, each file the larger of its working and
@@ -353,6 +364,8 @@ pub const SimulatedDisk = struct {
     read_gate: ?*Gate = null,
     write_gate: ?*Gate = null,
     hook: ?Hook = null,
+    /// The boot the machine is in: a crash with the power goes on to the next.
+    boot: u64 = 0,
 
     /// Gives every block back, and the slot with them.
     pub fn release(self: *SimulatedDisk) void {
@@ -408,11 +421,27 @@ pub const SimulatedDisk = struct {
         return count;
     }
 
+    /// The boot id file's bytes from `offset`, written as Linux writes its own.
+    fn readBoot(self: *const SimulatedDisk, data: []const []u8, offset: u64) usize {
+        var buffer: [37]u8 = undefined;
+        const text = std.fmt.bufPrint(&buffer, "00000000-0000-4000-8000-{x:0>12}\n", .{self.boot}) catch unreachable;
+        var at: usize = @intCast(@min(offset, text.len));
+        const begin = at;
+        for (data) |bytes| {
+            const count = @min(bytes.len, text.len - at);
+            @memcpy(bytes[0..count], text[at..][0..count]);
+            at += count;
+        }
+        return at - begin;
+    }
+
     /// What a restart would find after power was cut now: a disk of its own on the same blocks,
-    /// nothing open on it.
+    /// nothing open on it. A new boot, unless `policy` says the power stayed on.
     pub fn image(self: *SimulatedDisk, policy: Crash) *SimulatedDisk {
+        assert(policy.power or policy.mode == .persist);
         const result = self.disks.disk();
         result.serial_next = self.serial_next;
+        result.boot = self.boot + @intFromBool(policy.power);
         var prng: std.Random.DefaultPrng = .init(policy.seed);
         const pending: usize = self.changes_count;
         const kept = switch (policy.mode) {
@@ -1073,6 +1102,10 @@ pub const SimulatedDisk = struct {
                 const self = disk(raw);
                 self.lock();
                 defer self.unlock();
+                if (std.mem.eql(u8, path, boot_id_path)) {
+                    if (options.isWrite()) return error.AccessDenied;
+                    return .{ .handle = try self.opened(boot_node), .flags = .{ .nonblocking = false } };
+                }
                 const node = try self.resolve(self.nodeOf(dir.handle), path);
                 if (self.nodes[node].kind != .file and (options.isWrite() or !options.allow_directory)) return error.IsDir;
                 const handle = try self.opened(node);
@@ -1233,6 +1266,7 @@ pub const SimulatedDisk = struct {
                 self.lock();
                 defer self.unlock();
                 const index = self.nodeOf(file.handle);
+                if (index == boot_node) return self.readBoot(data, offset);
                 const node = &self.nodes[index];
                 if (node.kind != .file) return error.IsDir;
                 const length = node.working_len;

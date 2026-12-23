@@ -127,8 +127,15 @@ pub const Metadata = struct {
     free_count: u16 = 0,
     free_pages: u64 = 0,
     spaces: [maximum_spaces]Space = @splat(.{}),
+    /// A cache's: the boot it was written in, as `system.boot` reads it. None for a database.
+    boot: [16]u8 = @splat(0),
 
     pub const Space = struct { name: [maximum_name]u8 = @splat(0), length: u8 = 0, root: u64 = 0 };
+    /// After the spaces.
+    const boot_offset = 72 + maximum_spaces * 80;
+    comptime {
+        std.debug.assert(boot_offset + 16 <= page_size);
+    }
 
     pub fn encode(self: *const Metadata) Page {
         var bytes: Page = @splat(0);
@@ -146,12 +153,13 @@ pub const Metadata = struct {
             @memcpy(bytes[at + 1 ..][0..maximum_name], &space.name);
             put(u64, &bytes, at + 64, space.root);
         }
+        @memcpy(bytes[boot_offset..][0..16], &self.boot);
         return bytes;
     }
 
     pub fn decode(bytes: *const Page) Error!Metadata {
         if (!std.mem.eql(u8, bytes[0..8], "LRMETA03")) return error.UnsupportedFormat;
-        var self: Metadata = .{ .identity = bytes[8..24].*, .sequence = get(u64, bytes, 24), .tick = get(u64, bytes, 32), .pages = get(u64, bytes, 40), .free = get(u64, bytes, 48), .free_pages = get(u64, bytes, 56), .free_count = get(u16, bytes, 64) };
+        var self: Metadata = .{ .identity = bytes[8..24].*, .sequence = get(u64, bytes, 24), .tick = get(u64, bytes, 32), .pages = get(u64, bytes, 40), .free = get(u64, bytes, 48), .free_pages = get(u64, bytes, 56), .free_count = get(u16, bytes, 64), .boot = bytes[boot_offset..][0..16].* };
         if (self.pages == 0 or self.free >= self.pages or self.free_pages >= self.pages or self.free_count > free_batch or self.free_count > self.free_pages or
             (self.free == 0) != (self.free_count == 0) or (self.free == 0) != (self.free_pages == 0)) return error.Corrupt;
         for (&self.spaces, 0..) |*space, index| {

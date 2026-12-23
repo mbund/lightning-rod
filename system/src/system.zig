@@ -21,6 +21,8 @@ pub const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
 pub const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 /// What a fuzzer draws of its disk's faults, none for a plain test.
 pub const DiskFaults = @import("disk_faults.zig").DiskFaults;
+/// The id of the boot the machine is in, read through the Io.
+pub const boot = @import("boot.zig");
 /// Seeded models of a subject against a reference, run from seeds or fuzzer bytes.
 pub const model = @import("model.zig");
 
@@ -37,6 +39,7 @@ test {
     _ = @import("simulated_disk.zig");
     _ = @import("simulated_disk_test.zig");
     _ = @import("disk_faults.zig");
+    _ = @import("boot.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
     _ = @import("reserved.zig");

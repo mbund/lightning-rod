@@ -124,6 +124,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: world_import.Optio
         defer store.deinit();
         var importer = try world_import.Import.init(allocator, io, options, &store, &metrics);
         try importer.run();
+        // What it baked is trusted by the server after any restart, the machine's too.
+        store.closeCaches();
         var skipped: std.json.ObjectMap = .empty;
         defer skipped.deinit(allocator);
         var iterator = importer.skipped.iterator();

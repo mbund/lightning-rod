@@ -772,6 +772,88 @@ test "a published disposable cache opens with its pages" {
     try std.testing.expectEqual(@as(u8, 8), read[0]);
 }
 
+/// A cache with one page of `value` under its root, published, then closed as a clean stop closes
+/// it if `close`, then, if `again`, the page written again and published, as a store does after a
+/// reload that did not take.
+fn writeCache(io: std.Io, options: storage.Store.Options, value: u8, close: bool, again: bool) !void {
+    var owner = try storage.Store.init(std.testing.allocator, io, options);
+    defer owner.deinit();
+    const cache = try owner.openCache(".cache", .{});
+    const space = try cache.openSpace("records");
+    var ids: [1]storage.PageId = undefined;
+    try space.allocatePages(&ids);
+    const page: storage.Page = @splat(value);
+    try space.writePages(&.{.{ .id = ids[0], .source = &page }});
+    try space.setRoot(ids[0]);
+    try cache.publish();
+    if (close) owner.closeCaches();
+    if (!again) return;
+    const rewritten: storage.Page = @splat(value +% 1);
+    try space.writePages(&.{.{ .id = ids[0], .source = &rewritten }});
+    try cache.publish();
+}
+
+/// The cache's page under its root when opened again, or null if it started cold.
+fn cachedValue(io: std.Io, options: storage.Store.Options) !?u8 {
+    var owner = try storage.Store.init(std.testing.allocator, io, options);
+    defer owner.deinit();
+    const cache = try owner.openCache(".cache", .{});
+    const space = try cache.openSpace("records");
+    const root = try space.getRoot() orelse return null;
+    var read: storage.Page = undefined;
+    try space.readPages(&.{.{ .id = root, .destination = &read }});
+    return read[0];
+}
+
+test "a cache is trusted after a process ends or a clean stop, and after a power cut only if it was closed" {
+    const options: storage.Store.Options = .{ .path = "cache-boots", .io_mode = .standard, .maximum_wal_pages = 64 };
+    // A killed process: its writes all reached the kernel, which lives on.
+    {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        try writeCache(deterministic.io(), options, 7, false, false);
+        deterministic.disk.crash(.{ .mode = .persist, .power = false });
+        try std.testing.expectEqual(@as(?u8, 7), try cachedValue(deterministic.io(), options));
+    }
+    // A clean stop, then a restart with the machine up.
+    {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        try writeCache(deterministic.io(), options, 7, true, false);
+        try std.testing.expectEqual(@as(?u8, 7), try cachedValue(deterministic.io(), options));
+    }
+    for (std.enums.values(SimulatedDisk.Mode)) |mode| {
+        errdefer std.debug.print("mode={t}\n", .{mode});
+        // A clean stop, then the machine rebooted, or lost power after the stop: synced, it all stayed.
+        {
+            var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+            defer deterministic.deinit();
+            try writeCache(deterministic.io(), options, 7, true, false);
+            deterministic.disk.crash(.{ .mode = mode, .seed = 1 });
+            try std.testing.expectEqual(@as(?u8, 7), try cachedValue(deterministic.io(), options));
+            // Only read since, it stays closed.
+            deterministic.disk.crash(.{ .mode = mode, .seed = 2 });
+            try std.testing.expectEqual(@as(?u8, 7), try cachedValue(deterministic.io(), options));
+        }
+        // A power cut or an OS crash while it ran: whatever the disk kept, it starts cold.
+        {
+            var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+            defer deterministic.deinit();
+            try writeCache(deterministic.io(), options, 7, false, false);
+            deterministic.disk.crash(.{ .mode = mode, .seed = 1 });
+            try std.testing.expectEqual(@as(?u8, null), try cachedValue(deterministic.io(), options));
+        }
+        // Closed, then written again, then the power cut: the mark is gone before the page changed.
+        {
+            var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+            defer deterministic.deinit();
+            try writeCache(deterministic.io(), options, 7, true, true);
+            deterministic.disk.crash(.{ .mode = mode, .seed = 1 });
+            try std.testing.expectEqual(@as(?u8, null), try cachedValue(deterministic.io(), options));
+        }
+    }
+}
+
 test "a cache page found damaged after the cache opened is corrupt and names no file, the world is not damaged" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

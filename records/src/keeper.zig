@@ -540,11 +540,13 @@ pub const Keeper = struct {
         self.stepped = false;
     }
 
-    /// Everything handed over is in the store and durable, and the store is the caller's alone.
+    /// Everything handed over is in the store and durable, and the store is the caller's alone. Its
+    /// caches are closed, trusted after any restart, until they are written again.
     pub fn stop(self: *Keeper) void {
         if (!self.halt()) return;
         if (self.failed.load(.acquire)) return;
-        self.settleNow() catch |err| self.fail(err);
+        self.settleNow() catch |err| return self.fail(err);
+        self.store.closeCaches();
     }
 
     /// The thread stops as a crash would leave the files: the store commits nothing more, so what

@@ -664,7 +664,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
             break;
         }
         try tape.crashAfter(tick, reason, ground);
-        const image = deterministic.disk.image(.{ .mode = .persist });
+        const image = deterministic.disk.image(.{ .mode = .persist, .power = false });
         // The last tick's crash waits for the stop after it, which the check holds to it.
         if (reason == .last) {
             last = image;
@@ -699,7 +699,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
     const since = clock.now();
     // A stop the disk filled under was let go as a crash: the crash after the last tick checks
     // what it left, and no stop anchors it.
-    const stopped: ?*SimulatedDisk = if (server.damage.name() == null) deterministic.disk.image(.{ .mode = .persist }) else null;
+    const stopped: ?*SimulatedDisk = if (server.damage.name() == null) deterministic.disk.image(.{ .mode = .persist, .power = false }) else null;
     const agreed = try fuzzCrash(allocator, &check, explorers, tape, tape.crashes.items[tape.crashes.items.len - 1], image, stopped, writer);
     clock.checked(since);
     return agreed;
@@ -806,11 +806,11 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
         var checking: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image, .faults = check.swarm.disk });
         defer checking.deinit();
         if (!try recovered(allocator, &checking, check, straight, crash, writer)) return false;
-        break :recovered_disk checking.disk.image(.{ .mode = .persist });
+        break :recovered_disk checking.disk.image(.{ .mode = .persist, .power = false });
     };
     var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = recovered_disk, .faults = check.swarm.disk });
     defer first.deinit();
-    var second: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = first.disk.image(.{ .mode = .persist }), .faults = check.swarm.disk });
+    var second: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = first.disk.image(.{ .mode = .persist, .power = false }), .faults = check.swarm.disk });
     defer second.deinit();
     assert(first.elapsed == 0 and second.elapsed == 0);
     assert(std.meta.eql(first.prng, second.prng) and std.meta.eql(first.disk.latency_random, second.disk.latency_random));
@@ -829,7 +829,7 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     // a start from it at other ticks, so it records its own events and the next start replays them.
     var third: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = stop, .faults = check.swarm.disk });
     defer third.deinit();
-    var fourth: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = third.disk.image(.{ .mode = .persist }), .faults = check.swarm.disk });
+    var fourth: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = third.disk.image(.{ .mode = .persist, .power = false }), .faults = check.swarm.disk });
     defer fourth.deinit();
     var after_stop: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after_stop.deinit();
@@ -1347,7 +1347,7 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
 /// The rows the stop left, on its disk opened again: still the last tick, whatever it anchored at
 /// it. Whether it held the last tick.
 fn keepStopped(allocator: std.mem.Allocator, check: *const Check, tape: *Tape, disk: *SimulatedDisk, writer: *std.Io.Writer) !bool {
-    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .disk = disk.image(.{ .mode = .persist }), .faults = check.swarm.disk });
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .disk = disk.image(.{ .mode = .persist, .power = false }), .faults = check.swarm.disk });
     defer deterministic.deinit();
     const io = deterministic.io();
     check.onDisk(deterministic.disk);
