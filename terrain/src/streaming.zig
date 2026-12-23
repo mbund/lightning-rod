@@ -354,6 +354,8 @@ pub const Streaming = struct {
     /// The streaming thread sends them in the order they were patched, since a later
     /// patch of a section replaces what an earlier one put there. A holder sent all the column's
     /// light from a frame since a patch was made holds newer light, and is not sent that patch.
+    /// One sent some of its sections again since, as they came into view, is owed the column's light
+    /// from a frame instead.
     const LightMail = struct {
         deltas: []LightDelta,
         count: usize = 0,
@@ -853,6 +855,9 @@ pub const Streaming = struct {
     /// The ticks seen as each column was last sent its light whole from a frame, whose light is
     /// that of every tick seen: a patch of one of them is older than what the client holds.
     light_since: []u64,
+    /// The light sections a column sent again since `light_since` was sent from a frame, the last
+    /// time as of `delivered_at`: a patch of those as old is older than what the client holds.
+    light_revealed: []u32,
     painted: []u32,
     biome_disclosed: []u32,
     light_receipts: lighting.Receipts,
@@ -1073,6 +1078,8 @@ pub const Streaming = struct {
         @memset(delivered_at, 0);
         const light_since = try allocator.alloc(u64, occluded.len);
         @memset(light_since, 0);
+        const light_revealed = try allocator.alloc(u32, occluded.len);
+        @memset(light_revealed, 0);
         const biome_disclosed = try allocator.alloc(u32, occluded.len);
         @memset(biome_disclosed, 0);
         const light_receipts = try lighting.Receipts.init(allocator, occluded.len, deps.lighting.rules);
@@ -1121,6 +1128,7 @@ pub const Streaming = struct {
             .near_revisions = near_revisions,
             .delivered_at = delivered_at,
             .light_since = light_since,
+            .light_revealed = light_revealed,
             .painted = try allocator.dupe(u32, stale),
             .biome_disclosed = biome_disclosed,
             .light_receipts = light_receipts,
@@ -2494,7 +2502,14 @@ pub const Streaming = struct {
                 self.touch(handle.index);
                 self.delivered_at[slot] = self.ticks_seen;
                 // A new column is sent all its light, from a frame of the blocks of every tick seen.
-                if (!was_sent) self.light_since[slot] = self.ticks_seen;
+                // A column sent again is sent the light of the sections it shows anew, as of the
+                // ticks seen (`delivered_at`).
+                if (was_sent) {
+                    self.light_revealed[slot] |= light_updates[item_index].selection;
+                } else {
+                    self.light_since[slot] = self.ticks_seen;
+                    self.light_revealed[slot] = 0;
+                }
                 self.clearRefresh(handle.index, item.at);
                 self.markSent(handle.index, item.at, true);
                 // Its light trails its blocks: the client is owed the light of them.
@@ -2841,7 +2856,16 @@ pub const Streaming = struct {
             var holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
             while (holders.next()) |index| {
                 // One sent the column's light from a frame since holds light newer than this.
-                if (delta.tick <= self.light_since[self.columnIndex(index, at)]) {
+                const column = self.columnIndex(index, at);
+                if (delta.tick <= self.light_since[column]) {
+                    self.light_fresh[index] = false;
+                    continue;
+                }
+                // One sent some of these sections from a frame since holds them newer, and is owed
+                // the column's light from a frame, as these would set the sections back.
+                if (delta.tick <= self.delivered_at[column] and (delta.sections[0] | delta.sections[1]) & self.light_revealed[column] != 0) {
+                    const slot = self.sentIndex(index, at);
+                    self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
                     self.light_fresh[index] = false;
                     continue;
                 }
@@ -3153,7 +3177,9 @@ pub const Streaming = struct {
                 self.light_pending.bits[other.word] &= ~other.mask;
                 self.light_receipts.apply(self.columnIndex(handle.index, plan.at), plan.light);
                 // Every section it sees came from a frame of the blocks of every tick seen.
-                self.light_since[self.columnIndex(handle.index, plan.at)] = self.ticks_seen;
+                const column = self.columnIndex(handle.index, plan.at);
+                self.light_since[column] = self.ticks_seen;
+                self.light_revealed[column] = 0;
             }
             progressed = progressed or count != 0;
         }

@@ -839,9 +839,14 @@ const JoinClient = struct {
 const JoinOptions = struct {
     /// Ticks between two passes of the terrain thread once the block changes.
     period: u32,
-    /// Where the block changes: over the players' heads in the column they stand in, or two
-    /// columns east, past the column beside theirs.
-    place: enum { under, beside } = .under,
+    /// Where the block changes: over the players' heads in the column they stand in, two columns
+    /// east, past the column beside theirs, or under the floor two columns east, a glowstone lit and
+    /// put out, where nobody sees it.
+    place: enum { under, beside, cellar } = .under,
+    /// Once the second player has its view, the block changes for a while, then a hole is made in
+    /// the floor over it, which shows the player the section under. What its client then holds of
+    /// that section is held to light solved fresh at every pass.
+    reveal: bool = false,
     /// Whether the block changes at all.
     edits: bool = true,
     /// The block stops changing once the joining player was sent a column whose light trails its
@@ -868,7 +873,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     var path_buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "edited-every-tick-{d}-{t}-{}-{}-{}", .{ options.period, options.place, options.edits, options.quiet, options.cold });
+    const path = try std.fmt.bufPrint(&path_buffer, "edited-every-tick-{d}-{t}-{}-{}-{}-{}", .{ options.period, options.place, options.edits, options.quiet, options.cold, options.reveal });
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
@@ -927,8 +932,12 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         period: u32,
         editing: bool = false,
         ticks: u32 = 0,
-        /// Where the block changes.
+        /// Where the block changes, and what it is every other tick, air between.
         x: i32,
+        y: i32,
+        state: u16,
+        /// A block of the floor to take away this tick.
+        hole: ?[3]i32 = null,
 
         /// A tick in a tick's order: the block put or taken away and written, light patched and
         /// handed, then committed. Then, once a period, one pass of the terrain thread, all a thread
@@ -938,9 +947,14 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             self.domains.tick();
             try self.memory.tick();
             if (self.editing) {
-                const state: u16 = if (self.ticks % 2 == 0) @intCast(game_data.registry.block_stone_default_state) else 0;
-                try self.memory.set(self.world, &.{.{ .position = .{ .x = self.x, .y = 72, .z = 8 }, .state = state }}, .{});
+                const state: u16 = if (self.ticks % 2 == 0) self.state else 0;
+                try self.memory.set(self.world, &.{.{ .position = .{ .x = self.x, .y = self.y, .z = 8 }, .state = state }}, .{});
                 try self.memory.write();
+            }
+            if (self.hole) |at| {
+                try self.memory.set(self.world, &.{.{ .position = .{ .x = at[0], .y = at[1], .z = at[2] }, .state = 0 }}, .{});
+                try self.memory.write();
+                self.hole = null;
             }
             self.ticks += 1;
             self.streams.endTick(true);
@@ -965,8 +979,8 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     };
     var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
         .under => 8,
-        .beside => 40,
-    } };
+        .beside, .cellar => 40,
+    }, .y = if (options.place == .cellar) 56 else 72, .state = @intCast(if (options.place == .cellar) game_data.registry.block_glowstone_default_state else game_data.registry.block_stone_default_state) };
     // The block's column is in memory, where the tick changes it, the first player has its view, and
     // unless cold, all the light the tick holds was sent.
     for (0..2048) |_| {
@@ -994,6 +1008,35 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         if (options.quiet and streaming.deliveries.trailing.value() != trailing_before) run.editing = false;
     } else return error.NeverViewed;
     const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .trailing = streaming.deliveries.trailing.value() - trailing_before };
+    if (options.reveal) {
+        // The glowstone starts changing once the player holds its column, and the patches, which
+        // the player does not see, queue behind each other.
+        run.editing = true;
+        for (0..48) |_| try run.step(io);
+        run.editing = false;
+        // The section under the floor is hidden from the player until the hole.
+        try std.testing.expect(streaming.occludedMask(1, .{ .x = 2, .z = 0 }) & 1 != 0);
+        run.hole = .{ 40, 64, 8 };
+        try run.step(io);
+        const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
+        const truth = try allocator.create(ClientLight);
+        try solveColumn(reference, terrain, io, world, 2, 0, dimension, truth);
+        // Light section 1 is the section under the floor. Once the client holds it as solved, it is
+        // sent nothing older.
+        const held = &client.light[JoinClient.slot(2, 0).?];
+        var revealed = false;
+        for (0..512) |_| {
+            try run.step(io);
+            const same = for (0..2) |layer| {
+                if (!std.mem.eql(u8, &truth.layers[layer][1], &held.layers[layer][1])) break false;
+            } else true;
+            if (revealed and !same) return error.RevealedLightSetBack;
+            revealed = revealed or same;
+            if (revealed and !streaming.pending and streaming.lightSettled()) break;
+        }
+        try std.testing.expect(revealed and streaming.lightSettled());
+        return result;
+    }
     if (!options.quiet) return result;
     // It was sent light that trails its blocks, and is owed the light of them.
     try std.testing.expect(streaming.deliveries.trailing.value() != trailing_before);
@@ -1070,4 +1113,8 @@ test "a player sent light that trails its blocks holds the light of them once th
         _ = try joinWhereEdited(.{ .period = period, .quiet = true });
         _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .beside });
     }
+}
+
+test "a section shown a player after newer light was sent it is not sent older light" {
+    for ([_]u32{ 1, 2, 3 }) |period| _ = try joinWhereEdited(.{ .period = period, .place = .cellar, .edits = false, .reveal = true });
 }
