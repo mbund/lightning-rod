@@ -320,7 +320,7 @@ pub const Experience = struct {
         try deps.generators.keep(id ++ ".hazards.random", self.hazards.random.generator());
         try deps.generators.keep(id ++ ".hazards.level_random", self.hazards.level_random.generator());
         try deps.generators.keep(id ++ ".hazards.sound_seeds", .xoshiro(&self.hazards.sound_seeds));
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16, .half_width = shape.half_width });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 20,

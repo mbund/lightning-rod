@@ -233,7 +233,7 @@ pub const Tnt = struct {
             for (signals, first..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
         }
         // EntityType.TNT's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16, .half_width = box_size / 2 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 50,

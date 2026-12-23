@@ -289,7 +289,7 @@ pub const ItemEntities = struct {
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
         };
         try deps.digests.register(.init(ItemEntities, self, id, ItemEntities.digest));
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16, .half_width = shape.half_width });
         self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register(self.deps.entities);

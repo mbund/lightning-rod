@@ -89,6 +89,9 @@ pub const Entities = struct {
         /// its entities' own ranges reach; null for one nobody is shown.
         tracking_range: ?u32 = null,
         tracking_max_range: ?u32 = null,
+        /// The most any of its entities is half as wide, babies grown and all: within
+        /// space.max_half_width, or the kind is refused when it is declared.
+        half_width: f32,
     };
 
     /// A kind's tracking, as declared.
@@ -127,6 +130,7 @@ pub const Entities = struct {
     /// A kind's traits, applied wherever the substrate keeps them. The same declared again is
     /// nothing new; another is an error.
     pub fn declare(self: *Entities, spec: KindSpec) !void {
+        if (!(spec.half_width <= space.max_half_width)) return error.KindTooWide;
         var kinds = spec.kinds.bits.iterator(.{});
         while (kinds.next()) |kind| {
             const wanted: Declared = .{ .turns_own = spec.turns == .own, .log_moves = spec.log_moves, .stored = spec.stored, .near_index = spec.near_index, .tracked = if (spec.tracking_range) |range| .{ .range = range, .max_range = spec.tracking_max_range orelse range } else null };

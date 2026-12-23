@@ -405,7 +405,7 @@ pub const Projectiles = struct {
         @memset(self.seen, .{});
         self.kinds = .of(&self.entity_types);
         // Projectiles keep their own turns: where their column does not tick, they stand still.
-        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .tracking_range = 4 * 16 });
+        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .tracking_range = 4 * 16, .half_width = half_width });
         // Projectiles take their turns in the one tick order, a batch at a time.
         try deps.entities.addTicker(.init(Projectiles, self, self.kinds, batch_max));
         self.sync = try Sync.register(allocator, deps.syncs, .{

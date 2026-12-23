@@ -301,7 +301,7 @@ pub const Boats = struct {
         try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
         @memset(self.boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16, .half_width = boat_module.box_width / 2 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 40,

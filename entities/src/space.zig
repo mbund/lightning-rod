@@ -26,6 +26,11 @@ pub const Id = u64;
 
 pub const Column = struct { world: u32, x: i32, z: i32 };
 
+/// The most any entity is half as wide: vanilla's widest, the ender dragon, is 16 blocks across.
+/// Every kind declares its width within it, so a box spans at most two columns each way, as
+/// streaming's visibility filter takes it.
+pub const max_half_width: f32 = 8;
+
 /// What a lookup needs of an entity to know whether its box meets: EntityDimensions'
 /// makeBoundingBox, from half its width and its height, both floats as vanilla keeps them.
 pub const Shape = struct { kind: u32, half_width: f32, height: f32 };
@@ -1109,6 +1114,7 @@ pub const Space = struct {
 
     /// An entity comes into the world: last of its section.
     pub fn insert(self: *Space, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
+        assert(shape.half_width <= max_half_width);
         const slot = self.directory.slotOf(entity) orelse return error.NotInMemory;
         // Below the directory's capacity, which is the room of each.
         self.noted.fillTo(slot + 1, 0) catch unreachable;
@@ -1342,6 +1348,7 @@ pub const Space = struct {
         const entry = self.placeOf(entity) orelse return;
         const block = self.blocks.at(entry.space_block);
         assert(self.runs.at(block.run).kind == shape.kind);
+        assert(shape.half_width <= max_half_width);
         block.half_width[entry.space_row] = shape.half_width;
         block.height[entry.space_row] = shape.height;
         const run = self.runs.at(block.run);
