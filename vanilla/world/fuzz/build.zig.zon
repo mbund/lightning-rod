@@ -6,5 +6,5 @@
     .dependencies = .{
         .simulation_fuzz = .{ .path = "../../../fuzz/simulation" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "columns.zig" },
+    .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "columns.zig", "inputs" },
 }

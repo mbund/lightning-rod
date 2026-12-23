@@ -91,6 +91,10 @@ const Columns = struct {
 
 var columns: Columns = .{};
 
+/// Inputs that failed. CI run 51410896668: a full disk failed a write to the chunk cache, and the
+/// next start trusted the pages it had written ahead of the cache's header.
+const inputs = [_][]const u8{@embedFile("inputs/cache_written_ahead.bytes")};
+
 pub fn create() ?fuzz.Explorer {
-    return .{ .name = "columns", .context = &columns, .begin = Columns.begin, .step = Columns.step };
+    return .{ .name = "columns", .context = &columns, .begin = Columns.begin, .step = Columns.step, .inputs = &inputs };
 }

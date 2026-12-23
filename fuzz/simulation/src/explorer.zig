@@ -29,6 +29,9 @@ pub const Explorer = struct {
     begin: *const fn (context: *anyopaque, world: *World) anyerror!void,
     /// Before each tick with events.
     step: *const fn (context: *anyopaque, world: *World) anyerror!void,
+    /// Coverage guided inputs that once failed, kept: the coverage target runs them with its
+    /// corpus, under `--fuzz` before it mutates.
+    inputs: []const []const u8 = &.{},
 };
 
 /// An item's id on the fuzz players' wire, by its name.

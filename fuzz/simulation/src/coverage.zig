@@ -15,7 +15,8 @@ const std = @import("std");
 const fuzz = @import("simulation_fuzz");
 const package = @import("explorer");
 
-/// The corpus: the first bytes of the generators of the seeded fuzzer's first seeds.
+/// The corpus: the first bytes of the generators of the seeded fuzzer's first seeds, and the
+/// inputs the explorers keep.
 const corpus_seeds = 4;
 
 /// The explorers, the input and the corpus, kept here rather than on the stack.
@@ -24,7 +25,8 @@ const Context = struct {
     count: usize = 0,
     input: [fuzz.harness.input_bytes]u8 = undefined,
     corpus: [corpus_seeds][fuzz.harness.input_bytes]u8 = undefined,
-    inputs: [corpus_seeds][]const u8 = undefined,
+    /// The corpus, as long as the fuzzer runs.
+    inputs: []const []const u8 = &.{},
 };
 
 var context: Context = .{};
@@ -65,10 +67,19 @@ test "coverage guided simulation fuzz" {
         context.explorers[1] = own;
         context.count = 2;
     }
-    for (&context.corpus, &context.inputs, 1..) |*bytes, *input, seed| {
+    var kept: usize = 0;
+    for (context.explorers[0..context.count]) |explorer| kept += explorer.inputs.len;
+    const inputs = try std.heap.page_allocator.alloc([]const u8, corpus_seeds + kept);
+    for (&context.corpus, inputs[0..corpus_seeds], 1..) |*bytes, *input, seed| {
         var generator: std.Random.DefaultPrng = .init(seed);
         generator.fill(bytes);
         input.* = bytes;
     }
-    try std.testing.fuzz(&context, runInput, .{ .corpus = &context.inputs });
+    var at: usize = corpus_seeds;
+    for (context.explorers[0..context.count]) |explorer| {
+        @memcpy(inputs[at..][0..explorer.inputs.len], explorer.inputs);
+        at += explorer.inputs.len;
+    }
+    context.inputs = inputs;
+    try std.testing.fuzz(&context, runInput, .{ .corpus = context.inputs });
 }
