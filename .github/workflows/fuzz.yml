@@ -57,6 +57,14 @@ jobs:
           printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Replay the failed input
+        if: failure()
+        working-directory: fuzz
+        run: |
+          # The fuzzer says only that an input failed: replayed alone in Debug, it names its error
+          # and shows the trace.
+          test -e "$ZIG_LOCAL_CACHE_DIR/f/crash" || exit 0
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build "$TARGET" -Dbytes="$ZIG_LOCAL_CACHE_DIR/f/crash"
       - name: Save the corpus
         if: always()
         uses: actions/cache/save@v5
@@ -155,6 +163,14 @@ jobs:
           printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
+      - name: Replay the failed input
+        if: failure()
+        working-directory: ${{ matrix.directory }}
+        run: |
+          # The fuzzer says only that an input failed: replayed alone in Debug by the fuzzer's
+          # program, it names its error and shows the trace.
+          test -e "$ZIG_LOCAL_CACHE_DIR/f/crash" || exit 0
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build fuzz -Dbytes="$ZIG_LOCAL_CACHE_DIR/f/crash"
       - name: Save the corpus
         if: always()
         uses: actions/cache/save@v5

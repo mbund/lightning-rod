@@ -136,7 +136,7 @@ fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.B
         }),
         .filters = &.{"coverage guided"},
         // One thread, as the harness runs, and what the simulation logs judged by the harness.
-        .test_runner = .{ .path = fuzz_package.fuzzRunner(library.dependency("fuzz", .{}).builder, mutation_seed, .printed), .mode = .server },
+        .test_runner = .{ .path = fuzz_package.fuzzRunner(library.dependency("fuzz", .{}).builder, mutation_seed, .printed, null), .mode = .server },
     });
     tests.root_module.addObjectFile(runtime);
     steer(b, tests.root_module);

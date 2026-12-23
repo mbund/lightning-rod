@@ -4,6 +4,10 @@ const std = @import("std");
 /// printed, for a target whose harness judges each run itself.
 pub const Logged = enum { failures, printed };
 
+/// What a test built without `--fuzz` runs: its corpus, as the standard runner has it, or only the
+/// one input `replay.bin` beside the runner holds, as `.zig-cache/f/crash` keeps a failed one.
+pub const Inputs = enum { corpus, replay };
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     var args = init.minimal.args.iterate();
@@ -11,15 +15,18 @@ pub fn main(init: std.process.Init) !void {
     const path = args.next() orelse return error.MissingSource;
     const seed = try std.fmt.parseInt(u32, args.next() orelse return error.MissingSeed, 10);
     const logged = std.meta.stringToEnum(Logged, args.next() orelse return error.MissingLogged) orelse return error.InvalidLogged;
+    const inputs = std.meta.stringToEnum(Inputs, args.next() orelse return error.MissingInputs) orelse return error.InvalidInputs;
     const destination = args.next() orelse return error.MissingDestination;
     const source = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(1024 * 1024));
-    const runner = try prepare(allocator, source, seed, logged);
+    const runner = try prepare(allocator, source, seed, logged, inputs);
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = destination, .data = runner });
 }
 
-fn prepare(allocator: std.mem.Allocator, source: []const u8, seed: u32, logged: Logged) ![]const u8 {
+fn prepare(allocator: std.mem.Allocator, source: []const u8, seed: u32, logged: Logged, inputs: Inputs) ![]const u8 {
     var runner = source;
     if (logged == .printed) runner = replace(allocator, runner, "        log_err_count +|= 1;\n", "");
+    // The input replayed alone, its error named before the runner shows its trace.
+    if (inputs == .replay) runner = replace(allocator, runner, "    // When the unit test executable is not built in fuzz mode, only run the\n", "    var replayed: testing.Smith = .{ .in = @embedFile(\"replay.bin\") };\n    testOne(context, &replayed) catch |err| {\n        std.debug.print(\"the replayed input failed with error.{t}\\n\", .{err});\n        return err;\n    };\n    if (true) return;\n\n    // When the unit test executable is not built in fuzz mode, only run the\n");
     runner = replace(allocator, runner, "const fuzz_abi = std.Build.abi.fuzz;", "const fuzz_abi = std.Build.abi.fuzz;\nconst single_thread = @import(\"single_thread.zig\");");
     runner = replace(allocator, runner, "pub fn main(init: std.process.Init.Minimal) void {\n    @disableInstrumentation();", "pub fn main(init: std.process.Init.Minimal) void {\n    @disableInstrumentation();\n    single_thread.initialize();");
     runner = replace(allocator, runner, "                const n_tests: u32 = try server.receiveBody_u32();", "                const n_tests: u32 = try server.receiveBody_u32();\n                assert(n_tests == 1);");
