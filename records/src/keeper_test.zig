@@ -298,6 +298,72 @@ test "a WAL far smaller than what is written is committed early and waits for ch
     try world.keeper.check();
 }
 
+test "a commit whose pages take the whole WAL halts recovery on the same WAL, named, and recovers on more" {
+    // The campaign's seeds 65, 101 and 110: a tick's own pages took every page of the WAL, its
+    // marker was logged and synced, and the store's commit of it had no room for its own record.
+    // Recovery makes that commit again from the log, so it needs the room the run had not.
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{});
+    defer deterministic.deinit();
+    const wal_pages = storage.batch_size;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var damage: storage.Damage = .{};
+    var store = try storage.Store.init(allocator, deterministic.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = wal_pages, .damage = &damage });
+    defer store.deinit();
+    const keeper = try Keeper.open(allocator, deterministic.io(), &store, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
+    defer keeper.close();
+    const resources = try records.Resources.init(allocator, deterministic.io(), .{ .readers = 1, .writers = 1 });
+    defer resources.deinit();
+    const table = records.Table.init(try store.openSpace("first"), resources);
+    try keeper.startStepped();
+    var maintenance: storage.Maintenance = .{ .store = &store };
+    // Rows in key order, one at a time: each fills the last leaf or begins one, so the WAL fills a
+    // page at a time, and stops at its last.
+    var rows: usize = 0;
+    while (store.walUse().pages < wal_pages) : (rows += 1) {
+        var key: [8]u8 = undefined;
+        var value: [2048]u8 = undefined;
+        try table.put(keyOf(&key, rows), valueOf(&value, 0, 1000));
+        while (keeper.step(std.math.maxInt(usize))) {}
+        try keeper.check();
+        _ = try maintenance.step();
+    }
+    try testing.expectEqual(wal_pages, store.walUse().uncommitted);
+    _ = try store.commit(1);
+    while (keeper.step(std.math.maxInt(usize))) {}
+    try testing.expectError(error.NoSpace, keeper.check());
+    try testing.expect(damage.wal);
+    // Killed there.
+    const crashed = deterministic.disk.image(.{ .mode = .persist });
+    keeper.abandon();
+    {
+        var again: DeterministicIo = try .init(testing.allocator, .{ .disk = crashed });
+        defer again.deinit();
+        var halted: storage.Damage = .{};
+        var reopened = try storage.Store.init(allocator, again.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = wal_pages, .damage = &halted });
+        defer reopened.deinit();
+        try testing.expectError(error.NoSpace, Keeper.open(allocator, again.io(), &reopened, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 }));
+        try testing.expect(halted.wal and std.mem.eql(u8, halted.name().?, reopened.wal_name));
+        // The operator gives the WAL more.
+        var given: DeterministicIo = try .init(testing.allocator, .{ .disk = again.disk.image(.{ .mode = .persist }) });
+        defer given.deinit();
+        var recovered = try storage.Store.init(allocator, given.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 4096 });
+        defer recovered.deinit();
+        const recovering = try Keeper.open(allocator, given.io(), &recovered, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
+        defer recovering.close();
+        try testing.expectEqual(@as(u64, 1), recovered.lastTick());
+        const kept = records.Table.init(try recovered.openSpace("first"), resources);
+        for (0..rows) |number| {
+            var key: [8]u8 = undefined;
+            var bytes: [2048]u8 = undefined;
+            var wanted: [2048]u8 = undefined;
+            const length = try kept.get(keyOf(&key, number), &bytes) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualSlices(u8, valueOf(&wanted, 0, 1000), bytes[0..length]);
+        }
+    }
+}
+
 test "threads hand rows over at once and none is lost" {
     var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
     defer deterministic.deinit();
