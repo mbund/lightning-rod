@@ -771,38 +771,7 @@ fn stoppedAtBound(allocator: std.mem.Allocator, check: *const Check, server: *Se
     disk.lift();
     if (!rows) return true;
     if (clean) return keepStopped(allocator, check, tape, disk, writer);
-    var image = disk.image(.{ .mode = .persist });
-    var given = check.*;
-    if (tape.bound.?.reason == error.WalFull) {
-        // Recovery makes again the commit whose pages the WAL had no room for, from the log: on
-        // the WAL its owner gave, it halts as the run did, names the WAL and writes nothing that
-        // could part what it holds. The operator gives the WAL more, as one frees space on a full
-        // disk: room for every page the disk holds, which any commit's pages fit.
-        image = try haltsOnFullWal(allocator, check, tape, image, writer) orelse return false;
-        given.store.maximum_wal_pages = @max(check.store.maximum_wal_pages, @as(u32, @intCast(@as(u64, disk.disks.capacity_blocks) * SimulatedDisk.block_bytes / lightning_rod.storage.page_size)));
-    }
-    return powerCut(allocator, &given, tape, .{ .disk = image, .operation = null, .tick = tape.bound.?.reached, .durable = durable, .committed = tape.rows.items.len, .policy = .{ .mode = .persist }, .stopping = false }, writer);
-}
-
-/// A disk a full WAL halted the server on, opened again on the WAL its owner gave: recovery
-/// either has room or halts on the WAL, named. Takes the disk over, and gives what the open left,
-/// or none if it did neither.
-fn haltsOnFullWal(allocator: std.mem.Allocator, check: *const Check, tape: *Tape, disk: *SimulatedDisk, writer: *std.Io.Writer) !?*SimulatedDisk {
-    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .disk = disk, .faults = check.swarm.disk });
-    defer deterministic.deinit();
-    check.onDisk(deterministic.disk);
-    var damage: lightning_rod.storage.Damage = .{};
-    var options = check.store;
-    options.damage = &damage;
-    var store = try lightning_rod.storage.Store.init(allocator, deterministic.io(), options);
-    defer store.deinit();
-    if (lightning_rod.records.Keeper.open(allocator, deterministic.io(), &store, check.keeper)) |keeper| {
-        keeper.close();
-    } else |err| if (err != error.NoSpace or !damage.wal or !std.mem.eql(u8, damage.name().?, store.wal_name)) {
-        try writer.print("fuzz seed={d}: a full WAL at tick {d} failed recovery on it with {t}, not halted on the WAL\n", .{ tape.seed, tape.bound.?.reached, err });
-        return null;
-    }
-    return deterministic.disk.image(.{ .mode = .persist });
+    return powerCut(allocator, check, tape, .{ .disk = disk.image(.{ .mode = .persist }), .operation = null, .tick = tape.bound.?.reached, .durable = durable, .committed = tape.rows.items.len, .policy = .{ .mode = .persist }, .stopping = false }, writer);
 }
 
 /// Ticks each fresh start after a crash runs on, once its host is back.

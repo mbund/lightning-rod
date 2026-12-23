@@ -248,6 +248,8 @@ pub const Keeper = struct {
             break :made ids[0];
         };
         const control = try readControl(space, root);
+        // Every store commit the keeper makes writes the control just before it, recovery's too.
+        store.writesAtCommit(root);
         // A store committed to since is another program's, as of one that knows no logs: what the log
         // holds is of a time that ended, and must not come over what that one wrote.
         // A clean stop commits once more after the log was emptied, which leaves nothing out.

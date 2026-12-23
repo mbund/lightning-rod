@@ -980,6 +980,9 @@ pub const Store = struct {
     commit_hash: u64 = 0,
     failed: bool = false,
     damage: ?*Damage = null,
+    /// A page its owner writes just before every commit, as the keeper writes its control: the
+    /// WAL keeps a slot back for it as for the commit record.
+    commit_page: ?u64 = null,
     /// Recovery found an incomplete transaction past `end`, not yet cut.
     torn_tail: bool = false,
     wal_bytes: metrics.Counter = .{},
@@ -1521,6 +1524,25 @@ pub const Store = struct {
         return Damage.found(self.damage, file);
     }
 
+    /// Slots of the WAL a write of `ids` leaves for what every commit writes, each it does not hold
+    /// yet: the commit record, and the page its owner writes before it. So a commit is never short
+    /// of room for its own pages, which a server's log may already count as made: the write before
+    /// it fails in their place.
+    fn keptForCommit(self: *const Store, ids: []const u64) usize {
+        var kept: usize = 0;
+        if (!self.locations.contains(0) and std.mem.indexOfScalar(u64, ids, 0) == null) kept += 1;
+        if (self.commit_page) |page| {
+            if (!self.locations.contains(page) and std.mem.indexOfScalar(u64, ids, page) == null) kept += 1;
+        }
+        return kept;
+    }
+
+    /// The page its owner writes just before every commit: the WAL keeps a slot back for it.
+    pub fn writesAtCommit(self: *Store, id: PageId) void {
+        assert(@backingInt(id) != 0 and (self.commit_page == null or self.commit_page.? == @backingInt(id)));
+        self.commit_page = @backingInt(id);
+    }
+
     /// A transaction's pages passed what the WAL may hold. A store given a damage to name names
     /// its WAL there and the server halts, as for a full disk. Without one, or for a cache, the
     /// transaction is refused alone.
@@ -1972,7 +1994,9 @@ pub const Store = struct {
             }
             if (!duplicate) added += 1;
         }
-        if (self.locations.count() + added > self.limits.maximum_wal_pages) return self.walFull();
+        // The commit record is one page, page 0, and every write before it left a slot for it.
+        if (committing) assert(self.locations.count() + added <= self.limits.maximum_wal_pages);
+        if (self.locations.count() + added + self.keptForCommit(ids) > self.limits.maximum_wal_pages) return self.walFull();
         const frames = &self.buffers.frames;
         var indices: [batch_size]usize = undefined;
         var offsets: [batch_size]u64 = undefined;
@@ -2142,7 +2166,7 @@ pub const Store = struct {
             }
             for (ids[at..][0..count]) |id| {
                 const number = @backingInt(id);
-                if (!self.locations.contains(number) and self.locations.count() == self.limits.maximum_wal_pages) return self.walFull();
+                if (!self.locations.contains(number) and self.locations.count() + 1 + self.keptForCommit(&.{number}) > self.limits.maximum_wal_pages) return self.walFull();
                 const result = self.locations.getOrPutAssumeCapacity(number);
                 if (!result.found_existing) result.value_ptr.* = .{ .epoch = self.wal_epoch, .current = 0, .owner = @backingInt(space) };
                 const location = self.locationPtr(number).?;
