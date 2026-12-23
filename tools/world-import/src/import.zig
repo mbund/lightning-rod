@@ -78,9 +78,6 @@ pub const Counts = struct {
     /// Lit columns whose whole neighbourhood has no biome data. Delivery falls back to the
     /// configured biome, so no record is compiled for them.
     uncompiled_columns: usize = 0,
-    /// Columns whose random tick counts were kept, and those a read failed for.
-    counted_columns: usize = 0,
-    uncounted_columns: usize = 0,
 };
 
 pub const Import = struct {
@@ -251,7 +248,6 @@ pub const Import = struct {
         try self.ticks.finish();
         try self.save();
         try self.bakeLighting();
-        try self.bakeTopology();
     }
 
     /// The server's own way: each storage tile is prepared once, in row order, and the frames of
@@ -326,45 +322,6 @@ pub const Import = struct {
         if (cache.state.load(.acquire) != .ready or cache.generation.load(.acquire) != generation) return error.PrewarmLost;
         const after = (try cache.store.database.stat(self.io)).size;
         std.log.info("event=lighting_bake_finished columns={d} current={d} unstorable={d} deferred={d} uncompiled={d} before_bytes={d} after_bytes={d}", .{ self.counts.lit_columns, self.counts.current_columns, self.counts.unstorable_columns, self.counts.deferred_lighting, self.counts.uncompiled_columns, before, after });
-    }
-
-    /// The server's own way, as for light: every column imported is counted by the topology
-    /// RandomTicks opens, with the rules its plugins register, and the chunk store keeps each
-    /// count as the column's layer record. A column entering the simulation then reads one record
-    /// where it would classify the sections around it.
-    fn bakeTopology(self: *Import) !void {
-        const cache = self.chunks.cache.backend.store.derived;
-        const generation = cache.generation.load(.acquire);
-        const rules = try vanilla.randomTickRules(self.allocator, self.content.blocks);
-        const configuration: vanilla.RandomTicks.Configuration = .{};
-        const queue = try self.chunks.openTopology(self.allocator, &rules.layer, vanilla.RandomTicks.id, configuration.requests, configuration.masks);
-        // Columns of a world taller than a topology counts are left out, as RandomTicks leaves them.
-        var requests: std.ArrayList(chunks.topology.Column) = try .initCapacity(self.allocator, self.columns.count());
-        defer requests.deinit(self.allocator);
-        for (self.columns.keys()) |imported| {
-            const dimension = self.worlds.get(imported.world).?.dimension;
-            const count = dimension.sectionCount();
-            if (count == 0 or count > chunks.topology.sections_max) continue;
-            requests.appendAssumeCapacity(.{ .world = imported.world, .x = imported.x, .z = imported.z, .minimum = dimension.minimumSection(), .count = @intCast(count) });
-        }
-        self.chunks.attach();
-        defer self.chunks.stop();
-        var masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
-        var asked: usize = 0;
-        var answered: usize = 0;
-        while (answered < requests.items.len) {
-            asked += queue.request(requests.items[asked..@min(requests.items.len, asked + chunks.topology.batch_max)]);
-            _ = try self.chunks.pass();
-            while (queue.take(&masks)) |found| {
-                answered += 1;
-                switch (found.result) {
-                    .counted => self.counts.counted_columns += 1,
-                    .unavailable => self.counts.uncounted_columns += 1,
-                }
-            }
-        }
-        if (cache.state.load(.acquire) != .ready or cache.generation.load(.acquire) != generation) return error.PrewarmLost;
-        std.log.info("event=topology_bake_finished counted={d} uncounted={d}", .{ self.counts.counted_columns, self.counts.uncounted_columns });
     }
 
     /// Compiles the frames tiles just kept into what deliveries send.

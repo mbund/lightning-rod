@@ -2140,6 +2140,23 @@ pub const Store = struct {
         return .{ .count = count, .more = result.more };
     }
 
+    /// Every column the store holds sections of, by its revision record, which each write of its
+    /// sections keeps, in key order from the cursor on.
+    pub fn savedColumns(self: *Store, cursor: *records.ScanCursor, output: []light.Column) !records.ScanResult {
+        std.debug.assert(output.len > 0 and output.len <= records.Table.read_batch_size);
+        var keys: [records.Table.read_batch_size][64]u8 = undefined;
+        var entries: [records.Table.read_batch_size]records.ScanKey = undefined;
+        for (keys[0..output.len], entries[0..output.len]) |*key, *entry| entry.* = .{ .key = key };
+        self.table_lock.lockSharedUncancelable(self.io);
+        defer self.table_lock.unlockShared(self.io);
+        const result = try self.revisions.scanKeys(cursor, entries[0..output.len]);
+        for (entries[0..result.count], output[0..result.count]) |entry, *column| {
+            if (entry.key_len != 13 or entry.key[0] != @backingInt(light.Column.Kind.revision)) return error.Corrupt;
+            column.* = .{ .world = std.mem.readInt(u32, entry.key[1..5], .big), .x = std.mem.readInt(i32, entry.key[5..9], .big), .z = std.mem.readInt(i32, entry.key[9..13], .big) };
+        }
+        return result;
+    }
+
     pub fn putLight(self: *Store, column: light.Column, revisions: [9]u64, frame: []const u8) !bool {
         if (frame.len == 0) return error.InvalidArgument;
         self.derived_tables.lockUncancelable(self.io);

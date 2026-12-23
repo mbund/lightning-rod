@@ -87,11 +87,31 @@ pub fn decodeRecord(bytes: []const u8, fingerprint: [32]u8, revisions: [9]u64, c
     return acting;
 }
 
+/// The sections of a world's columns, for columns counted without being asked for.
+pub const Shape = struct { minimum: i32, count: u8 };
+
 pub const Topology = struct {
     layer: *const layer.Layer,
     fingerprint: [32]u8,
     mutex: std.Io.Mutex = .init,
     io: std.Io,
+    /// Every column the store holds is counted once in the background, as columns asked for take
+    /// their turn first, so records are there for the columns entering a domain later: a world
+    /// imported has none, and records of other rules hold for none. Columns whose records hold
+    /// are only read. Under `mutex`.
+    saved: struct {
+        /// Columns the owner lets the terrain thread look at until it next allows more.
+        budget: usize = 0,
+        /// By world, the shape of its columns, which the owner gives. Columns of worlds without
+        /// one are passed over.
+        shapes: []?Shape = &.{},
+        /// Whether the walk began, and whether it went past the store's last column.
+        begun: bool = false,
+        done: bool = false,
+        /// Terrain thread: where the walk through the store's columns is.
+        after: [64]u8 = undefined,
+        after_len: usize = 0,
+    } = .{},
     /// Set when requests are queued, to wake the terrain thread.
     wakeup: ?*std.Io.Event,
     /// Requests are a ring the simulation thread fills and the terrain thread empties.
@@ -229,6 +249,63 @@ pub const Topology = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.request_count != 0;
+    }
+
+    /// Begins counting every column the store holds in the background, for worlds up to
+    /// `worlds`. Startup only, before the terrain thread runs.
+    pub fn countSaved(self: *Topology, allocator: std.mem.Allocator, worlds: usize) !void {
+        assert(!self.saved.begun and worlds > 0);
+        self.saved.shapes = try allocator.alloc(?Shape, worlds);
+        @memset(self.saved.shapes, null);
+        self.saved.begun = true;
+    }
+
+    /// Simulation thread, each tick. Lets the terrain thread look at `budget` more columns in the
+    /// background, of the worlds `shapes` gives, until the next call. False once every column is
+    /// counted, or none were to be.
+    pub fn allowSaved(self: *Topology, budget: usize, shapes: []const ?Shape) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.saved.begun or self.saved.done) return false;
+        assert(shapes.len <= self.saved.shapes.len);
+        @memcpy(self.saved.shapes[0..shapes.len], shapes);
+        @memset(self.saved.shapes[shapes.len..], null);
+        // What was not used is not carried over, so a tick never lets more than its budget run.
+        self.saved.budget = budget;
+        if (budget != 0) if (self.wakeup) |event| event.set(self.io);
+        return true;
+    }
+
+    /// Terrain thread. Takes up to `most` of the budget, none while columns asked for wait.
+    pub fn takeSaved(self: *Topology, most: usize) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.saved.done or self.request_count != 0) return 0;
+        const taken = @min(most, self.saved.budget);
+        self.saved.budget -= taken;
+        return taken;
+    }
+
+    /// Terrain thread. The shape of a world's columns, if they are counted.
+    pub fn savedShape(self: *Topology, world: u32) ?Shape {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return if (world < self.saved.shapes.len) self.saved.shapes[world] else null;
+    }
+
+    /// Terrain thread. The walk went past the store's last column.
+    pub fn finishSaved(self: *Topology) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.saved.done = true;
+        self.saved.budget = 0;
+    }
+
+    /// Whether the background count went past the store's last column.
+    pub fn savedDone(self: *Topology) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.saved.done;
     }
 };
 

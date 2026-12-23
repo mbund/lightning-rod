@@ -248,6 +248,98 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     try std.testing.expect(values[0] != null);
 }
 
+test "every column the store holds is counted once in the background, its record a fresh count's" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var store = try storage.Store.init(allocator, io, .{ .path = "random-ticks-saved", .io_mode = .standard });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    const space = try store.openSpace(chunks.Chunks.id);
+    const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 27, .cache_sections = 96 }, .{
+        .metrics = &registry,
+        .storage = space,
+        .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
+    });
+    var source: Source = .{};
+    terrain.setSource(chunks.Source.init(&source, Source.read));
+    const catalog = try Worlds.allocate(arena.allocator(), .{ .maximum = 1 });
+    const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
+    // Far from every column saved: none is asked for.
+    var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 1608, .y = 4, .z = 1608 } }};
+    var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try player_plugin.initIndexes(arena.allocator());
+    try player_plugin.rebuildIndexes();
+    const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
+    var digests: lightning_rod.Digests = .{};
+    var inputs: lightning_rod.Inputs = .{};
+    var generators: lightning_rod.Generators = .{};
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests, .inputs = &inputs });
+    const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
+    const tickable = try handlers.addSet();
+    handlers.include(tickable, 1);
+    var quiet: Quiet = .{};
+    try handlers.register(.{ .selected = tickable }, .init(Quiet, &quiet, Quiet.run));
+    const requests = 16;
+    const random = try RandomTicks.init(arena.allocator(), .{ .requests = requests }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators, .inputs = &inputs });
+    // Counts the same rules under another name, so no record of the server's holds for it.
+    const fresh = try terrain.openTopology(arena.allocator(), &handlers.layer, "test:fresh", 16, 64);
+    try std.testing.expect(!std.mem.eql(u8, &fresh.fingerprint, &random.topology.fingerprint));
+    terrain.attach();
+    defer terrain.stop();
+    // Saved as an import saves them: written, with no records.
+    const reader = try terrain.client(.{ .name = "test", .sections = 2 });
+    const side = 9;
+    for (0..side) |x| for (0..side) |z| for (0..2) |y| {
+        const lease = try reader.acquire(.{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .y = @intCast(y) });
+        lease.release();
+    };
+    try terrain.checkpoint(space);
+
+    // However often the terrain thread passes, a tick lets it look at no more columns than may
+    // be asked for at once.
+    var ticks: usize = 0;
+    while (!random.topology.savedDone()) : (ticks += 1) {
+        if (ticks == 1000) return error.TestBackgroundCountDidNotFinish;
+        domains.tick();
+        try loaded.tick();
+        try random.tick();
+        for (0..8) |_| try terrain.poll();
+    }
+    try std.testing.expect(ticks > side * side / requests);
+
+    var bytes: [chunks.topology.record_max]u8 = undefined;
+    var values: [1]?[]const u8 = undefined;
+    var complete: [1]bool = undefined;
+    var counts: [chunks.topology.sections_max]u16 = undefined;
+    var masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
+    var fresh_masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
+    for (0..side) |x| for (0..side) |z| {
+        const column: chunks.topology.Column = .{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .minimum = 0, .count = 2 };
+        const place: chunks.Light.Column = .{ .world = world, .x = column.x, .z = column.z };
+        var dependencies: [1]chunks.Light.Dependencies = undefined;
+        try terrain.lightDependencies(&.{.{ .column = place, .minimum = 0, .count = 2 }}, &dependencies);
+        var read: records.PackedRead = .{ .bytes = &bytes, .values = &values, .complete = &complete };
+        terrain.cache.backend.store.columnRecords(.layer, &.{place}, &read);
+        // Saved under the server's own rules, for the blocks as they are.
+        const acting = chunks.topology.decodeRecord(values[0] orelse return error.TestRecordMissing, random.topology.fingerprint, dependencies[0].revisions, column, &counts, &masks) orelse return error.TestRecordStale;
+        try std.testing.expectEqual(@as(usize, 1), fresh.request(&.{column}));
+        const answer = for (0..200) |_| {
+            try terrain.poll();
+            if (fresh.take(&fresh_masks)) |found| break found;
+        } else return error.TestFreshCountDidNotCome;
+        try std.testing.expectEqual(.counted, answer.result);
+        try std.testing.expectEqualSlices(u16, answer.counts[0..2], counts[0..2]);
+        try std.testing.expectEqual(answer.masks, acting);
+        for (fresh_masks[0..acting], masks[0..acting]) |expected, saved| try std.testing.expectEqualSlices(u64, &expected, &saved);
+        try std.testing.expectEqual(@as(u16, 2048), counts[0]);
+    };
+}
+
 const Across = struct {
     loaded: *WorldBlocks = undefined,
     hits: usize = 0,

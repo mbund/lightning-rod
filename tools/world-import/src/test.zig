@@ -7,7 +7,6 @@ const game_data = @import("game_data");
 const inventories = @import("inventories");
 const entity_store = @import("entities");
 const records = @import("records");
-const chunks = @import("chunks");
 const main = @import("main.zig");
 const importer = @import("import.zig");
 
@@ -595,110 +594,6 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqualSlices(u8, "\x10minecraft:leaves\x0fminecraft:water\x16minecraft:flowing_lava", names[0..names_length]);
     const bow = (try native.inventories.get(.{ .owner = 2002, .index = 0 })).stack.?;
     try std.testing.expectEqual(inventories.Item.plain(@intCast(game_data.registry.itemId("minecraft:bow").?)), bow.item);
-}
-
-/// A column whose one section, at y 64 to 79, is all `block`.
-fn filled(directory: std.Io.Dir, io: std.Io, path: []const u8, x: i32, z: i32, block: []const u8) !void {
-    var bytes: [1024]u8 = undefined;
-    var frames: [16]nbt.WriteFrame = undefined;
-    var writer = nbt.Writer.init(&bytes, &frames);
-    try writer.beginNamedCompound("");
-    try writer.putInt("DataVersion", 4440);
-    try writer.putInt("xPos", x);
-    try writer.putInt("zPos", z);
-    try writer.putString("Status", "minecraft:full");
-    try writer.beginNamedList("sections", .compound, 1);
-    try writer.beginCompoundElement();
-    try writer.putByte("Y", 4);
-    try writer.beginNamedCompound("block_states");
-    try writer.beginNamedList("palette", .compound, 1);
-    try writer.beginCompoundElement();
-    try writer.putString("Name", block);
-    try writer.endCompound();
-    try writer.endList();
-    try writer.endCompound();
-    try writer.beginNamedCompound("biomes");
-    try writer.beginNamedList("palette", .string, 1);
-    try writer.putStringElement("minecraft:plains");
-    try writer.endList();
-    try writer.endCompound();
-    try writer.endCompound();
-    try writer.endList();
-    try writer.endCompound();
-    try region(directory, io, path, x, z, try writer.finish());
-}
-
-test "an imported column's random tick counts are kept as the server counts them" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    try temporary.dir.createDirPath(io, "source/region");
-    // Grass under grass dies, so each grass section counts all but its top layer, which has air
-    // above and no dirt to spread to. Lava always counts. Stone never does.
-    const blocks = [_][]const u8{ "minecraft:grass_block", "minecraft:grass_block", "minecraft:lava", "minecraft:stone" };
-    const expected = [_]u16{ 4096 - 256, 4096 - 256, 4096, 0 };
-    for (blocks, 0..) |block, index| try filled(temporary.dir, io, "source/region/r.0.0.mca", @intCast(index), 0, block);
-    try level(temporary.dir, io);
-    var path_buffer: [4096]u8 = undefined;
-    const path = path_buffer[0..try temporary.dir.realPath(io, &path_buffer)];
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer memory.deinit();
-    const allocator = memory.allocator();
-    const options: importer.Options = .{ .input = try std.fs.path.join(allocator, &.{ path, "source" }), .output = try std.fs.path.join(allocator, &.{ path, "native" }) };
-    try main.run(allocator, io, options);
-    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = try std.fs.path.join(allocator, &.{ options.output, "world" }) });
-    defer store.deinit();
-    var metrics = try lightning_rod.metrics.Registry.init(allocator, io, .{ .enabled = false });
-    defer metrics.deinit();
-    var native = try importer.Import.init(allocator, io, options, &store, &metrics);
-    const world = native.worlds.find("minecraft:overworld").?;
-    const minimum = world.dimension.minimumSection();
-    const count: u8 = @intCast(world.dimension.sectionCount());
-    const rules = try vanilla.randomTickRules(allocator, native.content.blocks);
-    const fingerprint = rules.layer.fingerprint(vanilla.RandomTicks.id);
-    // Each record holds the server's fingerprint and the revisions of the nine columns around now.
-    var places: [blocks.len]chunks.Light.Column = undefined;
-    var requests: [blocks.len]chunks.Light.Request = undefined;
-    var asked: [blocks.len]chunks.topology.Column = undefined;
-    for (&places, &requests, &asked, 0..) |*place, *request, *column, index| {
-        place.* = .{ .world = world.id, .x = @intCast(index), .z = 0 };
-        request.* = .{ .column = place.*, .minimum = minimum, .count = count };
-        column.* = .{ .world = world.id, .x = @intCast(index), .z = 0, .minimum = minimum, .count = count };
-    }
-    var dependencies: [blocks.len]chunks.Light.Dependencies = undefined;
-    try native.chunks.lightDependencies(&requests, &dependencies);
-    const record_bytes = try allocator.alloc(u8, blocks.len * chunks.topology.record_max);
-    var values: [blocks.len]?[]const u8 = undefined;
-    var complete: [blocks.len]bool = undefined;
-    var read: records.PackedRead = .{ .bytes = record_bytes, .values = &values, .complete = &complete };
-    native.chunks.cache.backend.store.columnRecords(.layer, &places, &read);
-    var kept_counts: [blocks.len][chunks.topology.sections_max]u16 = undefined;
-    var kept_masks: [blocks.len][chunks.topology.sections_max]chunks.topology.Mask = undefined;
-    var kept_acting: [blocks.len]u8 = undefined;
-    for (values, dependencies, asked, 0..) |value, around, column, index| {
-        try std.testing.expect(around.clean);
-        kept_acting[index] = chunks.topology.decodeRecord(value orelse return error.NoRecordKept, fingerprint, around.revisions, column, &kept_counts[index], &kept_masks[index]) orelse return error.RecordNotCurrent;
-        const section: usize = @intCast(4 - minimum);
-        try std.testing.expectEqual(expected[index], kept_counts[index][section]);
-    }
-    // Counted again from the blocks under rules of another name, so no record is read, the
-    // counts and masks are those kept.
-    const recount = try native.chunks.openTopology(allocator, &rules.layer, "world-import test: recount", blocks.len, blocks.len * chunks.topology.sections_max);
-    try std.testing.expectEqual(blocks.len, recount.request(&asked));
-    native.chunks.attach();
-    defer native.chunks.stop();
-    var found: usize = 0;
-    var masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
-    while (found < blocks.len) {
-        _ = try native.chunks.pass();
-        while (recount.take(&masks)) |answer| : (found += 1) {
-            const index: usize = @intCast(answer.column.x);
-            try std.testing.expectEqual(.counted, answer.result);
-            try std.testing.expectEqualSlices(u16, kept_counts[index][0..count], answer.counts[0..count]);
-            try std.testing.expectEqual(kept_acting[index], answer.masks);
-            for (kept_masks[index][0..answer.masks], masks[0..answer.masks]) |kept, counted| try std.testing.expectEqualSlices(u64, &kept, &counted);
-        }
-    }
 }
 
 test "unsupported world data fails atomically or is counted with explicit permission" {

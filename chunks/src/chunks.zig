@@ -1166,7 +1166,10 @@ pub const Chunks = struct {
         var cursor = self.topologies;
         while (cursor) |queue| : (cursor = queue.next) {
             const count = queue.claim(&queue.claimed);
-            if (count == 0) continue;
+            if (count == 0) {
+                answered = try self.countSaved(queue) or answered;
+                continue;
+            }
             const columns = queue.claimed[0..count];
             const answers = queue.found[0..count];
             // A failed read is answered too, so the asker does not wait, and stops the terrain
@@ -1180,6 +1183,28 @@ pub const Chunks = struct {
             answered = true;
         }
         return answered;
+    }
+
+    /// Terrain thread. A batch of the columns the store holds, as far as the topology's budget
+    /// lets, counted as asked columns are and saved, unless their records hold. Nothing is
+    /// answered. Whether it looked at any.
+    fn countSaved(self: *Chunks, queue: *topology.Topology) !bool {
+        const most = queue.takeSaved(topology.batch_max);
+        if (most == 0) return false;
+        var found: [topology.batch_max]Light.Column = undefined;
+        var cursor: records.ScanCursor = .{ .after = &queue.saved.after, .after_len = queue.saved.after_len };
+        const scanned = try self.cache.backend.store.savedColumns(&cursor, found[0..most]);
+        queue.saved.after_len = cursor.after_len;
+        if (!scanned.more) queue.finishSaved();
+        var columns: [topology.batch_max]topology.Column = undefined;
+        var count: usize = 0;
+        for (found[0..scanned.count]) |column| {
+            const shape = queue.savedShape(column.world) orelse continue;
+            columns[count] = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = shape.minimum, .count = shape.count };
+            count += 1;
+        }
+        if (count != 0) try self.countColumns(queue, columns[0..count], queue.found[0..count]);
+        return scanned.count != 0;
     }
 
     /// Terrain thread. Answers columns from their layer records, or finds what acts from the

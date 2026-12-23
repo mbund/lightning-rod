@@ -1,8 +1,6 @@
 //! Vanilla gameplay as plugins on the engine, and the default server that composes them with
 //! the engine's own plugins.
-const std = @import("std");
 const lightning_rod = @import("lightning_rod");
-const random_ticks = @import("random_ticks").random_ticks;
 const sessions = @import("sessions");
 const records = @import("records");
 const commands = @import("commands");
@@ -385,24 +383,3 @@ const defaults = lightning_rod.plugin.compose(.{
 pub fn plugins() @TypeOf(defaults) {
     return defaults;
 }
-
-/// The random tick rules the plugins above register, in their order, with handlers that never
-/// run: what a tool needs to count what acts as the server does, without a simulation. RandomTicks
-/// keys the counts it keeps by these rules, so a plugin that registers rules is added here too,
-/// and the fuzz server's test holds the two equal.
-pub fn randomTickRules(allocator: std.mem.Allocator, blocks: *const Blocks) !*RandomTicks.Registry {
-    const rules = try RandomTicks.Registry.init(allocator, .{ .states = @intCast(game_data.registry.block_state_names.len) });
-    const unticked: random_ticks.Handler = .init(Unticked, &unticked_context, Unticked.run);
-    try Growth.registerRandomTicks(rules, blocks, .{ .grass = unticked, .sugar_cane = unticked, .leaves = unticked });
-    try Fire.registerRandomTicks(rules, blocks, unticked);
-    return rules;
-}
-
-const Unticked = struct {
-    unused: u8 = 0,
-
-    fn run(_: *Unticked, _: random_ticks.Hit) !void {
-        return error.NoSimulation;
-    }
-};
-var unticked_context: Unticked = .{};
