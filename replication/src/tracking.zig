@@ -646,27 +646,26 @@ pub const Tracking = struct {
         return result;
     }
 
-    /// updatePlayer's answer for one player, every part of it.
-    fn sees(self: *const Tracking, slot: u32, entry: Entry, world: u32, range: f64, player: usize) bool {
-        if (!self.ready[player] or self.worlds[player] != world) return false;
-        const reach = @min(range, self.reaches[player]);
-        const dx = self.xs[player] - entry.position[0];
-        const dz = self.zs[player] - entry.position[2];
-        if (dx * dx + dz * dz > reach * reach) return false;
+    /// updatePlayer's answer for every player, every part of it, as a row in `wanted`.
+    fn wantedBy(self: *const Tracking, slot: u32, entry: Entry, world: u32, range: f64, wanted: []u64) void {
+        @memset(wanted, 0);
         const meta = self.metas.at(slot);
-        if (!self.admits(meta, slot, player)) return false;
-        const streaming = self.deps.streaming orelse return true;
-        const visibility = streaming.snapshotVisibility();
-        const record = &self.deps.players.records[player];
-        const column = entities_module.space.columnOf(world, entry.position);
-        if (!visibility.visible(player, record, world, column.x, column.z)) return false;
-        return visibility.boundsVisible(player, record, world, blocksOf(entry));
+        for (0..self.deps.players.records.len) |player| {
+            if (!self.ready[player] or self.worlds[player] != world) continue;
+            const reach = @min(range, self.reaches[player]);
+            const dx = self.xs[player] - entry.position[0];
+            const dz = self.zs[player] - entry.position[2];
+            if (dx * dx + dz * dz > reach * reach) continue;
+            if (self.admits(meta, slot, player)) put(wanted, player, true);
+        }
+        self.terrainKeeps(world, entry, wanted);
     }
 
-    /// Whether the terrain shown to a player hides none of a box in a world from it.
-    pub fn boundsVisible(self: *const Tracking, player: usize, world: u32, bounds: geometry_bounds.Box) bool {
-        const streaming = self.deps.streaming orelse return true;
-        return streaming.snapshotVisibility().boundsVisible(player, &self.deps.players.records[player], world, bounds);
+    /// Keeps of `audience` those the terrain shown to them lets see a box in a world: some section
+    /// of it not hidden.
+    pub fn terrainFilter(self: *const Tracking, world: u32, bounds: geometry_bounds.Box, audience: bit_sets.Row) void {
+        const streaming = self.deps.streaming orelse return;
+        streaming.snapshotVisibility().filter(self.deps.players.records, .{ .world = world, .bounds = bounds }, audience);
     }
 
     /// What an entity says of itself lets a player see it.
@@ -682,7 +681,11 @@ pub const Tracking = struct {
         if (self.deps.streaming == null) return true;
         const row = self.seenRow(world, entry);
         if (row) |both| if (has(both[0..self.words], player)) return has(both[self.words..], player);
-        const seen = self.terrainAnswer(world, entry, player);
+        const one = self.terrainScratch();
+        @memset(one, 0);
+        put(one, player, true);
+        self.terrainKeeps(world, entry, one);
+        const seen = has(one, player);
         if (row) |both| {
             put(both[0..self.words], player, true);
             put(both[self.words..], player, seen);
@@ -690,13 +693,18 @@ pub const Tracking = struct {
         return seen;
     }
 
-    /// The terrain's answer for one player, unkept: its column sent, and some section of its box
-    /// not hidden.
-    fn terrainAnswer(self: *const Tracking, world: u32, entry: Entry, player: usize) bool {
-        const visibility = (self.deps.streaming orelse return true).snapshotVisibility();
+    /// Keeps of the players in `words` those the terrain lets see an entity: its column sent, and
+    /// some section of its box not hidden.
+    fn terrainKeeps(self: *const Tracking, world: u32, entry: Entry, words: []u64) void {
+        const streaming = self.deps.streaming orelse return;
         const column = entities_module.space.columnOf(world, entry.position);
-        const record = &self.deps.players.records[player];
-        return visibility.visible(player, record, world, column.x, column.z) and visibility.boundsVisible(player, record, world, blocksOf(entry));
+        const audience: bit_sets.Row = .{ .words = @ptrCast(words[0..self.row_words]), .capacity = self.deps.players.records.len };
+        streaming.snapshotVisibility().filter(self.deps.players.records, .{ .world = world, .bounds = blocksOf(entry), .column = .{ .x = column.x, .z = column.z } }, audience);
+    }
+
+    /// A row the terrain answers in, apart from the rows a pass asks and measures in.
+    fn terrainScratch(self: *const Tracking) []u64 {
+        return self.scratch[2 * self.words ..][0..self.words];
     }
 
     /// The pass's row of the players asked whether the terrain lets them see an entity at this
@@ -1587,22 +1595,16 @@ pub const Tracking = struct {
             if (self.deps.streaming == null) {} else if (self.seenRow(world, entry)) |both| {
                 const checked = both[0..self.words];
                 const seen = both[self.words..];
-                for (within, checked, seen, 0..) |*in, *done, *sees_it, word| {
-                    var unknown = in.* & ~done.*;
-                    while (unknown != 0) : (unknown &= unknown - 1) {
-                        const player = word * 64 + @ctz(unknown);
-                        if (self.terrainAnswer(world, entry, player)) sees_it.* |= @as(u64, 1) << @intCast(player % 64);
-                    }
+                // Those not yet answered for this footprint, answered together.
+                const unknown = self.terrainScratch();
+                for (unknown, within, checked) |*fresh, in, done| fresh.* = in & ~done;
+                self.terrainKeeps(world, entry, unknown);
+                for (within, checked, seen, unknown) |*in, *done, *sees_it, found| {
+                    sees_it.* |= found;
                     done.* |= in.*;
                     in.* &= sees_it.*;
                 }
-            } else for (within, 0..) |*in, word| {
-                var unknown = in.*;
-                while (unknown != 0) : (unknown &= unknown - 1) {
-                    const player = word * 64 + @ctz(unknown);
-                    if (!self.terrainAnswer(world, entry, player)) in.* &= ~(@as(u64, 1) << @intCast(player % 64));
-                }
-            }
+            } else self.terrainKeeps(world, entry, within);
             // What it says of itself.
             if (meta.owner != no_owner) put(within, meta.owner, false);
             if (meta.spectators_only) for (within, 0..) |*in, player_word| {
@@ -1980,11 +1982,7 @@ pub const Tracking = struct {
         const tracker = &self.trackers[meta.tracker];
         const placed = self.deps.entities.places.space.atSlot(slot) orelse return;
         const wanted = self.scratch[0..self.words];
-        @memset(wanted, 0);
-        const range = self.rangeOf(tracker, slot);
-        for (0..self.deps.players.records.len) |player| {
-            if (self.sees(slot, placed.entry, placed.world, range, player)) put(wanted, player, true);
-        }
+        self.wantedBy(slot, placed.entry, placed.world, self.rangeOf(tracker, slot), wanted);
         const known_words = self.knownWords(slot);
         var differs = meta.work != none;
         for (known_words, wanted) |have, want| differs = differs or have != want;
@@ -2099,8 +2097,10 @@ pub const Tracking = struct {
             const tracker_index = if (placed) |value| self.tracker_of[value.entry.shape.kind] else meta.tracker;
             if (tracker_index == no_tracker) continue;
             const known_words = self.knownWords(slot);
+            const wanted_words = self.scratch[0..self.words];
+            if (placed) |value| self.wantedBy(slot, value.entry, value.world, self.rangeOf(&self.trackers[tracker_index], slot), wanted_words) else @memset(wanted_words, 0);
             for (0..self.deps.players.records.len) |player| {
-                const wanted = if (placed) |value| self.sees(slot, value.entry, value.world, self.rangeOf(&self.trackers[tracker_index], slot), player) else false;
+                const wanted = has(wanted_words, player);
                 if (wanted != has(known_words, player)) {
                     // Owed as it should be, waiting for room to send: what backpressure leaves.
                     if (self.owes(slot, player, wanted)) continue;

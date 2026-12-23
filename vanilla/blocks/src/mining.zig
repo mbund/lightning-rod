@@ -184,10 +184,10 @@ pub const Mining = struct {
     fn disclose(self: *const Mining, source: usize, block: ?minecraft.BlockPosition, audience: bit_sets.Row) void {
         const streaming = self.deps.streaming orelse return;
         const subject = &self.deps.players.records[source];
-        streaming.snapshotVisibility().filter(self.deps.players.records, subject.world, .{
+        streaming.snapshotVisibility().filter(self.deps.players.records, .{ .world = subject.world, .bounds = .{
             .minimum = .{ @intFromFloat(@floor(subject.position.x - 0.3)), @intFromFloat(@floor(subject.position.y)), @intFromFloat(@floor(subject.position.z - 0.3)) },
             .maximum = .{ @intFromFloat(@ceil(subject.position.x + 0.3)), @intFromFloat(@ceil(subject.position.y + 1.8)), @intFromFloat(@ceil(subject.position.z + 0.3)) },
-        }, if (block) |at| .{ at.x, at.y, at.z } else null, audience);
+        }, .block = if (block) |at| .{ at.x, at.y, at.z } else null }, audience);
     }
 
     /// Keeps of the gathered `targets` those the streams show the player at `source` and `block`,

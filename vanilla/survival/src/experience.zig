@@ -274,6 +274,8 @@ pub const Experience = struct {
     connections: []Connection,
     tracked: lightning_rod.system.IndexSet,
     targets: []sessions.Service.Target,
+    /// Who hears a sound, asked of the terrain together.
+    audience: lightning_rod.system.bit_sets.Matrix,
     deliveries: []sessions.Service.Delivery,
     retired_count: usize = 0,
     nearby: []entities.space.Entry,
@@ -303,6 +305,7 @@ pub const Experience = struct {
             .connections = try allocator.alloc(Connection, deps.players.records.len),
             .tracked = try .init(allocator, deps.players.records.len),
             .targets = try allocator.alloc(sessions.Service.Target, deps.players.records.len),
+            .audience = try .init(allocator, 1, deps.players.records.len),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .impulsed = try .init(allocator, deps.entities.directory.capacity()),
             .hazards = try .init(allocator, deps.players, deps.block_edits, deps.rain),
@@ -503,21 +506,33 @@ pub const Experience = struct {
             const volume = sound.volume orelse continue;
             const player = self.deps.players.records[source];
             var nearby = self.deps.players.nearby(player.world, player.position, 1);
+            const audience = self.audience.row(0);
+            audience.clear();
             var count: usize = 0;
             while (nearby.next()) |at| {
                 const recipient = self.deps.players.records[at];
                 if (recipient.stage != .ready or recipient.handle == null) continue;
-                if (at != source and !self.sync.tracking.boundsVisible(at, player.world, .{
-                    .minimum = .{ @intFromFloat(@floor(player.position.x - 0.3)), @intFromFloat(@floor(player.position.y)), @intFromFloat(@floor(player.position.z - 0.3)) },
-                    .maximum = .{ @intFromFloat(@ceil(player.position.x + 0.3)), @intFromFloat(@ceil(player.position.y + 1.8)), @intFromFloat(@ceil(player.position.z + 0.3)) },
-                })) continue;
                 const dx = recipient.position.x - player.position.x;
                 const dy = recipient.position.y - player.position.y;
                 const dz = recipient.position.z - player.position.z;
                 if (dx * dx + dy * dy + dz * dz >= 256) continue;
+                assert(recipient.handle.?.index == at);
                 self.targets[count] = .{ .handle = recipient.handle.?, .protocol = recipient.protocol };
                 count += 1;
+                if (at != source) audience.insert(at);
             }
+            // Others hear it where the terrain shows them the player, all asked at once.
+            self.sync.tracking.terrainFilter(player.world, .{
+                .minimum = .{ @intFromFloat(@floor(player.position.x - 0.3)), @intFromFloat(@floor(player.position.y)), @intFromFloat(@floor(player.position.z - 0.3)) },
+                .maximum = .{ @intFromFloat(@ceil(player.position.x + 0.3)), @intFromFloat(@ceil(player.position.y + 1.8)), @intFromFloat(@ceil(player.position.z + 0.3)) },
+            }, audience);
+            var kept: usize = 0;
+            for (self.targets[0..count]) |target| {
+                if (target.handle.index != source and !audience.view().contains(target.handle.index)) continue;
+                self.targets[kept] = target;
+                kept += 1;
+            }
+            count = kept;
             try self.deps.packets.fanout(writeLevelSound, self.targets[0..count], .{ player.position, volume, sound.seed }, 64, self.deliveries[0..count]);
             self.sounds[source].volume = null;
         }
