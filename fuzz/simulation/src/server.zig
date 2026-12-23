@@ -199,6 +199,8 @@ pub const Setup = struct {
     view_distance: i32 = 8,
     simulation_distance: i32 = 8,
     instrumentation: bool = true,
+    /// Timers only a close look wants, each plugin's tick among them.
+    detailed_timers: bool = false,
     /// Players in survival, whom monsters attack, rather than creative.
     survival: bool = false,
     herd: bool = true,
@@ -340,7 +342,7 @@ pub const Server = struct {
             lightning_rod.plugin.configured(tps.Tps, .{}),
             lightning_rod.plugin.configured(Policy, .{}),
         });
-        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify, .keep_inputs = fuzzed });
+        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation, .detailed_timers = options.detailed_timers }, .verify = entities.verify, .keep_inputs = fuzzed });
         errdefer self.simulation.deinit(backing);
         errdefer self.simulation.abandon(deadline(io)) catch {};
         try self.simulation.initialize(plugins, .{ .metrics = &self.simulation.metrics });

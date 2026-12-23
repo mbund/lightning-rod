@@ -23,8 +23,10 @@ pub fn initialize(comptime reserve: bool, instances: anytype, selections: @TypeO
         const Plugin = selection.selectedPlugin(selection.selectedType(Selections, index));
         instruments[index] = .{
             .initialization = try registry.timer(.{ .namespace = Plugin.id, .name = "initialize", .description = "Plugin initialization duration" }),
-            .tick = try registry.timer(.{ .namespace = Plugin.id, .name = "tick", .description = "Plugin tick duration" }),
-            .checkpoint = try registry.timer(.{ .namespace = Plugin.id, .name = "checkpoint", .description = "Plugin checkpoint duration" }),
+            // Each plugin's tick and checkpoint timed only when detailed timers are on: two clock
+            // reads a plugin a tick, about a tenth of an idle tick, otherwise.
+            .tick = try registry.timer(.{ .namespace = Plugin.id, .name = "tick", .description = "Plugin tick duration", .detailed = true }),
+            .checkpoint = try registry.timer(.{ .namespace = Plugin.id, .name = "checkpoint", .description = "Plugin checkpoint duration", .detailed = true }),
             .persistent_bytes = try registry.gauge(.{ .namespace = Plugin.id, .name = "persistent_memory", .description = "Plugin permanent allocations", .unit = .bytes }),
             .temporary_bytes = try registry.gauge(.{ .namespace = Plugin.id, .name = "temporary_memory", .description = "Plugin tick scratch allocations", .unit = .bytes }),
         };

@@ -41,7 +41,8 @@ pub fn main(init: std.process.Init) !void {
         lightning_rod.plugin.configured(protocol_set.Handshake, protocol_set.Handshake.Configuration{}),
         connection_plugins(&protocols),
     });
-    var registry = try lightning_rod.metrics.Registry.init(memory.allocator("metrics"), init.io, .{ .capacity = 512 });
+    // The terminal shows each plugin's tick, which only detailed timers time.
+    var registry = try lightning_rod.metrics.Registry.init(memory.allocator("metrics"), init.io, .{ .capacity = 512, .detailed_timers = true });
     defer registry.deinit();
     var terminal = try tui.Terminal.init(memory.allocator("terminal"), init.io, &registry, .{});
     defer terminal.deinit();

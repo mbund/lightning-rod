@@ -45,6 +45,8 @@ const Options = struct {
     samples: usize = 3,
     instrumentation: bool = true,
     detail: bool = false,
+    /// Each plugin's tick and checkpoint timed, which the detail prints.
+    detailed_timers: bool = false,
     /// Cows on a grid around the players, settled before measuring.
     cows: usize = 0,
     /// Sheep in a field of their own beside the cows', and whether idle mobs tick as the herd.
@@ -1390,6 +1392,7 @@ pub fn main(init: std.process.Init) !void {
             options.edit_interval = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--detail")) {
             options.detail = true;
+            options.detailed_timers = true;
         } else if (std.mem.eql(u8, argument, "--durable")) {
             options.durable = true;
         } else if (std.mem.eql(u8, argument, "--audit")) {
