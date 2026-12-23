@@ -109,6 +109,9 @@ pub const Mining = struct {
         cell: [2]i64 = @splat(0),
     };
 
+    /// The scratch row a swing or a break gathers its audience in, apart from those the tick reads.
+    const broadcast_row = 12;
+
     deps: Dependencies,
     actors: IndexSet,
     spatial_changes: SpatialIndex,
@@ -152,7 +155,7 @@ pub const Mining = struct {
             .spatial_changes = try SpatialIndex.init(allocator, try std.math.mul(usize, 2, states.len)),
             .neighborhoods = try SpatialGroups.init(allocator, states.len),
             .selections = selections,
-            .scratch = try bit_sets.Matrix.init(allocator, 12, states.len),
+            .scratch = try bit_sets.Matrix.init(allocator, broadcast_row + 1, states.len),
             .targets = try allocator.alloc(sessions.Service.Target, states.len),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, states.len),
             .deps = deps,
@@ -176,14 +179,31 @@ pub const Mining = struct {
         return self;
     }
 
-    fn disclosed(self: *const Mining, source: usize, recipient: usize) bool {
-        const streaming = self.deps.streaming orelse return true;
+    /// Keeps of `audience` those shown a section of the player at `source` and, with `block`,
+    /// the block's section too, all in one pass over the streams.
+    fn disclose(self: *const Mining, source: usize, block: ?minecraft.BlockPosition, audience: bit_sets.Row) void {
+        const streaming = self.deps.streaming orelse return;
         const subject = &self.deps.players.records[source];
-        const observer = &self.deps.players.records[recipient];
-        return streaming.snapshotVisibility().boundsVisible(recipient, observer, subject.world, .{
+        streaming.snapshotVisibility().filter(self.deps.players.records, subject.world, .{
             .minimum = .{ @intFromFloat(@floor(subject.position.x - 0.3)), @intFromFloat(@floor(subject.position.y)), @intFromFloat(@floor(subject.position.z - 0.3)) },
             .maximum = .{ @intFromFloat(@ceil(subject.position.x + 0.3)), @intFromFloat(@ceil(subject.position.y + 1.8)), @intFromFloat(@ceil(subject.position.z + 0.3)) },
-        });
+        }, if (block) |at| .{ at.x, at.y, at.z } else null, audience);
+    }
+
+    /// Keeps of the gathered `targets` those the streams show the player at `source` and `block`,
+    /// in the order they were gathered.
+    fn shown(self: *const Mining, source: usize, block: ?minecraft.BlockPosition, targets: []sessions.Service.Target) usize {
+        const audience = self.scratch.row(broadcast_row);
+        audience.clear();
+        for (targets) |target| audience.insert(target.handle.index);
+        self.disclose(source, block, audience);
+        var count: usize = 0;
+        for (targets) |target| {
+            if (!audience.view().contains(target.handle.index)) continue;
+            targets[count] = target;
+            count += 1;
+        }
+        return count;
     }
 
     fn onSwing(self: *Mining, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_swing.Reader) !void {
@@ -211,12 +231,13 @@ pub const Mining = struct {
             if (!self.deps.visibility.player_entity.allows(handle, other)) continue;
             const observer = players.records[other];
             const recipient = observer.handle orelse continue;
+            assert(recipient.index == other);
             if (other == handle.index or observer.world != player.world or observer.stage != .ready) continue;
             if (!players.sees(observer, player.position)) continue;
-            if (!self.disclosed(handle.index, other)) continue;
             targets[count] = .{ .handle = recipient, .protocol = observer.protocol };
             count += 1;
         }
+        count = self.shown(handle.index, null, targets[0..count]);
         players.deps.packets.fanout(Players.write_swing, targets[0..count], .{ @as(i32, @intCast(handle.index + 1)), animation }, 2048, deliveries[0..count]) catch |err|
             std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
@@ -387,15 +408,13 @@ pub const Mining = struct {
             if (!self.deps.visibility.player_entity.allows(handle, other)) continue;
             const observer = players.records[other];
             const recipient = observer.handle orelse continue;
+            assert(recipient.index == other);
             if (other == index or observer.world != player.world or observer.stage != .ready) continue;
             if (!players.sees(observer, player.position)) continue;
-            if (!self.disclosed(index, other)) continue;
-            if (self.deps.streaming) |streaming| {
-                if (!streaming.snapshotVisibility().blockVisible(other, &observer, player.world, .{ position.x, position.y, position.z })) continue;
-            }
             targets[count] = .{ .handle = recipient, .protocol = observer.protocol };
             count += 1;
         }
+        count = self.shown(index, state.position, targets[0..count]);
         players.deps.packets.fanout(writeWorldEvent, targets[0..count], .{ state.position, block }, 2048, deliveries[0..count]) catch |err|
             std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
@@ -572,14 +591,7 @@ pub const Mining = struct {
                     view.valid = true;
                 }
                 _ = self.deps.visibility.player_entity.filter(handle, interested.view(), interested);
-                if (self.deps.streaming) |streaming| {
-                    const snapshot = streaming.snapshotVisibility();
-                    var recipients = interested.view().iterator();
-                    while (recipients.next()) |other| {
-                        const position = state.position;
-                        if (!self.disclosed(index, other) or !snapshot.blockVisible(other, &players.records[other], subject.world, .{ position.x, position.y, position.z })) interested.remove(other);
-                    }
-                }
+                self.disclose(index, state.position, interested);
             } else interested.clear();
             view.visibility_revision = visibility_revision;
             const altered = self.scratch.row(7);

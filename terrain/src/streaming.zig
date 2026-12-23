@@ -4,6 +4,7 @@ const streaming_debug = @import("streaming_debug.zig");
 const chunk_horizon = @import("occlusion").chunk_horizon;
 const SpatialIndex = @import("players").player_spatial.Grid(64);
 const metrics = @import("metrics");
+const bit_sets = @import("lightning_rod").system.bit_sets;
 const std = @import("std");
 const section_views = @import("lighting").section_views;
 const Light = @import("lighting").patch.Light;
@@ -3324,13 +3325,10 @@ pub const Streaming = struct {
 
         pub fn sectionVisible(self: *const Visibility, player: usize, record: *const players.Players.Player, section: chunks.Section) bool {
             if (!self.visible(player, record, section.world, section.x, section.z)) return false;
-            const offset = std.math.clamp(section.y - self.streams[player].minimum_section, 0, @as(i32, @intCast(self.streams[player].section_count)) - 1);
+            const stream = &self.streams[player];
+            const offset = std.math.clamp(section.y - stream.minimum_section, 0, @as(i32, @intCast(stream.section_count)) - 1);
             const slot = player * self.grid.columns + self.grid.at(.{ .x = section.x, .z = section.z });
             return self.occluded[slot] & (@as(u32, 1) << @intCast(offset)) == 0;
-        }
-
-        pub fn blockVisible(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32, point: [3]i32) bool {
-            return self.sectionVisible(player, record, .{ .world = world, .x = @divFloor(point[0], 16), .y = @divFloor(point[1], 16), .z = @divFloor(point[2], 16) });
         }
 
         pub fn boundsVisible(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32, bounds: geometry_bounds.Box) bool {
@@ -3351,15 +3349,76 @@ pub const Streaming = struct {
             return false;
         }
 
-        pub fn visible(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32, x: i32, z: i32) bool {
-            const stream = self.streams[player];
-            if (record.world != world) return false;
+        /// A column of an edit or a box, placed in the grid once for every player it is checked for.
+        const Place = struct {
+            at: Position,
+            slot: usize,
 
+            fn init(grid: chunk_horizon.Index, x: i32, z: i32) Place {
+                return .{ .at = .{ .x = x, .z = z }, .slot = grid.at(.{ .x = x, .z = z }) };
+            }
+        };
+
+        /// Of `audience`, keeps those shown a section `bounds` touches and, with `block`, the
+        /// block's section too: who sees an entity, and the block it digs. The columns are placed
+        /// once for everyone, so each player costs its own bits alone.
+        pub fn filter(self: *const Visibility, records: []const players.Players.Player, world: u32, bounds: geometry_bounds.Box, block: ?[3]i32, audience: bit_sets.Row) void {
+            bounds.validate();
+            // An entity is under a column wide, so its box touches at most two by two columns.
+            var places: [4]Place = undefined;
+            var count: usize = 0;
+            var z = @divFloor(bounds.minimum[2], 16);
+            while (z <= @divFloor(bounds.maximum[2] - 1, 16)) : (z += 1) {
+                var x = @divFloor(bounds.minimum[0], 16);
+                while (x <= @divFloor(bounds.maximum[0] - 1, 16)) : (x += 1) {
+                    assert(count < places.len);
+                    places[count] = .init(self.grid, x, z);
+                    count += 1;
+                }
+            }
+            const low = @divFloor(bounds.minimum[1], 16);
+            const high = @divFloor(bounds.maximum[1] - 1, 16);
+            const target: ?Place = if (block) |point| .init(self.grid, @divFloor(point[0], 16), @divFloor(point[2], 16)) else null;
+            const target_y = if (block) |point| @divFloor(point[1], 16) else 0;
+            var members = audience.view().iterator();
+            while (members.next()) |player| {
+                const record = &records[player];
+                const stream = &self.streams[player];
+                const keep = keep: {
+                    if (!self.streamShown(player, record, world)) break :keep false;
+                    const last = stream.minimum_section + @as(i32, @intCast(stream.section_count)) - 1;
+                    const first_offset: u5 = @intCast(std.math.clamp(low, stream.minimum_section, last) - stream.minimum_section);
+                    const last_offset: u5 = @intCast(std.math.clamp(high, stream.minimum_section, last) - stream.minimum_section);
+                    const sections = (@as(u32, std.math.maxInt(u32)) >> (31 - last_offset)) & (@as(u32, std.math.maxInt(u32)) << first_offset);
+                    const occluded = self.occluded[player * self.grid.columns ..][0..self.grid.columns];
+                    const seen = for (places[0..count]) |place| {
+                        if (self.columnShown(player, place.at, place.slot) and ~occluded[place.slot] & sections != 0) break true;
+                    } else false;
+                    if (!seen) break :keep false;
+                    const place = target orelse break :keep true;
+                    const offset: u5 = @intCast(std.math.clamp(target_y - stream.minimum_section, 0, @as(i32, @intCast(stream.section_count)) - 1));
+                    break :keep self.columnShown(player, place.at, place.slot) and occluded[place.slot] & (@as(u32, 1) << offset) == 0;
+                };
+                if (!keep) audience.remove(player);
+            }
+        }
+
+        pub fn visible(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32, x: i32, z: i32) bool {
+            return self.streamShown(player, record, world) and self.columnShown(player, .{ .x = x, .z = z }, self.grid.at(.{ .x = x, .z = z }));
+        }
+
+        /// Whether the player's stream is the one of its life in `world` and is under way.
+        fn streamShown(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32) bool {
+            const stream = &self.streams[player];
             const handle = record.handle orelse return false;
-            const slot = self.grid.bit(player, .{ .x = x, .z = z });
-            return stream.generation == handle.generation and stream.life == record.life and stream.setup != .opening and
-                chunk_horizon.contains(self.radiusOf(stream), stream.center, .{ .x = x, .z = z }) and
-                self.sent[slot.word] & slot.mask != 0;
+            return record.world == world and stream.generation == handle.generation and stream.life == record.life and stream.setup != .opening;
+        }
+
+        /// Whether the column at grid `slot` lies in the player's view and was sent it.
+        fn columnShown(self: *const Visibility, player: usize, at: Position, slot: usize) bool {
+            const stream = &self.streams[player];
+            const word = player * self.grid.words + slot / 64;
+            return chunk_horizon.contains(self.radiusOf(stream.*), stream.center, at) and self.sent[word] & (@as(u64, 1) << @intCast(slot % 64)) != 0;
         }
 
         /// How far the player sees: its own view distance, within the server's.
@@ -4684,6 +4743,58 @@ test "visibility snapshots remain stable until the simulation captures another p
     try std.testing.expect(snapshot.visible(0, &player, 0, 0, 0));
     player.life += 1;
     try std.testing.expect(!snapshot.visible(0, &player, 0, 0, 0));
+}
+
+test "a filtered audience keeps whoever sees a section of the box and the block, one at a time" {
+    const allocator = std.testing.allocator;
+    const count = 16;
+    const grid = comptime chunk_horizon.Index.init(7);
+    var streams: [count]Streaming.Snapshot = undefined;
+    var records: [count]players.Players.Player = undefined;
+    var sent: [count * grid.words]u64 = undefined;
+    var occluded: [count * grid.columns]u32 = undefined;
+    var snapshot: Streaming.Visibility = .{ .occluded = &occluded, .reset = undefined, .changed = undefined, .changed_words = undefined, .streams = &streams, .sent = &sent, .grid = grid, .radius = 3 };
+    var audience = try bit_sets.Matrix.init(allocator, 1, count);
+    defer audience.deinit(allocator);
+    var random = std.Random.DefaultPrng.init(0xf117e7);
+    const rng = random.random();
+    for (0..2000) |_| {
+        for (&streams, &records, 0..) |*stream, *record, index| {
+            stream.* = .{
+                .generation = rng.uintLessThan(u32, 2) + 1,
+                .life = rng.uintLessThan(u32, 2),
+                .setup = if (rng.uintLessThan(u8, 8) == 0) .opening else .streaming,
+                .center = .{ .x = rng.intRangeAtMost(i32, -3, 3), .z = rng.intRangeAtMost(i32, -3, 3) },
+                .minimum_section = rng.intRangeAtMost(i32, -4, 0),
+                .section_count = rng.intRangeAtMost(usize, 1, 24),
+                .view_distance = rng.intRangeAtMost(i32, 0, 4),
+            };
+            record.* = .{ .handle = if (rng.uintLessThan(u8, 8) == 0) null else .{ .index = @intCast(index), .generation = rng.uintLessThan(u32, 2) + 1 }, .world = rng.uintLessThan(u32, 2), .life = rng.uintLessThan(u32, 2) };
+        }
+        rng.bytes(std.mem.sliceAsBytes(&sent));
+        // Mostly shown, so a few occluded sections decide.
+        for (&occluded) |*mask| mask.* = rng.int(u32) & rng.int(u32) & rng.int(u32);
+        // An entity's box, from its feet up its height, and maybe a block it digs.
+        const feet: [3]f64 = .{ rng.float(f64) * 96 - 48, rng.float(f64) * 512 - 128, rng.float(f64) * 96 - 48 };
+        const bounds: geometry_bounds.Box = .{
+            .minimum = .{ @intFromFloat(@floor(feet[0] - 0.3)), @intFromFloat(@floor(feet[1])), @intFromFloat(@floor(feet[2] - 0.3)) },
+            .maximum = .{ @intFromFloat(@ceil(feet[0] + 0.3)), @intFromFloat(@ceil(feet[1] + 1.8)), @intFromFloat(@ceil(feet[2] + 0.3)) },
+        };
+        const block: ?[3]i32 = if (rng.boolean()) .{ bounds.minimum[0] + rng.intRangeAtMost(i32, -6, 6), bounds.minimum[1] + rng.intRangeAtMost(i32, -6, 6), bounds.minimum[2] + rng.intRangeAtMost(i32, -6, 6) } else null;
+        const world = rng.uintLessThan(u32, 2);
+        const row = audience.row(0);
+        row.clear();
+        for (0..count) |index| if (rng.uintLessThan(u8, 4) != 0) row.insert(index);
+        var expected: [count]bool = undefined;
+        for (&expected, 0..) |*keep, player| {
+            // One player at a time, as the checks were asked before.
+            var seen = snapshot.boundsVisible(player, &records[player], world, bounds);
+            if (block) |point| seen = seen and snapshot.sectionVisible(player, &records[player], .{ .world = world, .x = @divFloor(point[0], 16), .y = @divFloor(point[1], 16), .z = @divFloor(point[2], 16) });
+            keep.* = row.view().contains(player) and seen;
+        }
+        snapshot.filter(&records, world, bounds, block, row);
+        for (expected, 0..) |keep, player| try std.testing.expectEqual(keep, row.view().contains(player));
+    }
 }
 
 test "light mail carries each patched section as it was and refuses what it has no room for" {
