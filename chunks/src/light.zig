@@ -21,7 +21,8 @@ comptime {
 }
 pub const maximum_bytes = header_bytes + 32 + maximum_metadata + 9 * maximum_sections * 129 + maximum_sections * (2 + prepared.maximum_bytes) + 10 + prepared.Heightmap.maximum_fragment + 2 * (maximum_sections + 2) * (13 + 4096);
 pub const algorithm_version: u32 = 7;
-pub const dependency_batch_max = records.Table.read_batch_size / 9;
+/// A column's dependencies are read as the revisions of its nine and its own faces record.
+pub const dependency_batch_max = records.Table.read_batch_size / 10;
 pub const frame_batch_max = records.Table.read_batch_size;
 pub const cache_header_bytes = 40;
 pub const maximum_read_bytes = maximum_bytes + cache_header_bytes;
@@ -34,7 +35,8 @@ pub const Column = struct {
 
     /// Key byte 2 named patched light, which nothing writes now. It stays unused.
     /// Layer records hold what a layer counts in the column, stamped with its neighbourhood.
-    pub const Kind = enum(u8) { revision = 0, light = 1, metadata = 3, layer = 4 };
+    /// Faces records chain what writes beside a column changed of what its frame reads of them.
+    pub const Kind = enum(u8) { revision = 0, light = 1, metadata = 3, layer = 4, faces = 5 };
 
     pub fn key(self: Column, kind: Kind) [13]u8 {
         var bytes: [13]u8 = undefined;
@@ -68,7 +70,9 @@ pub const Column = struct {
 pub const Request = struct { column: Column, minimum: i32, count: usize };
 pub const Dependencies = struct { revisions: [9]u64, clean: bool };
 pub const PrefixRequest = struct { column: Column, minimum: i32, count: usize, destination: []u8 };
-pub const PrefixSnapshot = struct { length: ?usize, clean: bool };
+/// `current`: the frame's light is of its neighbourhood as it is, every revision its own. A
+/// record found but not current is of the column's blocks with its light trailing.
+pub const PrefixSnapshot = struct { length: ?usize, clean: bool, current: bool = false };
 
 /// Frames borrow bytes until the caller reuses the buffer. A complete null frame is absent.
 /// Incomplete entries need another batch. The buffer must fit each frame individually.
@@ -77,6 +81,9 @@ pub const FrameBatch = struct {
     frames: []?[]const u8,
     complete: []bool,
     clean: []bool,
+    /// For a read of frames by their blocks: whether each frame found has light that trails, as an
+    /// edit beside its column changed the neighbourhood it was lit in.
+    trails: ?[]bool = null,
     used: usize = 0,
 };
 
@@ -239,6 +246,18 @@ pub const Prefix = struct {
         const prefix = try read(bytes);
         return @intCast(prefix_bytes + if (prefix.metadata) |metadata| 32 + metadata.bytes.len else @as(usize, 0));
     }
+
+    /// The bytes of a frame its metadata record keeps: the prefix and the revisions after it, so
+    /// a reader of the record, found by the column's own entry, can tell whether the frame's
+    /// light is that of its neighbourhood as it is.
+    pub fn recordLength(bytes: []const u8) !usize {
+        const length = @as(usize, try encodedLength(bytes)) + 4 + 9 * 8;
+        if (bytes.len < length) return error.Corrupt;
+        return length;
+    }
+
+    /// The most bytes `recordLength` answers.
+    pub const record_bytes_max = prefix_bytes + 32 + maximum_metadata + 4 + 9 * 8;
 
     pub fn revisions(bytes: []const u8) ![9]u64 {
         const offset = @as(usize, try encodedLength(bytes)) + 4;

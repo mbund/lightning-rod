@@ -827,7 +827,7 @@ pub const Streaming = struct {
     geometry: section_visibility_world.World,
     classifications: []chunks.encoding.Classification,
     column_summaries: []chunks.classification.ColumnSummary,
-    column_prefixes: [chunks.classification.column_batch_max][chunks.Light.prefix_bytes + 32 + section_visibility_world.prepared_codec.column.?.maximum]u8 = undefined,
+    column_prefixes: [chunks.classification.column_batch_max][chunks.Light.prefix_bytes + 32 + section_visibility_world.prepared_codec.column.?.maximum + 4 + 9 * 8]u8 = undefined,
     turned_down: TurnedDown = .{},
     classification_requests: []chunks.Chunks.ClassificationRequest,
     prepared_classifications: []chunks.classification.Prepared,

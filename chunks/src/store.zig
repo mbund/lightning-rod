@@ -33,7 +33,8 @@ const classification_root_offset = 40;
 const block_entity_root_offset = 48;
 /// Where the derived root page keeps the digest of the table its fragments were coded with.
 const derived_table_offset = 64;
-const revision_batch_max = records.Table.write_batch_size;
+/// A write names its own column and the four beside it whose face it changed.
+const revision_batch_max = 5 * records.Table.write_batch_size;
 const OverlayHeader = packed struct(u8) {
     kind: enum(u6) { removed, patch, _ },
     compressed: bool = false,
@@ -90,6 +91,8 @@ pub const Store = struct {
         parts: [maximum_sections][]const u8,
         locations: [maximum_sections]Location,
         replaced: [maximum_sections]bool,
+        /// The neighbours whose frames each write of the batch changes, by `light.Column.neighbors` index.
+        neighbours: [192]u9,
         before: [4096]u16,
         after: [4096]u16,
         old_biomes: [64]u16,
@@ -106,6 +109,9 @@ pub const Store = struct {
         removals: [maximum_sections]records.Write,
         revision_keys: [revision_batch_max][13]u8,
         revision_writes: [revision_batch_max]records.Write,
+        revision_values: [revision_batch_max][8]u8,
+        revision_reads: [revision_batch_max]records.Get,
+        revision_lengths: [revision_batch_max]?usize,
         light_record: []u8,
         classification_keys: [][classification.key_bytes]u8,
         classification_headers: [][classification.Header.maximum_size]u8,
@@ -1283,6 +1289,7 @@ pub const Store = struct {
             std.debug.assert(staging.bytes.len >= count * overlay_bytes);
             const overlay_writes = &self.writer.overlays;
             var overlay_count: usize = 0;
+            @memset(self.writer.neighbours[0..count], 0);
             for (leases[0..batch.unique], 0..) |lease, group| {
                 const old = lease.read();
                 const base_generation = if (old) |bytes| std.mem.readInt(u64, bytes[0..8], .little) else 1;
@@ -1301,12 +1308,15 @@ pub const Store = struct {
                 var member = batch.first[group];
                 while (member != Batch.absent) {
                     std.debug.assert(member < count and batch.mapping[member] == group);
+                    const member_index = member;
                     const write = writes[begin + member];
                     const target = batch.addresses[member];
                     member = batch.next[member];
                     const value = write.value orelse &.{};
                     if (value.len > section_bytes or (value.len != 0 and !encoding.valid(value))) return error.InvalidArgument;
                     const original = parts[target.part];
+                    // A section made or taken away changes what every neighbour reads of it.
+                    self.writer.neighbours[member_index] = every_neighbour;
                     const output = staging.bytes[overlay_count * overlay_bytes ..][0..overlay_bytes];
                     overlay_writes[overlay_count] = .{ .key = write.key, .value = null };
                     // A borrowed group stays immutable. Missing sections can be patched from zero.
@@ -1335,6 +1345,7 @@ pub const Store = struct {
                                 changes.count += 1;
                             }
                             changes.biomes = new_has_biomes and (!old_has_biomes or !std.mem.eql(u16, old_biomes, new_biomes));
+                            self.writer.neighbours[member_index] = if (original.len == 0) every_neighbour else changedNeighbours(&changes);
                             if (changes.count != 0 or changes.biomes or original.len == 0) {
                                 var header: OverlayHeader = .{ .kind = .patch, .biomes = new_has_biomes };
                                 const encoded = try changes.encode(after, new_biomes, base_generation, self.scratch);
@@ -1410,7 +1421,7 @@ pub const Store = struct {
                 const mutation = self.overlays.space.mutate();
                 defer mutation.end();
                 self.overlays.putBatch(overlay_writes[0..overlay_count]) catch |err| break :blk err;
-                self.updateRevisions(writes[begin..][0..count]) catch |err| break :blk err;
+                self.updateRevisions(writes[begin..][0..count], self.writer.neighbours[0..count]) catch |err| break :blk err;
                 break :blk {};
             };
             self.mutex.lockUncancelable(self.io);
@@ -1791,43 +1802,99 @@ pub const Store = struct {
         self.derived.publish() catch |err| self.failDerived(use, err);
     }
 
-    fn updateRevisions(self: *Store, writes: []const records.Write) !void {
+    /// A column's revision names its blocks: each write chains into it. Its faces record names what
+    /// its frame reads of the columns beside it: a write chains into that of each neighbour whose
+    /// frame it changes. A block changed on a face changes the hull of the column across it, and a
+    /// section made, taken away or given other biomes changes what all eight read of it.
+    fn updateRevisions(self: *Store, writes: []const records.Write, neighbours: []const u9) !void {
+        std.debug.assert(writes.len == neighbours.len and writes.len <= records.Table.write_batch_size);
         const keys = &self.writer.revision_keys;
         const output = &self.writer.revision_writes;
-        var buckets: [std.math.ceilPowerOfTwoAssert(usize, records.Table.write_batch_size * 2)]u16 = @splat(std.math.maxInt(u16));
-        var mapping: [192]usize = undefined;
+        const values = &self.writer.revision_values;
+        const reads = &self.writer.revision_reads;
+        const lengths = &self.writer.revision_lengths;
+        var buckets: [std.math.ceilPowerOfTwoAssert(usize, revision_batch_max * 2)]u16 = @splat(std.math.maxInt(u16));
         var count: usize = 0;
-        for (writes, mapping[0..writes.len]) |write, *slot| {
-            var key: [13]u8 = undefined;
-            key[0] = 0;
-            @memcpy(key[1..], write.key[0..12]);
-            _ = insertRevisionKey(keys, &count, &buckets, &key);
-            var bucket: usize = @intCast(std.hash.Wyhash.hash(0, &key) & (buckets.len - 1));
-            while (!std.mem.eql(u8, &keys[buckets[bucket]], &key)) bucket = (bucket + 1) & (buckets.len - 1);
-            slot.* = buckets[bucket];
+        for (writes, neighbours) |write, mask| {
+            const around = sectionColumn(write.key).neighbors() catch return error.InvalidArgument;
+            for (around, 0..) |neighbour, index| {
+                if (index == 4 or mask & (@as(u9, 1) << @intCast(index)) != 0) _ = insertRevisionKey(keys, &count, &buckets, &neighbour.key(if (index == 4) .revision else .faces));
+            }
         }
-        var values: [192][8]u8 = undefined;
-        var reads: [192]records.Get = undefined;
-        var lengths: [192]?usize = undefined;
         for (keys[0..count], values[0..count], reads[0..count]) |*key, *value, *read| read.* = .{ .key = key, .destination = value };
-        try self.revisions.getBatch(reads[0..count], lengths[0..count]);
+        var begin: usize = 0;
+        while (begin < count) : (begin += records.Table.read_batch_size) {
+            const end = @min(count, begin + records.Table.read_batch_size);
+            try self.revisions.getBatch(reads[begin..end], lengths[begin..end]);
+        }
         for (values[0..count], lengths[0..count]) |*value, length| {
             if (length) |n| {
                 if (n != 8) return error.Corrupt;
             } else @memset(value, 0);
         }
-        for (writes, mapping[0..writes.len]) |write, slot| {
+        for (writes, neighbours) |write, mask| {
+            const around = sectionColumn(write.key).neighbors() catch unreachable;
+            const own = findRevisionKey(keys, &buckets, &around[4].key(.revision));
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update(&values[slot]);
+            hash.update(&values[own]);
             hash.update(write.key);
             var size: [8]u8 = undefined;
             std.mem.writeInt(u64, &size, if (write.value) |value| value.len else std.math.maxInt(u64), .little);
             hash.update(&size);
             if (write.value) |value| hash.update(value);
-            hash.final(&values[slot]);
+            hash.final(&values[own]);
+            if (mask == 0) continue;
+            for (around, 0..) |neighbour, index| {
+                if (index == 4 or mask & (@as(u9, 1) << @intCast(index)) == 0) continue;
+                const slot = findRevisionKey(keys, &buckets, &neighbour.key(.faces));
+                var chained = std.crypto.hash.Blake3.init(.{});
+                chained.update(&values[slot]);
+                chained.update(&values[own]);
+                chained.final(&values[slot]);
+            }
         }
         for (keys[0..count], values[0..count], output[0..count]) |*key, *value, *entry| entry.* = .{ .key = key, .value = value };
-        try self.revisions.putBatch(output[0..count]);
+        begin = 0;
+        while (begin < count) : (begin += records.Table.write_batch_size) {
+            try self.revisions.putBatch(output[begin..@min(count, begin + records.Table.write_batch_size)]);
+        }
+    }
+
+    /// Every neighbour, by `light.Column.neighbors` index: all but the column itself.
+    const every_neighbour: u9 = 0b111_101_111;
+
+    /// The neighbours whose frames a change of a section reaches: those across a face a changed
+    /// block lies on, or all eight when its biomes changed. Blocks are laid out y, z, x.
+    fn changedNeighbours(changes: *const patch.Patch) u9 {
+        if (changes.biomes) return every_neighbour;
+        var west: u64 = 0;
+        var east: u64 = 0;
+        var north: u64 = 0;
+        var south: u64 = 0;
+        for (changes.words, 0..) |word, index| {
+            west |= word & 0x0001_0001_0001_0001;
+            east |= word & 0x8000_8000_8000_8000;
+            // A word holds four rows of a layer: the first word of a layer begins at z 0, the
+            // last ends at z 15.
+            if (index % 4 == 0) north |= word & 0xffff;
+            if (index % 4 == 3) south |= word & 0xffff_0000_0000_0000;
+        }
+        var mask: u9 = 0;
+        if (north != 0) mask |= 1 << 1;
+        if (west != 0) mask |= 1 << 3;
+        if (east != 0) mask |= 1 << 5;
+        if (south != 0) mask |= 1 << 7;
+        return mask;
+    }
+
+    fn sectionColumn(key: []const u8) light.Column {
+        return .{ .world = std.mem.readInt(u32, key[0..4], .big), .x = std.mem.readInt(i32, key[4..8], .big), .z = std.mem.readInt(i32, key[8..12], .big) };
+    }
+
+    fn findRevisionKey(keys: *const [revision_batch_max][13]u8, buckets: []const u16, key: *const [13]u8) usize {
+        var bucket: usize = @intCast(std.hash.Wyhash.hash(0, key) & (buckets.len - 1));
+        while (!std.mem.eql(u8, &keys[buckets[bucket]], key)) bucket = (bucket + 1) & (buckets.len - 1);
+        return buckets[bucket];
     }
 
     fn insertRevisionKey(keys: *[revision_batch_max][13]u8, count: *usize, buckets: []u16, key: *const [13]u8) bool {
@@ -1857,20 +1924,31 @@ pub const Store = struct {
         var reads: [192]records.Get = undefined;
         var lengths: [192]?usize = undefined;
         var count: usize = 0;
-        for (input) |entry| for (try entry.column.neighbors()) |neighbor| {
-            keys[count] = neighbor.key(.revision);
+        for (input) |entry| {
+            for (try entry.column.neighbors()) |neighbor| {
+                keys[count] = neighbor.key(.revision);
+                reads[count] = .{ .key = &keys[count], .destination = &values[count] };
+                count += 1;
+            }
+            keys[count] = entry.column.key(.faces);
             reads[count] = .{ .key = &keys[count], .destination = &values[count] };
             count += 1;
-        };
+        }
         try self.revisions.getBatch(reads[0..count], lengths[0..count]);
-        for (snapshots, 0..) |*snapshot, column| for (&snapshot.revisions, 0..) |*revision, neighbor| {
-            const offset = column * 9 + neighbor;
-            revision.* = 0;
-            if (lengths[offset]) |length| {
-                if (length != 8) return error.Corrupt;
-                revision.* = std.mem.readInt(u64, &values[offset], .little);
-            }
-        };
+        for (snapshots, 0..) |*snapshot, column| {
+            for (&snapshot.revisions, 0..) |*revision, neighbor| revision.* = try revisionValue(lengths[column * 10 + neighbor], &values[column * 10 + neighbor]);
+            // A frame's own entry names the column's blocks and what it reads beside it, so a
+            // write beside that changes no face leaves it found. One no write beside has changed
+            // is its revision alone.
+            const faces = try revisionValue(lengths[column * 10 + 9], &values[column * 10 + 9]);
+            if (faces != 0) snapshot.revisions[4] = std.hash.Wyhash.hash(faces, std.mem.asBytes(&snapshot.revisions[4]));
+        }
+    }
+
+    fn revisionValue(length: ?usize, value: *const [8]u8) !u64 {
+        const n = length orelse return 0;
+        if (n != 8) return error.Corrupt;
+        return std.mem.readInt(u64, value, .little);
     }
 
     pub fn lightFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch) !void {
@@ -1884,11 +1962,13 @@ pub const Store = struct {
     }
 
     pub fn deliveryFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch, additional: ?*delivery.ReadBatch) !void {
-        return self.readFrames(input, output, additional, .current);
+        return self.readFrames(input, output, additional, .blocks);
     }
 
-    /// Which frames a read answers: only those of their blocks as they are, or the last kept.
-    const Kept = enum { current, last };
+    /// Which frames a read answers: only those of their neighbourhood as it is, those of their
+    /// blocks as they are whatever the light (`FrameBatch.trails` tells which trail), or the last
+    /// kept.
+    const Kept = enum { current, blocks, last };
 
     fn readFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch, additional: ?*delivery.ReadBatch, kept: Kept) !void {
         std.debug.assert(input.len <= light.frame_batch_max and input.len == output.frames.len and input.len == output.complete.len and input.len == output.clean.len);
@@ -1949,17 +2029,23 @@ pub const Store = struct {
             } else null;
         }
         var begin: usize = 0;
-        while (kept == .current and begin < input.len) {
+        if (output.trails) |trails| @memset(trails, false);
+        while (kept != .last and begin < input.len) {
             const end = @min(input.len, begin + light.dependency_batch_max);
             var dependencies: [light.dependency_batch_max]light.Dependencies = undefined;
             try self.lightDependencies(input[begin..end], dependencies[0 .. end - begin]);
-            for (output.frames[begin..end], dependencies[0 .. end - begin]) |*frame, dependency| {
+            for (output.frames[begin..end], dependencies[0 .. end - begin], begin..) |*frame, dependency, index| {
                 const bytes = frame.* orelse continue;
                 const expected = light.Prefix.revisions(bytes) catch {
                     frame.* = null;
                     continue;
                 };
-                if (!std.mem.eql(u64, &expected, &dependency.revisions)) frame.* = null;
+                const current = std.mem.eql(u64, &expected, &dependency.revisions);
+                if ((kept == .current and !current) or expected[4] != dependency.revisions[4]) {
+                    frame.* = null;
+                    continue;
+                }
+                if (output.trails) |trails| trails[index] = !current;
             }
             begin = end;
         }
@@ -1978,6 +2064,7 @@ pub const Store = struct {
         defer timing.end();
         self.derived_tables.lockSharedUncancelable(self.io);
         defer self.derived_tables.unlockShared(self.io);
+        var expected: [light.prefix_batch_max][9]u64 = undefined;
         var begin: usize = 0;
         while (begin < input.len) {
             const end = @min(input.len, begin + light.dependency_batch_max);
@@ -1986,7 +2073,8 @@ pub const Store = struct {
             for (input[begin..end], requests[0 .. end - begin]) |request, *query| query.* = .{ .column = request.column, .minimum = request.minimum, .count = request.count };
             try self.lightDependencies(requests[0 .. end - begin], dependencies[0 .. end - begin]);
             for (input[begin..end], dependencies[0 .. end - begin], begin..) |request, dependency, slot| {
-                @memcpy(workspace.classification_keys[slot][0..21], &metadataKey(request.column, dependency.revisions));
+                @memcpy(workspace.classification_keys[slot][0..21], &metadataKey(request.column, dependency.revisions[4]));
+                expected[slot] = dependency.revisions;
                 workspace.overlays[slot] = .{ .key = workspace.classification_keys[slot][0..21], .destination = request.destination };
             }
             begin = end;
@@ -1999,18 +2087,22 @@ pub const Store = struct {
             self.failDerived(use, err);
             @memset(workspace.lengths[0..input.len], null);
         };
-        for (input, snapshots, workspace.lengths[0..input.len]) |request, *snapshot, length| {
+        for (input, snapshots, workspace.lengths[0..input.len], expected[0..input.len]) |request, *snapshot, length, revisions| {
             snapshot.length = length;
-            if (length) |n| _ = light.Prefix.read(request.destination[0..n]) catch |err| {
+            snapshot.current = false;
+            const n = length orelse continue;
+            _ = light.Prefix.read(request.destination[0..n]) catch |err| {
                 self.failDerived(use, err);
                 snapshot.length = null;
+                continue;
             };
+            const made = light.Prefix.revisions(request.destination[0..n]) catch continue;
+            snapshot.current = std.mem.eql(u64, &made, &revisions);
         }
     }
 
-    /// Deletes the light metadata a column has under other revisions of its
-    /// neighbourhood than the one `keep` names. Readers build the key from the current
-    /// revisions, so such a record is never read again.
+    /// Deletes the light metadata a column has under other revisions than the one `keep` names.
+    /// Readers build the key from the current revision, so such a record is never read again.
     fn dropSupersededMetadata(self: *Store, use: storage.DiskCache.Use, keep: *const [21]u8) void {
         var storage_keys: [16][64]u8 = undefined;
         var entries: [16]records.ScanKey = undefined;
@@ -2037,10 +2129,12 @@ pub const Store = struct {
         }
     }
 
-    fn metadataKey(column: light.Column, revisions: [9]u64) [21]u8 {
+    /// Metadata is of a column's blocks, which its own revision names, so an edit beside it
+    /// leaves it found.
+    fn metadataKey(column: light.Column, revision: u64) [21]u8 {
         var key: [21]u8 = undefined;
         @memcpy(key[0..13], &column.key(.metadata));
-        std.crypto.hash.Blake3.hash(std.mem.asBytes(&revisions), key[13..], .{});
+        std.crypto.hash.Blake3.hash(std.mem.asBytes(&revision), key[13..], .{});
         return key;
     }
 
@@ -2059,44 +2153,26 @@ pub const Store = struct {
         var begin: usize = 0;
         while (begin < writes.len) {
             const count: usize = @min(writes.len - begin, light.dependency_batch_max);
-            var keys: [records.Table.read_batch_size][13]u8 = undefined;
-            var values: [records.Table.read_batch_size][8]u8 = undefined;
-            var requests: [records.Table.read_batch_size]records.Get = undefined;
-            var lengths: [records.Table.read_batch_size]?usize = undefined;
+            var requests: [light.dependency_batch_max]light.Request = undefined;
+            var dependencies: [light.dependency_batch_max]light.Dependencies = undefined;
             var expected: [light.dependency_batch_max][9]u64 = undefined;
-            for (writes[begin..][0..count], 0..) |write, index| {
+            for (writes[begin..][0..count], requests[0..count], expected[0..count]) |write, *request, *revisions| {
                 const column: light.Column = .{ .world = std.mem.readInt(u32, write.key[1..5], .big), .x = std.mem.readInt(i32, write.key[5..9], .big), .z = std.mem.readInt(i32, write.key[9..13], .big) };
                 const bundle = try delivery.Column.read(write.value.?);
-                expected[index] = try light.Prefix.revisions(bundle.frame);
-                for (try column.neighbors(), 0..) |neighbor, at| {
-                    const slot = index * 9 + at;
-                    keys[slot] = neighbor.key(.revision);
-                    requests[slot] = .{ .key = &keys[slot], .destination = &values[slot] };
-                }
+                revisions.* = try light.Prefix.revisions(bundle.frame);
+                request.* = .{ .column = column, .minimum = 0, .count = 1 };
             }
-            {
-                self.table_lock.lockSharedUncancelable(self.io);
-                defer self.table_lock.unlockShared(self.io);
-                try self.revisions.getBatch(requests[0 .. count * 9], lengths[0 .. count * 9]);
-            }
+            try self.lightDependencies(requests[0..count], dependencies[0..count]);
             var accepted: [2 * light.dependency_batch_max]records.Write = undefined;
             var metadata_keys: [light.dependency_batch_max][21]u8 = undefined;
             var valid: usize = 0;
-            for (writes[begin..][0..count], expected[0..count], 0..) |write, revisions, index| {
-                const unchanged = for (revisions, 0..) |revision, at| {
-                    const slot = index * 9 + at;
-                    const actual = if (lengths[slot]) |length| value: {
-                        if (length != 8) return error.Corrupt;
-                        break :value std.mem.readInt(u64, &values[slot], .little);
-                    } else 0;
-                    if (actual != revision) break false;
-                } else true;
-                if (!unchanged) continue;
+            for (writes[begin..][0..count], expected[0..count], dependencies[0..count], 0..) |write, revisions, dependency, index| {
+                if (!std.mem.eql(u64, &revisions, &dependency.revisions)) continue;
                 accepted[valid] = write;
                 valid += 1;
                 const bundle = try delivery.Column.read(write.value.?);
-                metadata_keys[index] = metadataKey(bundle.column, revisions);
-                accepted[valid] = .{ .key = &metadata_keys[index], .value = bundle.frame[0..try light.Prefix.encodedLength(bundle.frame)] };
+                metadata_keys[index] = metadataKey(bundle.column, revisions[4]);
+                accepted[valid] = .{ .key = &metadata_keys[index], .value = bundle.frame[0..try light.Prefix.recordLength(bundle.frame)] };
                 valid += 1;
             }
             if (self.beginDerivedWrite()) |use| {
@@ -2150,8 +2226,11 @@ pub const Store = struct {
         self.table_lock.lockSharedUncancelable(self.io);
         defer self.table_lock.unlockShared(self.io);
         const result = try self.revisions.scanKeys(cursor, entries[0..output.len]);
-        for (entries[0..result.count], output[0..result.count]) |entry, *column| {
-            if (entry.key_len != 13 or entry.key[0] != @backingInt(light.Column.Kind.revision)) return error.Corrupt;
+        for (entries[0..result.count], output[0..result.count], 0..) |entry, *column, index| {
+            if (entry.key_len != 13) return error.Corrupt;
+            // Faces records sort after every revision record, and name no column held.
+            if (entry.key[0] == @backingInt(light.Column.Kind.faces)) return .{ .count = index, .more = false };
+            if (entry.key[0] != @backingInt(light.Column.Kind.revision)) return error.Corrupt;
             column.* = .{ .world = std.mem.readInt(u32, entry.key[1..5], .big), .x = std.mem.readInt(i32, entry.key[5..9], .big), .z = std.mem.readInt(i32, entry.key[9..13], .big) };
         }
         return result;
@@ -2161,36 +2240,19 @@ pub const Store = struct {
         if (frame.len == 0) return error.InvalidArgument;
         self.derived_tables.lockUncancelable(self.io);
         defer self.derived_tables.unlock(self.io);
-        var keys: [9][13]u8 = undefined;
-        var values: [9][8]u8 = undefined;
-        var requests: [9]records.Get = undefined;
-        var lengths: [9]?usize = undefined;
-        for (try column.neighbors(), &keys, &values, &requests) |neighbor, *key, *value, *request| {
-            key.* = neighbor.key(.revision);
-            request.* = .{ .key = key, .destination = value };
-        }
-        {
-            self.table_lock.lockSharedUncancelable(self.io);
-            defer self.table_lock.unlockShared(self.io);
-            try self.revisions.getBatch(&requests, &lengths);
-        }
-        for (revisions, lengths, &values) |expected, length, *value| {
-            const actual = if (length) |n| actual: {
-                if (n != 8) return error.Corrupt;
-                break :actual std.mem.readInt(u64, value, .little);
-            } else 0;
-            if (actual != expected) return false;
-        }
+        var dependency: [1]light.Dependencies = undefined;
+        try self.lightDependencies(&.{.{ .column = column, .minimum = 0, .count = 1 }}, &dependency);
+        if (!std.mem.eql(u64, &dependency[0].revisions, &revisions)) return false;
         const key = column.key(.light);
-        const metadata_key = metadataKey(column, revisions);
-        const prefix_length = try light.Prefix.encodedLength(frame);
+        const metadata_key = metadataKey(column, revisions[4]);
+        const record_length = try light.Prefix.recordLength(frame);
         const column_record = try delivery.Column.write(self.writer.light_record, column, frame);
         const use = self.beginDerivedWrite() orelse return false;
         defer use.end();
         self.dropSupersededMetadata(use, &metadata_key);
         self.lights.putBatch(&.{
             .{ .key = &key, .value = column_record },
-            .{ .key = &metadata_key, .value = frame[0..prefix_length] },
+            .{ .key = &metadata_key, .value = frame[0..record_length] },
         }) catch |err| {
             self.failDerived(use, err);
             return false;

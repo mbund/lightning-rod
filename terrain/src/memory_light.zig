@@ -1882,6 +1882,8 @@ pub const MemoryLight = struct {
 
     fn frameLight(self: *MemoryLight, frame: []const u8, shape: Shape, output: *Sections) bool {
         const found = self.frames.decode(frame) catch return false;
+        // A trailing frame's light is not of its blocks: nothing is lit from it.
+        if (found.header.trailing) return false;
         if (found.header.minimum != shape.minimum or found.header.count != shape.count or found.header.skylight != shape.skylight) return false;
         if (found.header.coverage != (@as(u32, 1) << @intCast(shape.count)) - 1) return false;
         if (!std.mem.eql(u8, &found.header.rules, &self.owner.rules)) return false;

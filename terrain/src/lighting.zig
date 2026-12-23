@@ -535,7 +535,7 @@ pub const Lighting = struct {
     last_states: [4096]u16 = undefined,
     /// Sections a frame made again took from the last one. Terrain thread.
     sections_reused: u64 = 0,
-    tile_prefixes: [tile * tile][chunks.Light.prefix_bytes + 32 + chunks.Light.maximum_metadata]u8 = undefined,
+    tile_prefixes: [tile * tile][chunks.Light.Prefix.record_bytes_max]u8 = undefined,
     terrain_baker: *chunks.Prepared.Baker,
     terrain_properties: []const u8,
     delivery_generation: u64 = 0,
@@ -706,16 +706,21 @@ pub const Lighting = struct {
         var frames: [delivery_batch_max]?[]const u8 = undefined;
         var complete: [delivery_batch_max]bool = undefined;
         var clean: [delivery_batch_max]bool = undefined;
-        var batch: chunks.Light.FrameBatch = .{ .bytes = &.{}, .frames = frames[0..deliveries.len], .complete = complete[0..deliveries.len], .clean = clean[0..deliveries.len] };
+        var trails: [delivery_batch_max]bool = undefined;
+        var batch: chunks.Light.FrameBatch = .{ .bytes = &.{}, .frames = frames[0..deliveries.len], .complete = complete[0..deliveries.len], .clean = clean[0..deliveries.len], .trails = trails[0..deliveries.len] };
         try self.deps.chunks.deliveryFrames(requests[0..deliveries.len], &batch, cache);
-        for (self.prepared[0..deliveries.len], frames[0..deliveries.len], complete[0..deliveries.len], clean[0..deliveries.len]) |*entry, frame, finished, unchanged| {
+        for (self.prepared[0..deliveries.len], frames[0..deliveries.len], complete[0..deliveries.len], clean[0..deliveries.len], trails[0..deliveries.len]) |*entry, frame, finished, unchanged, behind| {
             entry.complete = finished;
             entry.clean = unchanged;
             if (!finished or !unchanged or !entry.watch.unchanged()) continue;
             const data = frame orelse continue;
             self.stored_decodes.add(1);
-            const view = self.stored_workspace.decode(data) catch continue;
-            if (self.validStored(&view, unchanged, entry.watch, entry.region.?)) entry.view = view;
+            var view = self.stored_workspace.decode(data) catch continue;
+            if (!self.validStored(&view, unchanged, entry.watch, entry.region.?)) continue;
+            // An edit beside the column left its light behind: it is sent as a trailing frame is,
+            // and whoever is sent it is owed the light.
+            if (behind) view.header.trailing = true;
+            entry.view = view;
         }
     }
 
@@ -797,7 +802,7 @@ pub const Lighting = struct {
         };
         try self.deps.chunks.lightPrefixes(&requests, &snapshots);
         for (snapshots, &self.tile_prefixes) |snapshot, *buffer| {
-            if (!snapshot.clean) return false;
+            if (!snapshot.clean or !snapshot.current) return false;
             const length = snapshot.length orelse return false;
             const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
             if (prefix.trailing or prefix.minimum != minimum or prefix.count != count or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;

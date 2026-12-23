@@ -39,11 +39,11 @@ fn savedLight(workspace: *light.Workspace, label: []const u8, revisions: [9]u64)
 }
 
 fn expectLightPrefix(store: *ChunkStore, column: light.Column, expected: ?[]const u8) !void {
-    var bytes: [light.prefix_bytes + 32 + light.maximum_metadata]u8 = undefined;
+    var bytes: [light.Prefix.record_bytes_max]u8 = undefined;
     var result: [1]light.PrefixSnapshot = .{.{ .length = null, .clean = true }};
     try store.lightPrefixes(&.{.{ .column = column, .minimum = 0, .count = 1, .destination = &bytes }}, &result);
     if (expected) |frame| {
-        const length = try light.Prefix.encodedLength(frame);
+        const length = try light.Prefix.recordLength(frame);
         try std.testing.expectEqual(@as(?usize, length), result[0].length);
         try std.testing.expectEqualSlices(u8, frame[0..length], bytes[0..length]);
     } else try std.testing.expect(result[0].length == null);
@@ -259,7 +259,8 @@ test "lighting dependencies recover with terrain and distinguish neighboring fro
                 try std.testing.expect(!std.mem.eql(u64, &revisions, &previous_revisions));
                 if (phase == 2) try database.waitDurable(try database.commit(2));
             } else {
-                try std.testing.expectEqual(expected[4], revisions[4]);
+                // The neighbour's first section changed what the column's hull reads beside it.
+                try std.testing.expect(expected[4] != revisions[4]);
                 try std.testing.expect(revisions[5] != expected[5]);
                 expected = revisions;
                 try std.testing.expect(try store.putLight(column, expected, try savedLight(&light_workspace, "updated-light", expected)));
@@ -273,6 +274,69 @@ test "lighting dependencies recover with terrain and distinguish neighboring fro
             }
         }
     }
+}
+
+fn sectionWith(changed: ?u12, output: []u8) []const u8 {
+    var dense: [8193]u8 = undefined;
+    dense[0] = 1;
+    for (0..4096) |index| std.mem.writeInt(u16, dense[1 + index * 2 ..][0..2], if (changed != null and changed.? == index) 2 else 1, .little);
+    const encoded = encoding.encode(&dense, output) catch unreachable;
+    if (encoded.ptr != output.ptr) @memcpy(output[0..encoded.len], encoded);
+    return output[0..encoded.len];
+}
+
+fn revisionsOf(store: *ChunkStore, x: i32) ![9]u64 {
+    var revisions: [9]u64 = undefined;
+    _ = try lightSnapshot(store, .{ .world = 0, .x = x, .z = 0 }, null, &revisions);
+    return revisions;
+}
+
+test "a block changed on a face changes the revision of the column across it, and no other" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var database = try storage.Store.init(std.testing.allocator, io, .{ .path = "faces", .io_mode = .standard });
+    defer database.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 32 });
+    defer registry.deinit();
+    var store = try ChunkStore.init(arena.allocator(), io, try database.openSpace(chunks.Chunks.id), 2, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+    var buffer: [8200]u8 = undefined;
+    const west = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
+    const east = chunks.encodeKey(.{ .world = 0, .x = 1, .y = 0, .z = 0 });
+    try store.putBatch(&.{.{ .key = &west, .value = sectionWith(null, &buffer) }});
+    try store.flush();
+    const alone = try revisionsOf(&store, 0);
+    try std.testing.expectEqual(@as(u64, 0), alone[5]);
+    // A first section beside a column changes it, as its hull reads it.
+    try store.putBatch(&.{.{ .key = &east, .value = sectionWith(null, &buffer) }});
+    try store.flush();
+    const beside = try revisionsOf(&store, 0);
+    try std.testing.expect(beside[4] != alone[4] and beside[5] != 0);
+    // A block inside the east column leaves the west column's blocks as they were, its light not.
+    try store.putBatch(&.{.{ .key = &east, .value = sectionWith(5 * 16 + 5, &buffer) }});
+    try store.flush();
+    const inside = try revisionsOf(&store, 0);
+    try std.testing.expectEqual(beside[4], inside[4]);
+    try std.testing.expect(inside[5] != beside[5]);
+    // A block on the east column's far face reaches the column past it, not this one.
+    try store.putBatch(&.{.{ .key = &east, .value = sectionWith(5 * 16 + 15, &buffer) }});
+    try store.flush();
+    const far = try revisionsOf(&store, 0);
+    try std.testing.expectEqual(inside[4], far[4]);
+    // A block on the face toward the west column changes it.
+    try store.putBatch(&.{.{ .key = &east, .value = sectionWith(7 * 256 + 9 * 16, &buffer) }});
+    try store.flush();
+    const facing = try revisionsOf(&store, 0);
+    try std.testing.expect(facing[4] != far[4] and facing[5] != far[5]);
+    // Only the two columns written are saved, whatever the writes beside others recorded.
+    var after: [64]u8 = undefined;
+    var cursor: records.ScanCursor = .{ .after = &after };
+    var saved: [4]light.Column = undefined;
+    const scanned = try store.savedColumns(&cursor, &saved);
+    try std.testing.expectEqual(@as(usize, 2), scanned.count);
+    try std.testing.expect(!scanned.more);
 }
 
 const count = 12;

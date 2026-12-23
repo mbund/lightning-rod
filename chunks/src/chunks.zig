@@ -634,8 +634,13 @@ pub const Chunks = struct {
         try self.cache.backend.store.lightDependencies(input, snapshots);
     }
 
+    /// The frames whose light is of their neighbourhood as it is.
     pub fn lightFrames(self: *Chunks, input: []const Light.Request, output: *Light.FrameBatch) !void {
-        return self.deliveryFrames(input, output, null);
+        assert(input.len <= Light.frame_batch_max and input.len == output.clean.len and input.len == output.frames.len and input.len == output.complete.len);
+        self.mutex.lockUncancelable(self.io);
+        for (input, output.clean) |entry, *clean| clean.* = self.lightCleanLocked(entry.column, entry.minimum, entry.count);
+        self.mutex.unlock(self.io);
+        try self.cache.backend.store.lightFrames(input, output);
     }
 
     /// The frames kept for columns whatever blocks they were made for: a frame made again reuses
@@ -646,6 +651,7 @@ pub const Chunks = struct {
         try self.cache.backend.store.lastFrames(input, output);
     }
 
+    /// The frames of columns' blocks as they are, those whose light trails told in `trails`.
     pub fn deliveryFrames(self: *Chunks, input: []const Light.Request, output: *Light.FrameBatch, additional: ?*Delivery.ReadBatch) !void {
         assert(input.len <= Light.frame_batch_max and input.len == output.clean.len and input.len == output.frames.len and input.len == output.complete.len);
         self.mutex.lockUncancelable(self.io);
