@@ -841,8 +841,14 @@ const JoinOptions = struct {
     period: u32,
     /// Where the block changes: over the players' heads in the column they stand in, two columns
     /// east, past the column beside theirs, or under the floor two columns east, a glowstone lit and
-    /// put out, where nobody sees it.
-    place: enum { under, beside, cellar } = .under,
+    /// put out, where nobody sees it. On the border: over their heads on the west face of the column
+    /// east of theirs, which changes their column's light and the blocks its frame hides by.
+    place: enum { under, beside, cellar, border } = .under,
+    /// Once quiet, every frame kept around the block is held to light solved fresh.
+    frames: bool = false,
+    /// As the block stops changing both players go far away, so the columns around it leave
+    /// memory while their frames are behind, and the frames are held to light solved fresh.
+    leave: bool = false,
     /// Once the second player has its view, the block changes for a while, then a hole is made in
     /// the floor over it, which shows the player the section under. What its client then holds of
     /// that section is held to light solved fresh at every pass.
@@ -873,7 +879,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     var path_buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "edited-every-tick-{d}-{t}-{}-{}-{}-{}", .{ options.period, options.place, options.edits, options.quiet, options.cold, options.reveal });
+    const flags = [_]bool{ options.edits, options.quiet, options.cold, options.reveal, options.frames, options.leave };
+    var named: [flags.len]u8 = undefined;
+    for (flags, &named) |flag, *letter| letter.* = if (flag) '1' else '0';
+    const path = try std.fmt.bufPrint(&path_buffer, "edited-{d}-{t}-{s}", .{ options.period, options.place, &named });
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
@@ -980,6 +989,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
         .under => 8,
         .beside, .cellar => 40,
+        .border => 16,
     }, .y = if (options.place == .cellar) 56 else 72, .state = @intCast(if (options.place == .cellar) game_data.registry.block_glowstone_default_state else game_data.registry.block_stone_default_state) };
     // The block's column is in memory, where the tick changes it, the first player has its view, and
     // unless cold, all the light the tick holds was sent.
@@ -1042,15 +1052,40 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     try std.testing.expect(streaming.deliveries.trailing.value() != trailing_before);
     run.editing = false;
     run.period = 1;
+    if (options.leave) {
+        for (&player_records) |*record| record.position.x += 16 * 64;
+        try players.rebuildIndexes();
+    }
     var settled = false;
-    for (0..256) |_| {
+    for (0..if (options.leave) 1024 else 256) |_| {
         try run.step(io);
-        settled = !streaming.pending and streaming.lightSettled();
+        settled = !streaming.pending and streaming.lightSettled() and (!options.leave or (run.viewed(0) and run.viewed(1)));
         if (settled) break;
     }
     try std.testing.expect(settled);
+    if (options.leave) try std.testing.expectEqual(@import("domains").domains.none, domains.simulation.find(.{ .world = world, .x = 0, .z = 0 }));
     const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
     const truth = try allocator.create(ClientLight);
+    // Every frame kept around the block is of its neighbourhood as it is, with the light solved
+    // fresh: made again once quiet, or as its column went, not left for each later delivery.
+    if (options.frames or options.leave) for (0..JoinClient.side * JoinClient.side) |index| {
+        const x = @as(i32, @intCast(index % JoinClient.side)) - radius;
+        const z = @as(i32, @intCast(index / JoinClient.side)) - radius;
+        try solveColumn(reference, terrain, io, world, x, z, dimension, truth);
+        const frame = (try streaming.deps.lighting.storedFrame(world, x, z, dimension)) orelse {
+            std.debug.print("frame behind period={d} place={t} column={d},{d}\n", .{ options.period, options.place, x, z });
+            return error.FrameBehind;
+        };
+        try std.testing.expect(!frame.header.trailing);
+        var levels: [2048]u8 = undefined;
+        for (0..2) |layer| for (0..client.sections) |section| {
+            try frame.layer(layer, section).write(&levels);
+            if (std.mem.eql(u8, &truth.layers[layer][section], &levels)) continue;
+            std.debug.print("stale frame period={d} place={t} column={d},{d} layer={d} section={d}\n", .{ options.period, options.place, x, z, layer, section });
+            return error.StaleFrame;
+        };
+    };
+    if (options.leave) return result;
     for (0..JoinClient.side * JoinClient.side) |index| {
         const x = @as(i32, @intCast(index % JoinClient.side)) - radius;
         const z = @as(i32, @intCast(index / JoinClient.side)) - radius;
@@ -1117,4 +1152,16 @@ test "a player sent light that trails its blocks holds the light of them once th
 
 test "a section shown a player after newer light was sent it is not sent older light" {
     for ([_]u32{ 1, 2, 3 }) |period| _ = try joinWhereEdited(.{ .period = period, .place = .cellar, .edits = false, .reveal = true });
+}
+
+test "a block changed on a column border leaves every client and kept frame equal to light solved fresh once quiet" {
+    for ([_]u32{ 2, 3 }) |period| {
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .border, .frames = true });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .border, .frames = true, .cold = true });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .frames = true });
+    }
+}
+
+test "columns that leave memory while their frames are behind keep frames of light solved fresh" {
+    for ([_]u32{ 2, 3 }) |period| _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .border, .leave = true });
 }

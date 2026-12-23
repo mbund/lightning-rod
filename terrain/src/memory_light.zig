@@ -18,16 +18,20 @@
 //! whose light is on its way waits for that light, and the frame is made from it: its tile is not
 //! solved for the delivery.
 //!
-//! Frames go stale only by edits, and are made again from this light rather than solved: as a
-//! column and those beside it leave, or when a read finds none for a column still here.
+//! Frames go stale only by edits, and are made again from this light rather than solved: at the
+//! end of a tick no edit near them changed light in, as a column and those beside it leave, or
+//! when a read finds none for a column still here. A frame an edit beside left behind is still
+//! found by its blocks and sent with its light trailing until then.
 //!
 //! A frame made from light handed over that an edit near it changed since is still kept if the
 //! blocks it copied are those now, with its light marked trailing, and deliveries send it: a column
-//! an edit changes every tick is sent though the terrain thread runs less often than the tick.
-//! Trailing light is not settled. No read lights a column from it, its tile is not current by it,
-//! and it is made again from this light once the column goes a tick without a light-changing edit,
-//! or as it leaves. A player sent it is owed the light, handed whole as the next tick ends and sent
-//! as light alone. Only for a column no longer here is a tile solved for that.
+//! an edit changes every tick is sent though the terrain thread runs less often than the tick. A
+//! read that finds no frame for a column whose light is being solved again, or waits on a patch, is
+//! handed that light as it is, trailing, for the same reason. Trailing light is not settled. No
+//! read lights a column from it, its tile is not current by it, and it is made again from this
+//! light once the column goes a tick without a light-changing edit, or as it leaves. A player sent
+//! it is owed the light, handed whole as the next tick ends and sent as light alone. Only for a
+//! column no longer here is a tile solved for that.
 
 const std = @import("std");
 const chunks = @import("chunks");
@@ -472,14 +476,13 @@ pub const MemoryLight = struct {
     waiting_count: usize = 0,
     frames: chunks.Light.Workspace,
     scratch: *[capacity][section_bytes]u8,
-    /// Rows an edit near left the frame of, since their light was read from it.
+    /// Rows whose kept frame is behind: an edit near changed blocks since their light was read from
+    /// it, light was solved or taken back here since, or light handed for it went stale before its
+    /// frame was made, which is then kept with its light trailing. Made again from the light here
+    /// at the end of a tick no edit near changed light in, and as the column goes.
     frame_stale: std.DynamicBitSetUnmanaged,
-    /// Rows whose frame may have been kept with its light trailing: light handed for it went stale
-    /// before the frame was made. Made again from the light here at the end of a tick no edit near
-    /// changed light in, and as the column goes.
-    trailing: std.DynamicBitSetUnmanaged,
-    trailing_count: usize = 0,
-    /// Rows an edit near changed the light of this tick, kept only while some row trails.
+    frame_stale_count: usize = 0,
+    /// Rows an edit near changed the light of this tick, kept only while some row's frame is behind.
     stirred: std.DynamicBitSetUnmanaged,
     stirred_any: bool = false,
     /// Light handed to the terrain thread for frames, under `mutex`.
@@ -536,7 +539,6 @@ pub const MemoryLight = struct {
             .frames = try .init(allocator),
             .scratch = &(try system.Reserved([capacity][section_bytes]u8).places(allocator, 1))[0],
             .frame_stale = try .initEmpty(allocator, rows),
-            .trailing = try .initEmpty(allocator, rows),
             .stirred = try .initEmpty(allocator, rows),
             .leaving = try allocator.alloc(Key, rows),
             .inputs = blocks.deps.inputs,
@@ -579,8 +581,7 @@ pub const MemoryLight = struct {
             }
         }
         self.frame_stale.setRangeValue(.{ .start = 0, .end = self.frame_stale.bit_length }, false);
-        self.trailing.setRangeValue(.{ .start = 0, .end = self.trailing.bit_length }, false);
-        self.trailing_count = 0;
+        self.frame_stale_count = 0;
         self.clearStirred();
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
@@ -657,16 +658,11 @@ pub const MemoryLight = struct {
             const unsent = self.unsent[change.row];
             self.unsent[change.row] = .{};
             if (unsent.sections[0] | unsent.sections[1] != 0) self.tellUnlit(key);
-            // Its frame, if it trails, is made again as it goes, as one an edit left stale is.
-            if (self.trailing.isSet(change.row)) {
-                self.trailing.unset(change.row);
-                self.trailing_count -= 1;
-            }
             self.stirred.unset(change.row);
             // Its frame is made again from the light it has, not solved from its blocks, as is one
             // an edit beside it may yet leave stale.
             if (self.frame_stale.isSet(change.row) or self.besideMemory(key)) self.hand(key, change.row, self.frame_stale.isSet(change.row));
-            self.frame_stale.unset(change.row);
+            self.clearStale(change.row);
             self.light.unload(change.row);
             self.relighting.unset(change.row);
             self.dropPending(change.row);
@@ -724,7 +720,7 @@ pub const MemoryLight = struct {
         self.offer();
         self.ask();
         // Asked for after this tick's edits are patched, so the light handed is of its blocks.
-        const remade = self.remakeTrailing();
+        const remade = self.remakeStale();
         const answered = self.answerRequests() or remade;
         // What was handed is made into frames on the terrain thread, and what was not into tiles.
         if (self.readyHanded() or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
@@ -756,7 +752,7 @@ pub const MemoryLight = struct {
         // Read before it goes: nothing takes its sections while the mutex is held.
         defer handover.remove(at);
         self.light.load(row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
-        if (entry.dirty) self.frame_stale.set(row);
+        if (entry.dirty) self.markStale(row);
         self.came(key, row, 1, if (self.inputs.verify) version(entry.shape, &sections) else 0);
         self.counters.taken_back += 1;
         return true;
@@ -1412,7 +1408,7 @@ pub const MemoryLight = struct {
         // Room for it was found before the solve, and nothing took any since.
         self.light.load(row, shape.count, shape.skylight, &sections) catch unreachable;
         self.relighting.unset(row);
-        self.frame_stale.set(row);
+        self.markStale(row);
         self.dropPending(row);
         if (changed[0] | changed[1] != 0) self.addUnsent(row, changed, @splat(0));
         if (!held) self.domains.lightCame(row);
@@ -1446,7 +1442,7 @@ pub const MemoryLight = struct {
 
     /// The frames of the columns around an edit are of other blocks.
     fn staleFrames(self: *MemoryLight, key: Key) void {
-        for (0..9) |index| if (self.rowOf(key.neighbour(index) orelse continue)) |row| self.frame_stale.set(row);
+        for (0..9) |index| if (self.rowOf(key.neighbour(index) orelse continue)) |row| self.markStale(row);
         if (!self.handed_any) return;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -1482,10 +1478,10 @@ pub const MemoryLight = struct {
 
     /// Copies a row's light into the handover. Light whose frame an edit left stale takes the room of
     /// light handed only in case one beside it might. Under `mutex`. Answers whether there was room.
-    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false }) bool {
+    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false }) bool {
         var sections: Sections = .{};
         self.light.view(row, &sections);
-        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails };
+        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails };
         defer self.counters.evicted = self.handover.evicted;
         self.handover.put(entry, &sections, self.handoverPages(), flags.dirty) catch |full| {
             self.counters.unhanded += 1;
@@ -1545,13 +1541,13 @@ pub const MemoryLight = struct {
             if (!self.frame_stale.isSet(change.row)) continue;
             const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             const shape = self.handable(key, change.row) orelse {
-                self.frame_stale.unset(change.row);
+                self.clearStale(change.row);
                 continue;
             };
             // Without room it waits for the light handed to be made into frames, and with none
             // handed its tile is solved when next needed.
             if (!self.store(key, change.row, shape, .{ .dirty = true, .ready = true })) break;
-            self.frame_stale.unset(change.row);
+            self.clearStale(change.row);
         }
         const waits = handover.count != 0;
         if (waits) self.handed_out.reset() else self.handed_out.set(io);
@@ -1620,7 +1616,9 @@ pub const MemoryLight = struct {
             self.requests[at] = self.requests[self.request_count];
             return if (request.answer == .handed) .coming else .solve;
         }
-        if (self.request_count == self.requests.len) return .solve;
+        // With every request taken it is asked again at the next read: the tick answers each of
+        // them as it ends, so a column here is never solved for want of a request.
+        if (self.request_count == self.requests.len) return .coming;
         self.requests[self.request_count] = .{ .key = key };
         self.request_count += 1;
         return .coming;
@@ -1659,9 +1657,16 @@ pub const MemoryLight = struct {
         if (!self.domains.simulation.reachedRow(row, .readable)) return .declined;
         // Its light is on its way: the frame comes from it once it is here, not from a tile solved
         // for the delivery, which an edit meanwhile would leave stale again.
-        if (!self.light.isLit(row) or self.relighting.isSet(row)) return .asked;
-        const shape = self.handable(key, row) orelse return .declined;
-        return if (self.store(key, row, shape, .{ .dirty = true, .ready = true, .trails = true })) .handed else .declined;
+        if (!self.light.isLit(row)) return .asked;
+        const shape = self.shapeOf(key.world) orelse return .declined;
+        // Light being solved again, or with patches near it waiting, is handed as it is: the frame
+        // made from it is kept with its light trailing and made again once the column is quiet,
+        // so a column edited every tick is still sent a tick after it is asked for. Without room
+        // it waits a tick for the handover to be taken.
+        const quiet = self.handable(key, row) != null;
+        if (!self.store(key, row, shape, .{ .dirty = true, .ready = true, .trails = true, .stale = !quiet })) return .asked;
+        if (quiet) self.clearStale(row) else self.markStale(row);
+        return .handed;
     }
 
     /// An edit at a column changed light: what was handed around it is not the light of its blocks.
@@ -1673,17 +1678,14 @@ pub const MemoryLight = struct {
             if (!entry.key.near(key)) continue;
             entry.stale = true;
             if (!entry.trails) continue;
-            const row = self.rowOf(entry.key) orelse continue;
-            if (self.trailing.isSet(row)) continue;
-            self.trailing.set(row);
-            self.trailing_count += 1;
+            if (self.rowOf(entry.key)) |row| self.markStale(row);
         }
     }
 
     /// An edit at a column changed light this tick: the rows around it are not quiet. Kept only
-    /// while some row trails.
+    /// while some row's frame is behind.
     fn stir(self: *MemoryLight, key: Key) void {
-        if (self.trailing_count == 0) return;
+        if (self.frame_stale_count == 0) return;
         for (0..9) |index| if (self.rowOf(key.neighbour(index) orelse continue)) |row| self.stirred.set(row);
         self.stirred_any = true;
     }
@@ -1694,27 +1696,39 @@ pub const MemoryLight = struct {
         self.stirred_any = false;
     }
 
-    /// The light of each row whose frame trails it is handed for the frame again at the end of a
-    /// tick no edit near changed light in, once nothing near waits to be patched. As many as the
-    /// handover has room for. Answers whether any was handed.
-    fn remakeTrailing(self: *MemoryLight) bool {
+    /// The light of each row whose frame is behind is handed for the frame again at the end of a
+    /// tick no edit near changed light in, once nothing near waits to be patched: once for the
+    /// edits of a quiet spell, not once for each delivery. As many as the handover has room for,
+    /// the rest at the next tick's end. Answers whether any was handed.
+    fn remakeStale(self: *MemoryLight) bool {
         defer self.clearStirred();
-        if (self.trailing_count == 0) return false;
+        if (self.frame_stale_count == 0) return false;
         var handed = false;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        var rows = self.trailing.iterator(.{});
+        var rows = self.frame_stale.iterator(.{});
         while (rows.next()) |row| {
             if (self.stirred.isSet(row)) continue;
             const column = self.domains.simulation.columnOf(@intCast(row));
             const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
             const shape = self.handable(key, @intCast(row)) orelse continue;
             if (!self.store(key, @intCast(row), shape, .{ .dirty = true, .ready = true, .trails = true })) break;
-            self.trailing.unset(row);
-            self.trailing_count -= 1;
+            self.clearStale(@intCast(row));
             handed = true;
         }
         return handed;
+    }
+
+    fn markStale(self: *MemoryLight, row: u32) void {
+        if (self.frame_stale.isSet(row)) return;
+        self.frame_stale.set(row);
+        self.frame_stale_count += 1;
+    }
+
+    fn clearStale(self: *MemoryLight, row: u32) void {
+        if (!self.frame_stale.isSet(row)) return;
+        self.frame_stale.unset(row);
+        self.frame_stale_count -= 1;
     }
 
     /// Terrain thread. A column was sent from a trailing frame. Answers whether its light comes

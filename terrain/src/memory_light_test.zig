@@ -402,7 +402,7 @@ test "a frame made from the light a column had as it went equals one solved from
     try testing.expect(compared > 0 and asked > 0);
 }
 
-test "the light of columns many players' edits left frames stale goes to frames as they all leave at once, none solved" {
+test "the light of columns many players' edits left frames stale goes to frames once quiet, none solved, and none again as they all leave" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
@@ -414,22 +414,20 @@ test "the light of columns many players' edits left frames stale goes to frames 
     for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 0);
     try fixture.settle();
     // Each lights the middle of its column, which leaves the frames of the nine around it stale.
+    fixture.handed_count = 0;
+    const handed = fixture.memory().counters.handed;
     for (0..players) |slot| {
         const x: i32 = @intCast(slot * 10 * 16 + 8);
         try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = 20, .z = 8 }, .state = state("minecraft:glowstone") }}, .{});
     }
     try fixture.settle();
     try testing.expectEqual(players * 49, try fixture.expectAllExact());
-    // All of them go in one tick.
-    fixture.handed_count = 0;
-    const handed = fixture.memory().counters.handed;
-    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);
-    try fixture.settle();
     const counters = fixture.memory().counters;
     try testing.expectEqual(@as(u64, 0), counters.slots_full);
     try testing.expectEqual(@as(u64, 0), counters.memory_full);
     try testing.expect(counters.handed - handed >= players * 9);
-    // The frame of every column around an edit was made from the light it went with, not solved.
+    // The frame of every column around an edit was made from the light it had once quiet, not
+    // solved.
     for (0..players) |slot| for (0..9) |index| {
         const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;
         const z: i32 = @as(i32, @intCast(index / 3)) - 1;
@@ -442,7 +440,16 @@ test "the light of columns many players' edits left frames stale goes to frames 
     };
     // And each is the frame its tile solved from blocks makes.
     try testing.expect(try fixture.expectHandedSolved(allocator, &read) >= players * 9);
+    // All of them go in one tick: their frames are made already, and stay those of their blocks.
+    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);
+    try fixture.settle();
+    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.slots_full);
     try testing.expectEqual(players * 49, try fixture.expectAllExact());
+    for (0..players) |slot| for (0..9) |index| {
+        const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;
+        const z: i32 = @as(i32, @intCast(index / 3)) - 1;
+        _ = try fixture.frameOf(&read, x, z);
+    };
 }
 
 /// The columns listed as awaited are sorted, each awaited, and these keys listed when awaited.
