@@ -833,6 +833,9 @@ pub const Shapes = struct {
     context: Context,
     first: [3]i32,
     last: [3]i32,
+    /// The cells it goes over, all from `first` to `last` unless `within` says fewer.
+    low: [3]i32,
+    high: [3]i32,
     at: [3]i32,
     /// The window holding every cell scanned, read directly.
     inside: ?*const Window = null,
@@ -845,7 +848,7 @@ pub const Shapes = struct {
     pub fn init(level: *const Level, query: Box, context: Context) !Shapes {
         const first: [3]i32 = .{ mth.floor(query.min[0] - 1.0e-7) - 1, mth.floor(query.min[1] - 1.0e-7) - 1, mth.floor(query.min[2] - 1.0e-7) - 1 };
         const last: [3]i32 = .{ mth.floor(query.max[0] + 1.0e-7) + 1, mth.floor(query.max[1] + 1.0e-7) + 1, mth.floor(query.max[2] + 1.0e-7) + 1 };
-        var shapes: Shapes = .{ .level = level, .query = query, .context = context, .first = first, .last = last, .at = first };
+        var shapes: Shapes = .{ .level = level, .query = query, .context = context, .first = first, .last = last, .low = first, .high = last, .at = first };
         if (level.window) |window| if (level.overlay == null and window.covers(level.world, first, last)) {
             shapes.inside = window;
         };
@@ -857,14 +860,27 @@ pub const Shapes = struct {
             shapes.inner = true;
             shapes.first = .{ first[0] + 1, first[1] + 1, first[2] + 1 };
             shapes.last = .{ last[0] - 1, last[1] - 1, last[2] - 1 };
+            shapes.low = shapes.first;
+            shapes.high = shapes.last;
             shapes.at = shapes.first;
         }
         return shapes;
     }
 
+    /// Only the cells from `low` to `high` of those it goes over, in the same order: of the shapes
+    /// it would yield, those in these cells.
+    pub fn within(self: *Shapes, low: [3]i32, high: [3]i32) void {
+        for (0..3) |axis| {
+            self.low[axis] = @max(self.first[axis], low[axis]);
+            self.high[axis] = @min(self.last[axis], high[axis]);
+        }
+        self.at = self.low;
+        if (self.low[0] > self.high[0] or self.low[2] > self.high[2]) self.at[1] = self.high[1] + 1;
+    }
+
     pub fn next(self: *Shapes) !?Shape {
         if (self.inside) |window| return self.nextInside(window);
-        while (self.at[1] <= self.last[1]) {
+        while (self.at[1] <= self.high[1]) {
             const x = self.at[0];
             const y = self.at[1];
             const z = self.at[2];
@@ -892,8 +908,8 @@ pub const Shapes = struct {
     /// `next` within a window, which knows the cells that may have a shape: the rest, air
     /// mostly, are passed by a row at a time.
     fn nextInside(self: *Shapes, window: *const Window) ?Shape {
-        while (self.at[1] <= self.last[1]) {
-            const bits = window.shapedIn(self.at[0], self.last[0], self.at[1], self.at[2]);
+        while (self.at[1] <= self.high[1]) {
+            const bits = window.shapedIn(self.at[0], self.high[0], self.at[1], self.at[2]);
             if (bits == 0) {
                 self.nextRow();
                 continue;
@@ -912,14 +928,14 @@ pub const Shapes = struct {
     /// Past the cell `at` is on, in Cursor3D's order: x, then z, then y.
     inline fn step(self: *Shapes) void {
         self.at[0] += 1;
-        if (self.at[0] > self.last[0]) self.nextRow();
+        if (self.at[0] > self.high[0]) self.nextRow();
     }
 
     inline fn nextRow(self: *Shapes) void {
-        self.at[0] = self.first[0];
+        self.at[0] = self.low[0];
         self.at[2] += 1;
-        if (self.at[2] > self.last[2]) {
-            self.at[2] = self.first[2];
+        if (self.at[2] > self.high[2]) {
+            self.at[2] = self.low[2];
             self.at[1] += 1;
         }
     }
@@ -955,6 +971,10 @@ pub const Shapes = struct {
 };
 
 /// Shapes.collide along one axis, against every shape the query yields, the border's first.
+/// A box stops the move only where it meets the box swept along the axis, so the blocks are read
+/// first where it sweeps alone: a long move reads a narrow path, not all the query. What those give
+/// is what all of them give, unless the move ends within the 1e-7 between shapes that makes it 0:
+/// then whether a shape comes after the last that stopped it decides, and all of them are read.
 fn collideAxis(level: *const Level, query: Box, context: Context, others: *const Boxes, border: ?[4]Box, moving: Box, axis: usize, distance: f64) !f64 {
     var result = distance;
     for (0..others.len) |at| {
@@ -965,6 +985,27 @@ fn collideAxis(level: *const Level, query: Box, context: Context, others: *const
         if (@abs(result) < 1.0e-7) return 0;
         for (outside) |side| result = collideBox(side, moving, axis, result);
     }
+    const before_blocks = result;
+    if (@abs(result) >= 1.0e-7) {
+        var swept = moving;
+        if (result > 0) swept.max[axis] += result else swept.min[axis] += result;
+        var path: Shapes = try .init(level, query, context);
+        path.within(
+            .{ mth.floor(swept.min[0] - 1.0e-7) - 1, mth.floor(swept.min[1] - 1.0e-7) - 1, mth.floor(swept.min[2] - 1.0e-7) - 1 },
+            .{ mth.floor(swept.max[0] + 1.0e-7) + 1, mth.floor(swept.max[1] + 1.0e-7) + 1, mth.floor(swept.max[2] + 1.0e-7) + 1 },
+        );
+        while (try path.next()) |shape| {
+            if (@abs(result) < 1.0e-7) return 0;
+            for (0..shape.boxes.count) |index| result = collideBox(shape.get(index), moving, axis, result);
+        }
+        if (@abs(result) >= 1.0e-7) return result;
+    }
+    return collideBlocks(level, query, context, moving, axis, before_blocks);
+}
+
+/// The blocks' part of Shapes.collide along one axis, every shape the query yields read.
+fn collideBlocks(level: *const Level, query: Box, context: Context, moving: Box, axis: usize, distance: f64) !f64 {
+    var result = distance;
     var shapes: Shapes = try .init(level, query, context);
     while (try shapes.next()) |shape| {
         if (@abs(result) < 1.0e-7) return 0;
@@ -1413,4 +1454,59 @@ test "the world border stops a body near it and leaves the far ones alone" {
     try std.testing.expectEqual(@as(?[4]Box, null), borderFor(&level, far, far.expandTowards(.{ 1, 0, 0 })));
     level.border = null;
     try std.testing.expectEqual(@as(?[4]Box, null), borderFor(&level, moving, query));
+}
+
+test "a move along an axis stops where reading every shape of its query stops it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const definitions = try @import("vanilla_content").blocks.Blocks.init(allocator, .{});
+    const blocks = try MobBlocks.init(allocator, definitions);
+    const air: u16 = @intCast(game_data.registry.blockStateId("minecraft:air").?);
+    const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
+    const side = 32;
+    const states = try allocator.alloc(u16, side * side * side);
+    const volume: Volume = .{ .size = .{ side, side, side }, .states = states };
+    const level: Level = .{ .loaded = null, .volume = &volume, .blocks = blocks, .world = 0, .minimum_y = 0, .height = side, .air = air };
+    var prng: std.Random.DefaultPrng = .init(0x7a7e);
+    const random = prng.random();
+    // Distances that end on a block's face, within the 1e-7 of one, or past it, as well as any.
+    const offsets = [_]f64{ 0, 1.0e-8, 5.0e-8, 1.0e-7, 0.01, 0.5 };
+    var settled: usize = 0;
+    for (0..64) |_| {
+        // Mostly air, some stone and any state at all: slabs, fences and walls that reach past
+        // their block, scaffolding and powder snow that depend on the body, and moving pistons.
+        for (states) |*state| state.* = switch (random.uintLessThan(u8, 10)) {
+            0...6 => air,
+            7 => stone,
+            else => random.uintLessThan(u16, @intCast(game_data.registry.block_state_names.len)),
+        };
+        for (0..256) |_| {
+            var position: [3]f64 = undefined;
+            for (&position) |*coordinate| coordinate.* = if (random.boolean()) 4 + random.float(f64) * 24 else @as(f64, @floatFromInt(random.intRangeAtMost(i32, 4, 28))) + offsets[random.uintLessThan(usize, offsets.len)];
+            const start = makeBox(position, 0.98, 0.98);
+            var movement: [3]f64 = undefined;
+            for (&movement) |*distance| distance.* = switch (random.uintLessThan(u8, 4)) {
+                0 => (random.float(f64) - 0.5) * 28,
+                1 => (random.float(f64) - 0.5) * 2,
+                2 => @as(f64, @floatFromInt(random.intRangeAtMost(i32, -6, 6))) + offsets[random.uintLessThan(usize, offsets.len)],
+                else => (random.float(f64) - 0.5) * 4.0e-7,
+            };
+            const context: Context = if (random.boolean()) .{} else .{ .bottom = position[1], .fall_distance = random.float(f64) * 4 };
+            const query = start.expandTowards(movement);
+            // Entity.collideWithShapes' order, each axis from where the last left the box.
+            var result: [3]f64 = .{ 0, 0, 0 };
+            const order: [3]usize = if (@abs(movement[0]) < @abs(movement[2])) .{ 1, 2, 0 } else .{ 1, 0, 2 };
+            for (order) |axis| {
+                if (movement[axis] == 0) continue;
+                const moving = start.move(result);
+                const read_all = try collideBlocks(&level, query, context, moving, axis, movement[axis]);
+                result[axis] = try collideAxis(&level, query, context, &no_boxes, null, moving, axis, movement[axis]);
+                try std.testing.expectEqual(@as(u64, @bitCast(read_all)), @as(u64, @bitCast(result[axis])));
+                if (@abs(read_all) < 1.0e-7) settled += 1;
+            }
+        }
+    }
+    // Many end within the tolerance, where the path alone cannot tell.
+    try std.testing.expect(settled > 1000);
 }
