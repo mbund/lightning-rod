@@ -43,7 +43,9 @@ const Row = struct {
 
 const State = struct { rows: [keys_total]Row = @splat(.{}), value: ?Row = null };
 const Commit = struct { tick: u64, state: State };
-const Held = struct { id: usize, index: usize, generation: u64 };
+/// A lease held across operations. Its key invalidated, it is a snapshot of the row as it was
+/// then, as `Cache.invalidate` keeps existing leases.
+const Held = struct { id: usize, index: usize, generation: u64, snapshot: ?Row = null };
 
 /// Table keys sort by the id in their second and third bytes, and most run as long as the longest a table takes, so few fit
 /// a branch and trees grow deep. Cached keys are two bytes, as the cache holds them.
@@ -749,6 +751,10 @@ const Records = struct {
                 if (self.changed[id - table_keys]) return .done;
                 const key = cachedKey(id);
                 cache.invalidate(key.slice());
+                // Leases held on it read what it was from now on, whatever a fresh entry becomes.
+                for (self.held[0..self.held_count]) |*held| {
+                    if (held.id == id and held.snapshot == null) held.snapshot = self.current.rows[id];
+                }
             },
             else => unreachable,
         }
@@ -882,7 +888,7 @@ const Records = struct {
         try self.verify(false);
         switch (self.cache) {
             inline else => |*cache| for (self.held[0..self.held_count]) |held| {
-                try expectLease(@TypeOf(cache.*), .{ .cache = cache, .index = held.index, .generation = held.generation }, self.current.rows[held.id]);
+                try expectLease(@TypeOf(cache.*), .{ .cache = cache, .index = held.index, .generation = held.generation }, held.snapshot orelse self.current.rows[held.id]);
             },
         }
     }
@@ -958,6 +964,27 @@ test "a scan whose operations run out while it retries a batch too small still e
         "a267c87954a2f4d7bd102c101cbcc950814ca75a0f4fbb4725b3fd411cc02ffebc3f24b6916c396edbfe0f99a593012c22903a19f5d82363ce1f1d8f93c20f26" ++
         "ab293823063c6b42870d3a944902be3ca83bb8e727f4c981b5c893aee2df513ef9abd23b31b1262584d5987c23412064555d7dd4ae8f1dc4acbb7004effd14da" ++
         "2d7ec214f4166e26330e1e05205bc501e72bb59d4a7d0f3608f3d5b09ba62dc4ce41e7292a67767e36f27206c6a394213077501bf186b58e91b3c1aab87bab7a";
+    var bytes: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, hex);
+    const seed = std.hash.Wyhash.hash(0, &bytes);
+    const faults = model.faultsOf(seed, bytes.len + 1);
+    var deterministic: storage.system.DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .faults = faults });
+    defer deterministic.deinit();
+    try fuzz(.{ .io = deterministic.io(), .disk = deterministic.disk, .faults = faults, .path = "records/world" }, &bytes);
+}
+
+test "a lease held on a key invalidated keeps what it read while a fresh entry of the key is edited" {
+    // CI run 51378182928: key 1020 held, invalidated, then edited through a fresh entry, which the
+    // held lease, a snapshot since the invalidation, does not see.
+    const hex =
+        "66ff3c8ce49b04a3c69d085eb561b9e9e38d5742b49bd787620514f8c458dec6125e5aa3b66fa884a1cd7a987f3a0929bd0fafb94615c7ef74db5213d6c14b0f" ++
+        "bebd4e20bb9e51d9794b7bfbae7de78a9f23fd075e5afff65d1e8ff38e874eb423a2bd07918846f0c25e55fd449606e64c49bc104dee5b5318389010c377bc43" ++
+        "9f515743be2da4797a6928fb7e1cdce8d82e506878e48b53743ead17adc5f7df9e4c318de0f44167845ac482dcd885c4c5fb49b4efb48d37efd7ad37db2c6f25" ++
+        "c77f267585fadf95c098d95569d7004051d79a66b3beff0f9ad8da6093066cbefa28463e0cf02eb0d4789845c8ebbcbca4e3285fb75513eb2c3f628fab5fffba" ++
+        "c63f352a2b3ab6ef90999ef413b4733902eff7227012780a979c2526b6d7873bcb2b0a2c9963fa7093b36e496fd0fbef48d17f9a880b555c16c4d9b50b90f87f" ++
+        "49cc8f8ca29effbe58e25775187c9e1b14dcc98f8ba96db1ff284ff53066edd4bea34eeb83f00acb58d067e22363a48a0d36cca53db92e1174cdcd9306aef388" ++
+        "7d1d92bc4175fd894b3990fd6cf1d80fe4d6bcf09ee91fd6a0376968e67973ec42c42181f546995ad528a637d5ef4168213f7b6fc5b64675df7c51c10fda9cc5" ++
+        "c2df5d7c0775e615642f2f480b29c2e5b1501e6a7166ff3c8ce49b04a3c69d085eb561b9e9e38d5742b49bd78762051421322603bfd1e35cdf8040b371e53608";
     var bytes: [hex.len / 2]u8 = undefined;
     _ = try std.fmt.hexToBytes(&bytes, hex);
     const seed = std.hash.Wyhash.hash(0, &bytes);
