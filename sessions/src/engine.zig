@@ -709,17 +709,17 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             return true;
         }
 
-        /// The observer may release its single input loan from another thread.
-        /// It must not access the payload after this call.
+        /// A connection's single input loan given back. The payload is not touched after. On the
+        /// sessions thread, in its turn before `progress`, which takes the connection's signal: the
+        /// thread is awake already, and waking its transport would turn it once more for nothing.
         pub fn releaseInput(self: *Self, io: std.Io, handle: network.Handle) void {
-            const transport = self.networking;
+            _ = io;
             const connection = &self.connections[handle.index];
             assert(connection.handle != null);
             assert(std.meta.eql(connection.handle.?, handle));
             const borrowed = connection.loan.swap(false, .release);
             assert(borrowed);
             self.readiness.signal(handle.index).notify();
-            transport.notify(io);
         }
 
         /// How many bytes of Play output a connection takes now, or null once it takes none: gone,
