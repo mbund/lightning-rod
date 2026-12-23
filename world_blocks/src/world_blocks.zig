@@ -855,23 +855,19 @@ pub const WorldBlocks = struct {
         try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
     }
 
-    /// Pages a pool of this many keeps for what the tick sets, as the entities' pool keeps them.
-    fn reservePages(pages: usize) usize {
-        return @min(pages / 4, @max(8, pages / 32));
-    }
-
     /// The fewest pages a pool holding this many still has free to ask for a column with none on its
-    /// way: what the tick sets and the column at its widest. For whoever sizes the pool.
+    /// way, the column at its widest. For whoever sizes the pool. Nothing is held back for what a
+    /// tick sets: the tick that finds the pool empty fails with `MemoryExhausted`, is not committed,
+    /// and the server stops at the tick before it.
     pub fn poolPages(held: usize) usize {
-        var pages = held + reservePages(held) + column_pages;
-        while (pages - reservePages(pages) - column_pages < held) pages += 1;
-        return pages;
+        return held + column_pages;
     }
 
-    /// Pages the blocks keep free to ask for one more column than those on their way. Whatever else
-    /// takes pages from the pool leaves these, as blocks come before all that is made of them.
+    /// Pages the blocks keep free to ask for one more column than those on their way, so every
+    /// column asked for fits when it comes. Whatever else takes pages from the pool leaves these,
+    /// as blocks come before all that is made of them.
     pub fn keptPages(self: *const WorldBlocks) usize {
-        return reservePages(self.pool.pageCount()) + (self.asked_count + 1) * column_pages;
+        return (self.asked_count + 1) * column_pages;
     }
 
     /// Asks for the columns wanted, as many as there is room for whatever they hold.

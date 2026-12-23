@@ -299,9 +299,8 @@ test "with no memory left columns wait, and come once others go" {
     defer deterministic.deinit();
     const io = deterministic.io();
     var fixture: Fixture = undefined;
-    // Less than both players' columns take, as each is asked for with room for the widest, and
-    // three pages more for what the tick changes and the block events wait in.
-    try fixture.init(io, "full", 37 * 64 * 1024);
+    // Less than both players' columns take, as each is asked for with room for the widest.
+    try fixture.init(io, "full", 29 * 64 * 1024);
     defer fixture.deinit();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
@@ -329,6 +328,12 @@ test "with no memory left columns wait, and come once others go" {
     }
     for (fixture.blocks.rows) |row| try testing.expect(row.state == .absent or row.state == .there);
     try testing.expect(fixture.domains.ticks(.{ .world = 1, .x = 0, .z = 0 }));
+    // Nothing is held back for what a tick sets: with every page taken, a set that needs one fails
+    // with the bound's name, which ends the tick that made it uncommitted.
+    while (fixture.blocks.pool.take()) |_| {} else |_| {}
+    var edits: [4096]module.Edit = undefined;
+    for (&edits, 0..) |*edit, at| edit.* = .{ .position = .{ .x = @intCast(at % 16), .y = @intCast(at / 256), .z = @intCast(at / 16 % 16) }, .state = @intCast(1 + at % 4000) };
+    try testing.expectError(error.MemoryExhausted, fixture.blocks.set(1, &edits, .quiet));
 }
 
 test "block entity data goes to the store in order, is a change where blocks are in memory, and goes with its block" {
