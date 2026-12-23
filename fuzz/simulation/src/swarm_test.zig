@@ -40,8 +40,8 @@ test "the least simulation distance is the least whose entities tick the whole g
 }
 
 /// A seed's runs with its draw changed to reach one bound: every check after it holds, and its
-/// seed line says it was reached.
-fn reachBound(mode: fuzz.harness.Mode, comptime change: fn (*Swarm) void) !void {
+/// seed line says it was reached. The tick it was reached at.
+fn reachBound(mode: fuzz.harness.Mode, comptime change: fn (*Swarm) void) !u64 {
     var prng: std.Random.DefaultPrng = .init(1);
     var swarm: Swarm = .draw(prng.random(), bound_ticks);
     swarm.entity_memory = null;
@@ -55,13 +55,17 @@ fn reachBound(mode: fuzz.harness.Mode, comptime change: fn (*Swarm) void) !void 
     std.debug.print("{s}", .{writer.buffered()});
     try std.testing.expect(agreed);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " bound=none") == null);
+    const marker = " reached@";
+    const at = std.mem.lastIndexOf(u8, writer.buffered(), marker).? + marker.len;
+    const digits = std.mem.sliceTo(writer.buffered()[at..], '\n');
+    return std.fmt.parseInt(u64, std.mem.trimEnd(u8, digits, " "), 10);
 }
 
 /// Ticks of events a bound test runs: the bounds are armed early in them.
 const bound_ticks = 12;
 
 test "a disk that fills up stops the server cleanly, and its disk with room again holds the last durable commit" {
-    try reachBound(.crash, struct {
+    _ = try reachBound(.crash, struct {
         fn change(swarm: *Swarm) void {
             swarm.disk.disk_full = 2;
         }
@@ -69,23 +73,33 @@ test "a disk that fills up stops the server cleanly, and its disk with room agai
 }
 
 test "a replay fills its disk where the straight run did and reaches the same bound at the same tick" {
-    try reachBound(.replay, struct {
+    _ = try reachBound(.replay, struct {
         fn change(swarm: *Swarm) void {
             swarm.disk.disk_full = 2;
         }
     }.change);
 }
 
-test "entities that use up their memory stop the server cleanly" {
-    try reachBound(.crash, struct {
+test "entities with less than a tick's room stop the server cleanly before its first tick" {
+    const reached = try reachBound(.crash, struct {
         fn change(swarm: *Swarm) void {
             swarm.entity_memory = fuzz.swarm.entity_memory_min;
         }
     }.change);
+    try std.testing.expectEqual(@as(u64, 1), reached);
+}
+
+test "entities that use up their memory stop the server cleanly between ticks" {
+    const reached = try reachBound(.crash, struct {
+        fn change(swarm: *Swarm) void {
+            swarm.entity_memory = fuzz.swarm.entity_memory_min + 8 * fuzz.entities.pool.page_bytes;
+        }
+    }.change);
+    try std.testing.expect(reached > 1);
 }
 
 test "a kernel that dies under the server fails it with an I/O error, and its disk holds what a power cut would" {
-    try reachBound(.power, struct {
+    _ = try reachBound(.power, struct {
         fn change(swarm: *Swarm) void {
             swarm.disk.kernel_death = .{ .at = 2, .share = 1 << 31 };
         }

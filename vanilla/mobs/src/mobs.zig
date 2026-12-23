@@ -598,7 +598,10 @@ pub const Mobs = struct {
         try self.rows.add(index, rowOf(created));
         errdefer self.rows.remove(index);
         try self.extras.write(self.rows.ref(index).field("extras"), created.rare);
+        errdefer self.extras.free(self.rows.ref(index).field("extras"));
         try self.active.insert(index);
+        errdefer self.active.remove(index);
+        errdefer self.places.remove(created.entity.id);
         try self.locate(index);
         // A mob appearing touches the mobs around it.
         const placed = living.box(self, try self.inSlot(index));

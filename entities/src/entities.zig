@@ -237,8 +237,6 @@ pub const Entities = struct {
     directory: Directory,
     /// Each kind's traits, as its owner declared them.
     declared: [Kinds.max_kinds]?Declared = @splat(null),
-    /// Why the server should stop after this tick: a bound nearly reached.
-    stopping: ?anyerror = null,
     /// Where every entity of every kind is, and the one order they all tick in.
     places: Places,
     /// What ticks each kind, in the order they were told, and which ticks a kind.
@@ -619,35 +617,25 @@ pub const Entities = struct {
     }
 
     /// Why the server should stop after this tick, if a bound is nearly reached: past it, vanilla
-    /// would crash, so stopping now checkpoints what the next tick might not finish.
+    /// would crash, so stopping now checkpoints what the next tick might not finish. Read as the
+    /// tick ends, so what this tick took counts and the next begins with each bound's room.
     pub fn stopReason(self: *const Entities) ?anyerror {
-        return self.stopping;
+        const capacity = self.directory.capacity();
+        if (capacity - self.directory.count() < @min(capacity / 2, @max(64, capacity / 256))) return error.EntitiesFull;
+        if (self.pool.freeCount() < self.reservePages()) return error.MemoryExhausted;
+        if (self.directory.high() - self.directory.free_count + entity_ids_after > std.math.maxInt(i32)) return error.NetworkIdsExhausted;
+        return null;
     }
 
-    /// Pages kept free at the start of a tick: room for the tick to add entities in. Less than
-    /// this, and the server stops after the tick rather than fail during the next.
+    /// Pages kept free as a tick ends: room for the next to add entities in. Less than this, and
+    /// the server stops after the tick rather than fail during the next.
     pub fn reservePages(self: *const Entities) usize {
         return @min(self.pool.pageCount() / 4, @max(8, self.pool.pageCount() / 32));
     }
 
-    /// Looks again at how near each bound is.
-    fn checkBounds(self: *Entities) void {
-        const capacity = self.directory.capacity();
-        self.stopping = if (capacity - self.directory.count() < @min(capacity / 2, @max(64, capacity / 256)))
-            error.EntitiesFull
-        else if (self.pool.freeCount() < self.reservePages())
-            error.MemoryExhausted
-        else if (self.directory.high() - self.directory.free_count + entity_ids_after > std.math.maxInt(i32))
-            error.NetworkIdsExhausted
-        else
-            null;
-    }
-
-    /// Where nothing holds records, as at the start of a tick: tables are maintained, and how near
-    /// each bound is is looked at again.
+    /// Where nothing holds records, as at the start of a tick: tables are maintained.
     pub fn settle(self: *Entities) !void {
         try self.maintainAll();
-        self.checkBounds();
     }
 
     /// The next id, this run's open the first time, and at a stop every kind hears each of its
@@ -759,16 +747,35 @@ pub const EntityTicks = struct {
     }
 };
 
-test "memory near full stops the server cleanly at the next tick's start" {
+test "memory near full as a tick ends stops the server cleanly before the next" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const held = try Entities.forTests(arena.allocator(), std.testing.io, 64 * pool.page_bytes);
     try held.settle();
     try std.testing.expectEqual(@as(?anyerror, null), held.stopReason());
-    // Entities come until what is left is less than a tick's room.
+    // The tick's entities come until what is left is less than the next tick's room, read as it ends.
     while (held.pool.freeCount() >= held.reservePages()) _ = try held.pool.take();
-    try held.settle();
     try std.testing.expectEqual(@as(?anyerror, error.MemoryExhausted), held.stopReason());
+}
+
+test "an entity placed that finds no room in the order is neither placed nor in it, and leaves memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const held = try Entities.forTests(arena.allocator(), std.testing.io, 64 * pool.page_bytes);
+    const shape: Shape = .{ .kind = 1, .half_width = 0.3, .height = 0.6 };
+    // The first places its column, and kind 1 has no table: the order lists it among the bare.
+    _ = try held.enter(1, shape.kind);
+    try held.places.insert(1, 0, @splat(0.5), shape);
+    // The bare list's page fills, the slot of the last comes, and then every page is taken.
+    const per_page = pool.Array(order.Entry).per_page;
+    for (2..per_page + 1) |id| _ = try held.places.order.joinSlot(try held.enter(id, shape.kind));
+    const last = try held.enter(per_page + 1, shape.kind);
+    while (held.pool.take()) |_| {} else |_| {}
+    try std.testing.expectError(error.MemoryExhausted, held.places.insert(per_page + 1, 0, @splat(0.5), shape));
+    const entry = held.directory.entry(last);
+    try std.testing.expectEqual(directory.none, entry.space_column);
+    try std.testing.expectEqual(@as(u64, 0), entry.sequence);
+    held.leave(last);
 }
 
 test "network ids of players and entities never meet, and entities keep the phases their slots have" {

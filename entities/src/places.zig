@@ -77,9 +77,10 @@ pub const Places = struct {
     }
 
     /// A new entity, or one come into memory: placed, and in an ordered column it has a place from
-    /// the next tick on.
+    /// the next tick on. Failing, it is neither placed nor in the order.
     pub fn insert(self: *Places, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
         try self.space.insert(entity, world, position, shape);
+        errdefer self.remove(entity);
         if (!self.arriving) try self.settle(self.space.directory.slotOf(entity).?, self.reach(space_module.columnOf(world, position)));
     }
 
