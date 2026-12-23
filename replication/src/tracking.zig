@@ -1775,13 +1775,12 @@ pub const Tracking = struct {
             for (resets) |reset| {
                 if (reset.player == player) break;
             } else {
-                // As a reset does: what it was owed around where it was goes with its anchor, so all
-                // it may have there is asked again, then it is anchored where it is.
-                const was: PlayerChanges.Snapshot = .{ .world = self.anchor_world[player], .ready = true, .x = self.anchor_x[player], .z = self.anchor_z[player], .reach = self.anchor_reach[player] };
-                const anchored = self.anchored[player];
-                self.unanchor(player);
-                if (anchored) try self.near(player, was, .recheck);
-                try self.anchor(player);
+                // Its view moved, so the terrain may answer any column around it anew: every entity
+                // around its anchor is asked again. Its client forgot nothing, so what it is owed
+                // stays owed, as the removals a move this tick left far behind it.
+                if (!self.anchored[player]) try self.anchor(player);
+                const here: PlayerChanges.Snapshot = .{ .world = self.anchor_world[player], .ready = true, .x = self.anchor_x[player], .z = self.anchor_z[player], .reach = self.anchor_reach[player] };
+                try self.near(player, here, .recheck);
             }
         }
         for (visibility.changed_words.values()) |word| {
