@@ -797,11 +797,22 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
         server_module.recording = recording;
     }
     const after_seed = straight.seed ^ (crash.tick *% 0x9e37_79b9_7f4a_7c15);
-    var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image, .faults = check.swarm.disk });
+    // The two starts begin alike, the same disk latency and clock ahead of each. The recovery's
+    // check draws on its own: ahead of the first start alone, it would end that start's syncs at
+    // other turns than the second's, and the keeper settles at a commit only once its last settle
+    // is durable, so their logs would part.
+    const recovered_disk = recovered_disk: {
+        var checking: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image, .faults = check.swarm.disk });
+        defer checking.deinit();
+        if (!try recovered(allocator, &checking, check, straight, crash, writer)) return false;
+        break :recovered_disk checking.disk.image(.{ .mode = .persist });
+    };
+    var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = recovered_disk, .faults = check.swarm.disk });
     defer first.deinit();
-    if (!try recovered(allocator, &first, check, straight, crash, writer)) return false;
     var second: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = first.disk.image(.{ .mode = .persist }), .faults = check.swarm.disk });
     defer second.deinit();
+    assert(first.elapsed == 0 and second.elapsed == 0);
+    assert(std.meta.eql(first.prng, second.prng) and std.meta.eql(first.disk.latency_random, second.disk.latency_random));
     var after: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after.deinit();
     const label = try std.fmt.allocPrint(allocator, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
