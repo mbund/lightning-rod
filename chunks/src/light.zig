@@ -10,6 +10,10 @@ pub const maximum_sections = prepared.Heightmap.maximum_sections;
 pub const layer_bytes = 2048;
 pub const header_bytes = 228;
 pub const prefix_bytes = 44;
+/// The flags of the prefix's byte 41.
+const flag_skylight: u8 = 1;
+const flag_trailing: u8 = 2;
+const flags_known = flag_skylight | flag_trailing;
 pub const maximum_metadata = classification.Header.maximum_size;
 comptime {
     // Terrain sections carry a u16 length in frames.
@@ -86,6 +90,10 @@ pub const Header = struct {
     biomes: [9]u32,
     uniform: u32 = 0,
     states: [maximum_sections]u16 = @splat(0),
+    /// Its blocks are those its revisions name, its light that of blocks an edit near has changed
+    /// since: it may be sent, and whoever is sent it is owed the light, but nothing else is lit
+    /// from it and it is made again.
+    trailing: bool = false,
 
     pub fn revision(self: Header) u64 {
         return std.hash.Wyhash.hash(0x4c524c4947485449, std.mem.asBytes(&self.revisions));
@@ -224,6 +232,8 @@ pub const Prefix = struct {
     minimum: i32,
     count: u8,
     metadata: ?View.Metadata,
+    /// As `Header.trailing`.
+    trailing: bool,
 
     pub fn encodedLength(bytes: []const u8) !u16 {
         const prefix = try read(bytes);
@@ -241,13 +251,14 @@ pub const Prefix = struct {
     pub fn read(bytes: []const u8) !Prefix {
         if (bytes.len < 4) return error.Corrupt;
         if (!std.mem.eql(u8, bytes[0..4], "LRL9")) return error.Corrupt;
-        if (bytes.len < prefix_bytes or bytes[40] == 0 or bytes[40] > maximum_sections or bytes[41] > 1) return error.Corrupt;
+        if (bytes.len < prefix_bytes or bytes[40] == 0 or bytes[40] > maximum_sections or bytes[41] & ~flags_known != 0) return error.Corrupt;
         const length = std.mem.readInt(u16, bytes[42..44], .little);
         if (length > maximum_metadata or (length != 0 and bytes.len - prefix_bytes < 32 + @as(usize, length))) return error.Corrupt;
         return .{
             .rules = bytes[4..36].*,
             .minimum = std.mem.readInt(i32, bytes[36..40], .little),
             .count = bytes[40],
+            .trailing = bytes[41] & flag_trailing != 0,
             .metadata = if (length == 0) null else .{ .identity = bytes[prefix_bytes..][0..32].*, .bytes = bytes[prefix_bytes + 32 ..][0..length] },
         };
     }
@@ -367,7 +378,7 @@ pub const Workspace = struct {
         @memcpy(self.raw[4..36], &header.rules);
         std.mem.writeInt(i32, self.raw[36..40], header.minimum, .little);
         self.raw[40] = header.count;
-        self.raw[41] = @intFromBool(header.skylight);
+        self.raw[41] = (if (header.skylight) flag_skylight else 0) | (if (header.trailing) flag_trailing else 0);
         std.mem.writeInt(u16, self.raw[42..44], 0, .little);
         std.mem.writeInt(u32, self.raw[44..48], header.coverage, .little);
         for (header.revisions, 0..) |revision, index| std.mem.writeInt(u64, self.raw[48 + index * 8 ..][0..8], revision, .little);
@@ -576,6 +587,13 @@ pub const Workspace = struct {
         return self.raw[0..self.cursor];
     }
 
+    /// Marks the frame just finished trailing (`Header.trailing`): its light was found stale only
+    /// once it was made.
+    pub fn markTrailing(self: *Workspace) void {
+        assert(!self.reserved and self.written == 2 * self.sections);
+        self.raw[41] |= flag_trailing;
+    }
+
     /// The returned view borrows the immutable frame until its owner reuses it.
     pub fn decode(self: *Workspace, raw: []const u8) !View {
         const prefix = try Prefix.read(raw);
@@ -590,7 +608,8 @@ pub const Workspace = struct {
             .rules = prefix.rules,
             .minimum = prefix.minimum,
             .count = count,
-            .skylight = raw[41] != 0,
+            .skylight = raw[41] & flag_skylight != 0,
+            .trailing = prefix.trailing,
             .coverage = coverage,
             .revisions = undefined,
             .biomes = undefined,

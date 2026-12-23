@@ -487,8 +487,9 @@ pub const Lighting = struct {
         /// taken, and these of the four columns beside it, west, east, north and south, both
         /// layers together. Their light can be read with `storedLight` until the callback returns.
         /// Answers whether they were taken: if not, the column is offered again next tick with
-        /// what changed meanwhile, and no column after it is offered before.
-        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32, [4]u32) bool,
+        /// what changed meanwhile, and no column after it is offered before. Whole, the column's
+        /// light was asked for (`lightComing`), and all of it is to be sent to whoever is owed it.
+        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32, [4]u32, bool) bool,
         /// No patch could follow an edit of this column: the light of the nine around it is
         /// gone from memory, and whoever was sent them is owed it from the frames made for
         /// their blocks as they are now.
@@ -560,6 +561,8 @@ pub const Lighting = struct {
     kept_frames: metrics.Counter,
     /// Frames made from light handed from memory, no tile solved for them.
     handed_frames: metrics.Counter,
+    /// Of them, those kept with their light trailing.
+    trailing_frames: metrics.Counter,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
@@ -586,6 +589,7 @@ pub const Lighting = struct {
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
             .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
             .handed_frames = try deps.metrics.counter(.{ .name = "lighting.handed.kept", .description = "Frames made from light handed from memory" }),
+            .trailing_frames = try deps.metrics.counter(.{ .name = "lighting.handed.trailing", .description = "Frames made from light handed from memory that an edit near changed since, kept with their light trailing" }),
         };
         self.rules = rulesHash(registry, self.terrain_properties);
         self.tiles = try Workspace.init(allocator, client, registry);
@@ -796,7 +800,7 @@ pub const Lighting = struct {
             if (!snapshot.clean) return false;
             const length = snapshot.length orelse return false;
             const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
-            if (prefix.minimum != minimum or prefix.count != count or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;
+            if (prefix.trailing or prefix.minimum != minimum or prefix.count != count or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;
         }
         return true;
     }
@@ -881,9 +885,9 @@ pub const Lighting = struct {
         var light: memory_light.Sections = .{};
         var let_go = false;
         const handed = while (memory.nextHanded(&light)) |next| {
-            if (!next.stale) break next;
-            // An edit near it changed its light since: the frame would not be kept, so its blocks
-            // are not copied for it.
+            if (!next.stale or next.trails) break next;
+            // An edit near it changed its light since, and the column is gone: the frame would not
+            // be kept, so its blocks are not copied for it.
             _ = memory.releaseHanded(next.stamp);
             let_go = true;
         } else return if (let_go) .dropped else .none;
@@ -929,8 +933,9 @@ pub const Lighting = struct {
                     var inputs = try self.frameDependencies(workspace);
                     if (!inputs.clean) continue;
                     const previous = self.lastView(bytes);
-                    // The frame kept for these very blocks is the frame they make: it stays as kept.
-                    if (previous) |*view| if (std.mem.eql(u64, &view.header.revisions, &inputs.revisions) and self.validFrame(view, region)) {
+                    // The frame kept for these very blocks is the frame they make: it stays as kept,
+                    // unless its light trails them.
+                    if (previous) |*view| if (!view.header.trailing and std.mem.eql(u64, &view.header.revisions, &inputs.revisions) and self.validFrame(view, region)) {
                         kept += 1;
                         continue;
                     };
@@ -960,10 +965,16 @@ pub const Lighting = struct {
                 const previous = self.lastView((try self.readLast(&.{column}, workspace.pending orelse workspace.region.?))[0]);
                 assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &handed.light, if (previous) |*view| view else null));
                 const frame = try self.tile_workspace.finish();
-                // Its blocks are read, so an edit that changed its light since is known.
-                const kept = memory.releaseHanded(handed.handed.stamp) and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
+                // Its blocks are read, so an edit that changed its light since is known. The frame of
+                // a column still in memory is kept with its light trailing, as its blocks are
+                // current: the column is not held back from players by an edit beside it each tick.
+                // Memory marked the column to be made again as the edit was heard.
+                const released = memory.releaseHanded(handed.handed.stamp);
+                if (released == .trailing) self.tile_workspace.markTrailing();
+                const kept = released != .stale and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
                 if (kept) {
                     self.handed_frames.add(1);
+                    if (released == .trailing) self.trailing_frames.add(1);
                     _ = self.tiles_kept.fetchAdd(1, .release);
                 }
                 return .{ .handed = .{ .column = column, .kept = kept } };
@@ -1341,6 +1352,14 @@ pub const Lighting = struct {
         return memory.askFrame(.{ .world = world, .x = x, .z = z }) == .coming;
     }
 
+    /// Terrain thread. A column was sent from a trailing frame, whose holders are owed its light.
+    /// Answers whether it comes whole through the sink from light in memory, as the next tick ends,
+    /// or is to be sent from a frame its tile keeps.
+    pub fn lightComing(self: *Lighting, world: u32, x: i32, z: i32) bool {
+        const memory = self.memory orelse return false;
+        return memory.askLight(.{ .world = world, .x = x, .z = z }) == .coming;
+    }
+
     /// Terrain thread. Whether a column's frame is on its way from light in memory.
     pub fn frameAwaited(self: *Lighting, world: u32, x: i32, z: i32) bool {
         const memory = self.memory orelse return false;
@@ -1625,6 +1644,8 @@ pub const Receipt = struct {
         selection: u32,
         selected: [2]u32,
         nonzero: [2]u32,
+        /// Sent from a trailing frame: its holders are owed the light.
+        trailing: bool = false,
     };
 
     revision: u64 = 0,
@@ -1693,12 +1714,16 @@ pub const Receipts = struct {
             assert(@as(usize, header.count) + 2 == data.count);
             assert(header.coverage == (@as(u32, 1) << @intCast(header.count)) - 1);
         }
+        const trailing = data.source == .stored and data.source.stored.header.trailing;
         return .{
             .owner = self,
+            // Light that trails the blocks its revisions name is not theirs, so none of it is held
+            // as theirs.
             .version = switch (data.source) {
-                .stored => |view| view.header.revision(),
+                .stored => |view| if (trailing) null else view.header.revision(),
                 .computed, .patched => null,
             },
+            .trailing = trailing,
             .count = @intCast(data.count),
             .selection = data.selection orelse (@as(u32, 1) << @intCast(data.count)) - 1,
             .selected = data.selected(),

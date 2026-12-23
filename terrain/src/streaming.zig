@@ -332,8 +332,15 @@ pub const Streaming = struct {
     const LightDelta = struct {
         world: u32,
         at: Position,
-        /// Light sections the patch changed, by layer.
+        /// Light sections the delta holds, by layer: those the patch changed, or all of them whole.
         sections: [2]u32,
+        /// Light sections the patch changed, by layer, none if it is only the column's light asked
+        /// whole.
+        changed: [2]u32,
+        /// All the column's light, asked for those sent it from a trailing frame, who are owed it.
+        whole: bool,
+        /// The tick whose end patched it, counted as `Published.ticks` counts ticks.
+        tick: u64,
         /// Changed sections that hold a buffer in the mail. The rest are one level.
         dense: [2]u32,
         /// The level of a uniform section, or the index of its buffer in the mail.
@@ -345,7 +352,8 @@ pub const Streaming = struct {
     /// Patched light on its way from the simulation thread to the players who hold the
     /// columns. The simulation thread copies the changed sections in when it patches.
     /// The streaming thread sends them in the order they were patched, since a later
-    /// patch of a section replaces what an earlier one put there.
+    /// patch of a section replaces what an earlier one put there. A holder sent all the column's
+    /// light from a frame since a patch was made holds newer light, and is not sent that patch.
     const LightMail = struct {
         deltas: []LightDelta,
         count: usize = 0,
@@ -404,7 +412,15 @@ pub const Streaming = struct {
 
         /// Copies the changed sections of one column in. False without room.
         fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const memory_light.Sections, feeds: Feeds) bool {
+            return self.put(world, at, sections, sections, false, 0, light, feeds);
+        }
+
+        /// Copies these sections of one column in, of which a patch changed `changed`, all of them
+        /// if whole. False without room.
+        fn put(self: *LightMail, world: u32, at: Position, sections: [2]u32, changed: [2]u32, whole: bool, tick: u64, light: *const memory_light.Sections, feeds: Feeds) bool {
             assert(sections[0] | sections[1] != 0);
+            assert(changed[0] & ~sections[0] == 0 and changed[1] & ~sections[1] == 0);
+            assert(whole or std.mem.eql(u32, &sections, &changed));
             if (self.count == self.deltas.len) return false;
             var needed: usize = 0;
             for (0..2) |layer| {
@@ -413,7 +429,7 @@ pub const Streaming = struct {
             }
             if (self.bytes.len - self.used < needed) return false;
             const delta = &self.deltas[self.count];
-            delta.* = .{ .world = world, .at = at, .sections = sections, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
+            delta.* = .{ .world = world, .at = at, .sections = sections, .changed = changed, .whole = whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
             for (0..2) |layer| {
                 var bits = sections[layer];
                 while (bits != 0) : (bits &= bits - 1) {
@@ -834,6 +850,9 @@ pub const Streaming = struct {
     /// The ticks seen as each column was last delivered, which tells whether the tick's view of
     /// what players hold had it: see `deliveredBy`.
     delivered_at: []u64,
+    /// The ticks seen as each column was last sent its light whole from a frame, whose light is
+    /// that of every tick seen: a patch of one of them is older than what the client holds.
+    light_since: []u64,
     painted: []u32,
     biome_disclosed: []u32,
     light_receipts: lighting.Receipts,
@@ -880,6 +899,8 @@ pub const Streaming = struct {
         new_columns: metrics.Counter = .{},
         replacements: metrics.Counter = .{},
         biome_only_replacements: metrics.Counter = .{},
+        /// Columns sent from a frame whose light trails its blocks, whose light the client is then owed.
+        trailing: metrics.Counter = .{},
         reused: metrics.Counter = .{},
         new_sections: metrics.Counter = .{},
         repeated_sections: metrics.Counter = .{},
@@ -1050,6 +1071,8 @@ pub const Streaming = struct {
         @memset(near_revisions, 0);
         const delivered_at = try allocator.alloc(u64, occluded.len);
         @memset(delivered_at, 0);
+        const light_since = try allocator.alloc(u64, occluded.len);
+        @memset(light_since, 0);
         const biome_disclosed = try allocator.alloc(u32, occluded.len);
         @memset(biome_disclosed, 0);
         const light_receipts = try lighting.Receipts.init(allocator, occluded.len, deps.lighting.rules);
@@ -1097,6 +1120,7 @@ pub const Streaming = struct {
             .truth_frame = .{ .header = undefined },
             .near_revisions = near_revisions,
             .delivered_at = delivered_at,
+            .light_since = light_since,
             .painted = try allocator.dupe(u32, stale),
             .biome_disclosed = biome_disclosed,
             .light_receipts = light_receipts,
@@ -1145,6 +1169,7 @@ pub const Streaming = struct {
                 .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
                 .replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.replacements", .description = "Column replacements delivered to a recipient" }),
                 .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
+                .trailing = try deps.metrics.counter(.{ .name = "streaming.delivery.trailing", .description = "Columns sent from frames whose light trails their blocks" }),
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
                 .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
@@ -1563,8 +1588,9 @@ pub const Streaming = struct {
     const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority, flood: bool = false };
 
     /// A read of the flood that learned nothing: the flood by the count of those started, the tile
-    /// it named, and the tiles kept and generation's completions before it read.
-    const Stall = struct { started: u64, world: u32, at: Position, kept: u64, generated: u64 };
+    /// it named and the column it waits on, and the tiles kept and generation's completions before
+    /// it read.
+    const Stall = struct { started: u64, world: u32, at: Position, column: Position, kept: u64, generated: u64 };
 
     /// The columns whose light prefix the flood's last read turned down: the flood by the count of
     /// those started, and the tiles kept before it read. A prefix is turned down for want of a frame
@@ -1593,15 +1619,15 @@ pub const Streaming = struct {
 
     /// Whether the stalled flood still waits, skipping its reads. It reads again once its blocks
     /// change, which outdates it, a frame is kept anywhere, a section it found not ready finishes
-    /// generating, or the producer lets its tile go: every way a column of its batch becomes
-    /// readable. A section of its batch can finish generating long before the tile it named is
-    /// kept, as that tile waits for its whole window and a solve, and forever while edits keep it
-    /// dirty.
+    /// generating, or the producer lets its tile go, or memory its column: every way a column of
+    /// its batch becomes readable. A section of its batch can finish generating long before the
+    /// tile it named is kept, as that tile waits for its whole window and a solve, and forever
+    /// while edits keep it dirty.
     pub fn floodWaits(self: *Streaming) bool {
         const stalled = self.flood_stalled orelse return false;
         return self.geometry.active != null and self.geometry.started == stalled.started and !self.geometry.outdated and
             self.deps.lighting.tiles_kept.load(.acquire) == stalled.kept and self.chunk_client.chunks.generation.version() == stalled.generated and
-            self.holdsTile(stalled.world, stalled.at);
+            (self.holdsTile(stalled.world, stalled.at) or self.deps.lighting.frameAwaited(stalled.world, stalled.column.x, stalled.column.z));
     }
 
     /// Whether the producer still holds a tile: waiting for the flood, in hand, or its frames to
@@ -2467,8 +2493,16 @@ pub const Streaming = struct {
                 self.truthful[slot] = item.truth;
                 self.touch(handle.index);
                 self.delivered_at[slot] = self.ticks_seen;
+                // A new column is sent all its light, from a frame of the blocks of every tick seen.
+                if (!was_sent) self.light_since[slot] = self.ticks_seen;
                 self.clearRefresh(handle.index, item.at);
                 self.markSent(handle.index, item.at, true);
+                // Its light trails its blocks: the client is owed the light of them.
+                if (light_updates[item_index].trailing) {
+                    const owed = self.sentIndex(handle.index, item.at);
+                    self.light_pending.mark(.{ .word = owed.word, .mask = owed.mask });
+                    self.deliveries.trailing.add(1);
+                }
                 const stream = &self.streams[handle.index];
                 stream.delivered += @intFromBool(!was_sent);
                 self.publication_players.insert(handle.index);
@@ -2684,21 +2718,24 @@ pub const Streaming = struct {
     /// Simulation thread, from the lighting service. Patches changed these sections of a
     /// column, which are copied into the mail as they are now for the players near it.
     /// Without room they wait for the next tick, with what changes meanwhile: light lags, as
-    /// vanilla's does, and is never solved again for want of room.
-    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32, beside: [4]u32) bool {
+    /// vanilla's does, and is never solved again for want of room. Whole, all of the column's
+    /// light is copied, for those sent it from a trailing frame.
+    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32, beside: [4]u32, whole: bool) bool {
         const self: *Streaming = @ptrCast(@alignCast(raw));
         var light: memory_light.Sections = undefined;
         const at: Position = .{ .x = x, .z = z };
+        const dimension = if (self.deps.worlds.get(world)) |found| found.dimension else null;
         // The sections are copied only when somebody is near enough to be sent them.
-        const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
-        const feeds: Feeds = if (near) feeds: {
-            const dimension = (self.deps.worlds.get(world) orelse break :feeds .{}).dimension;
+        const near = dimension != null and self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
+        const all: u32 = if (dimension) |value| (@as(u32, 1) << @intCast(value.sectionCount() + 2)) - 1 else 0;
+        const carried: [2]u32 = if (whole) .{ all, all } else sections;
+        const feeds: Feeds = if (near and sections[0] | sections[1] != 0) feeds: {
             var stored: [4]memory_light.Sections = undefined;
             var neighbours: [4]?*const memory_light.Sections = undefined;
             for (&stored, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
                 neighbour.* = if (self.deps.lighting.storedLight(world, at.x + offset[0], at.z + offset[1], held)) held else null;
             }
-            break :feeds .of(sections, beside, dimension.sectionCount() + 2, &light, neighbours);
+            break :feeds .of(sections, beside, dimension.?.sectionCount() + 2, &light, neighbours);
         } else .{};
         const published = self.published;
         published.mutex.lockUncancelable(self.native_io);
@@ -2707,7 +2744,8 @@ pub const Streaming = struct {
             published.light_mail.lose(world, at);
             return true;
         }
-        if (!published.light_mail.add(world, at, sections, &light, feeds)) {
+        // It is the light of the tick ending, counted as the ticks it ends are.
+        if (!published.light_mail.put(world, at, carried, sections, whole, published.ticks + 1, &light, feeds)) {
             // An empty mail has room for any column, so no column waits forever.
             assert(published.light_mail.count != 0);
             self.light_edit_counts.waited.add(1);
@@ -2798,10 +2836,27 @@ pub const Streaming = struct {
                 }
             }
             // Each holder is owed an update until a packet for it is admitted. One that
-            // already waited on an older change needs more than these sections.
+            // already waited on an older change needs more than these sections, unless the delta
+            // is the column's whole light, asked for those owed it.
             var holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
             while (holders.next()) |index| {
-                if (!self.owesLight(index, at, delta.sections, &delta.feeds)) {
+                // One sent the column's light from a frame since holds light newer than this.
+                if (delta.tick <= self.light_since[self.columnIndex(index, at)]) {
+                    self.light_fresh[index] = false;
+                    continue;
+                }
+                if (delta.whole) {
+                    const slot = self.sentIndex(index, at);
+                    if (self.light_pending.bits[slot.word] & slot.mask != 0) {
+                        self.light_fresh[index] = true;
+                        continue;
+                    }
+                }
+                if (delta.changed[0] | delta.changed[1] == 0) {
+                    self.light_fresh[index] = false;
+                    continue;
+                }
+                if (!self.owesLight(index, at, delta.changed, &delta.feeds)) {
                     self.light_fresh[index] = false;
                     self.light_edit_counts.relit_by_client.add(1);
                     continue;
@@ -3065,6 +3120,12 @@ pub const Streaming = struct {
                 self.missed(index, view.world, at);
                 continue;
             };
+            // Its light trails its blocks: it comes whole from memory as a tick ends, or else from a
+            // frame its tile keeps, solved again.
+            if (kept.header.trailing) {
+                if (!self.deps.lighting.lightComing(view.world, at.x, at.z)) self.missed(index, view.world, at);
+                continue;
+            }
             self.light_edit_counts.framed.add(1);
             var light = lighting.Lighting.frameData(kept);
             assert(light.count == light_count);
@@ -3091,6 +3152,8 @@ pub const Streaming = struct {
                 const other = self.sentIndex(handle.index, plan.at);
                 self.light_pending.bits[other.word] &= ~other.mask;
                 self.light_receipts.apply(self.columnIndex(handle.index, plan.at), plan.light);
+                // Every section it sees came from a frame of the blocks of every tick seen.
+                self.light_since[self.columnIndex(handle.index, plan.at)] = self.ticks_seen;
             }
             progressed = progressed or count != 0;
         }
@@ -4090,12 +4153,16 @@ pub const Streaming = struct {
                 const generated = self.chunk_client.chunks.generation.version();
                 const turned_away = self.chunk_client.turnedAway();
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
-                if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
+                // Its tile is named, and memory asked for its frame too: an edit near it each tick
+                // leaves the tile dirty, and a column memory holds the light of gets its frame from that.
+                if (learned.waiting) |column| {
+                    self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
+                    _ = self.deps.lighting.frameComing(column.world, column.x, column.z);
+                }
                 if (!learned.any) {
                     self.pending = true;
-                    if (learned.waiting != null) {
-                        const tile = self.flood_waiting.?;
-                        self.flood_stalled = .{ .started = self.geometry.started, .world = tile.world, .at = tile.at, .kept = kept, .generated = generated };
+                    if (learned.waiting) |column| {
+                        self.flood_stalled = .{ .started = self.geometry.started, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .column = .{ .x = column.x, .z = column.z }, .kept = kept, .generated = generated };
                         // The producer has its tile to take: the pass that named it is not idle,
                         // and the next takes it rather than wait for the tick's end.
                         self.changed.set(self.io);

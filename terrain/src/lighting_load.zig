@@ -770,17 +770,106 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     try std.testing.expect(before[0] != after[0]);
 }
 
-test "a player joining where a block changes every tick gets its view from one terrain pass a tick" {
+const join_radius = 2;
+
+/// What the joining player's client holds of the light of its view, as the packets it is sent set
+/// it: a chunk packet's light, then light updates. A client relights what block changes reach
+/// itself, which this does not, so it holds only where no block change came after the column.
+const JoinClient = struct {
+    const side = 2 * join_radius + 1;
+    light: [side * side]ClientLight = undefined,
+    held: [side * side]bool = @splat(false),
+    inflated: []u8,
+    history: [std.compress.flate.max_window_len]u8 = undefined,
+    chunk_id: i32,
+    light_id: i32,
+    sections: usize,
+
+    fn slot(x: i32, z: i32) ?usize {
+        if (@abs(x) > join_radius or @abs(z) > join_radius) return null;
+        return @as(usize, @intCast(z + join_radius)) * side + @as(usize, @intCast(x + join_radius));
+    }
+
+    fn took(self: *JoinClient, packet: sessions.Service.Taken) !void {
+        var recipients = packet.recipients.iterator();
+        const ours = while (recipients.next()) |handle| {
+            if (handle.index == 1) break true;
+        } else false;
+        if (!ours) return;
+        const header = try wire.play.toClient.readHeader(try self.body(packet));
+        var reader = std.Io.Reader.fixed(header.body);
+        if (header.id == self.light_id) {
+            const x: i32 = @bitCast(try reader.takeLeb128(u32));
+            const z: i32 = @bitCast(try reader.takeLeb128(u32));
+            const at = slot(x, z) orelse return;
+            try std.testing.expect(self.held[at]);
+            try self.light[at].apply(header.body[reader.seek..], self.sections);
+            return;
+        }
+        if (header.id != self.chunk_id) return;
+        const x = try reader.takeInt(i32, .big);
+        const z = try reader.takeInt(i32, .big);
+        for (0..try reader.takeLeb128(u32)) |_| {
+            _ = try reader.takeLeb128(u32);
+            _ = try reader.take(8 * @as(usize, try reader.takeLeb128(u32)));
+        }
+        _ = try reader.take(try reader.takeLeb128(u32));
+        // The scene has no block entities.
+        try std.testing.expectEqual(@as(u32, 0), try reader.takeLeb128(u32));
+        const at = slot(x, z) orelse return;
+        // A client that holds nothing reads the sky over the sections it is not sent as open.
+        if (!self.held[at]) for (0..self.sections) |section| {
+            @memset(&self.light[at].layers[0][section], 0);
+            @memset(&self.light[at].layers[1][section], 0xff);
+        };
+        self.held[at] = true;
+        try self.light[at].apply(header.body[reader.seek..], self.sections);
+    }
+
+    fn body(self: *JoinClient, packet: sessions.Service.Taken) ![]const u8 {
+        if (packet.meta.decoded == 0) return packet.bytes;
+        var input: std.Io.Reader = .fixed(packet.bytes);
+        var inflate: std.compress.flate.Decompress = .init(&input, .zlib, &self.history);
+        const bytes = self.inflated[0..packet.meta.decoded];
+        try inflate.reader.readSliceAll(bytes);
+        return bytes;
+    }
+};
+
+const JoinOptions = struct {
+    /// Ticks between two passes of the terrain thread once the block changes.
+    period: u32,
+    /// Where the block changes: over the players' heads in the column they stand in, or two
+    /// columns east, past the column beside theirs.
+    place: enum { under, beside } = .under,
+    /// Whether the block changes at all.
+    edits: bool = true,
+    /// The block stops changing once the joining player was sent a column whose light trails its
+    /// blocks, and what its client then holds is held to light solved fresh.
+    quiet: bool = false,
+    /// The block starts changing before the first player was sent the light of its columns, so the
+    /// patches of the edits queue behind those of the light still coming in.
+    cold: bool = false,
+};
+
+/// The ticks the joining player's view took, the passes that sent some of it, and the columns
+/// sent it from frames whose light trails their blocks.
+const Joined = struct { ticks: u32, batches: u32, trailing: u64 };
+
+/// A player stands where a block changes every tick and a second joins there.
+fn joinWhereEdited(options: JoinOptions) !Joined {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
     defer deterministic.deinit();
     const io = deterministic.io();
-    const radius = 2;
+    const radius = join_radius;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "edited-every-tick", .io_mode = .standard });
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "edited-every-tick-{d}-{t}-{}-{}-{}", .{ options.period, options.place, options.edits, options.quiet, options.cold });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = resources });
@@ -795,7 +884,7 @@ test "a player joining where a block changes every tick gets its view from one t
         service.deinit();
     }
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
-    // The first player stands where the block changes. The second joins there once it changes
+    // The first player stands under the block or beside it. The second joins there once it changes
     // every tick.
     const standing: Players.Player = .{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8, .y = 70, .z = 8 }, .protocol = catalog.values[0].number };
     var player_records: [2]Players.Player = .{ standing, .{} };
@@ -819,6 +908,11 @@ test "a player joining where a block changes every tick gets its view from one t
     var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
     background.start();
     defer background.stop();
+    var client: JoinClient = .{ .inflated = try allocator.alloc(u8, sessions.packet_bytes_max), .chunk_id = undefined, .light_id = undefined, .sections = dimension.sectionCount() + 2 };
+    inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
+        client.chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
+        client.light_id = Version.Protocol.play.toClient.packetId(.light_update);
+    };
     const Run = struct {
         server: *sessions.Service,
         domains: *Domains,
@@ -827,21 +921,25 @@ test "a player joining where a block changes every tick gets its view from one t
         sync: *BlockSynchronization,
         terrain: *chunks.Chunks,
         background: *Terrain,
+        client: *JoinClient,
         space: storage.Space,
         world: u32,
+        period: u32,
         editing: bool = false,
         ticks: u32 = 0,
+        /// Where the block changes.
+        x: i32,
 
         /// A tick in a tick's order: the block put or taken away and written, light patched and
-        /// handed, then committed. Then one pass of the terrain thread, all a thread busy with many
-        /// players gets between two ticks.
+        /// handed, then committed. Then, once a period, one pass of the terrain thread, all a thread
+        /// busy with many players gets between two ticks.
         fn step(self: *@This(), io_: std.Io) !void {
             self.server.beginTick();
             self.domains.tick();
             try self.memory.tick();
             if (self.editing) {
                 const state: u16 = if (self.ticks % 2 == 0) @intCast(game_data.registry.block_stone_default_state) else 0;
-                try self.memory.set(self.world, &.{.{ .position = .{ .x = 8, .y = 72, .z = 8 }, .state = state }}, .{});
+                try self.memory.set(self.world, &.{.{ .position = .{ .x = self.x, .y = 72, .z = 8 }, .state = state }}, .{});
                 try self.memory.write();
             }
             self.ticks += 1;
@@ -849,11 +947,15 @@ test "a player joining where a block changes every tick gets its view from one t
             self.sync.endTick(true);
             self.server.endTick(true);
             try self.terrain.checkpoint(self.space);
+            if (self.ticks % self.period != 0) return;
             try self.background.poll();
             while (try self.terrain.generation.processOne(io_)) {}
             try self.terrain.poll();
             var output = self.server.outputBatch();
-            while (output.next()) |taken| self.streams.clientsTook(taken);
+            while (output.next()) |taken| {
+                self.streams.clientsTook(taken);
+                try self.client.took(taken);
+            }
         }
 
         fn viewed(self: *const @This(), index: usize) bool {
@@ -861,26 +963,111 @@ test "a player joining where a block changes every tick gets its view from one t
             return stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
         }
     };
-    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .space = chunk_space, .world = world };
-    // The block's column is in memory, where the tick changes it, and the first player has its view.
-    for (0..256) |_| {
-        const edited = domains.simulation.find(.{ .world = world, .x = 0, .z = 0 });
-        if (run.viewed(0) and edited != @import("domains").domains.none and loaded.thereRow(edited)) break;
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
+        .under => 8,
+        .beside => 40,
+    } };
+    // The block's column is in memory, where the tick changes it, the first player has its view, and
+    // unless cold, all the light the tick holds was sent.
+    for (0..2048) |_| {
+        const edited = domains.simulation.find(.{ .world = world, .x = @divFloor(run.x, 16), .z = 0 });
+        if (run.viewed(0) and edited != @import("domains").domains.none and loaded.thereRow(edited) and (options.cold or (streaming.lightSettled() and !streaming.pending))) break;
         try run.step(io);
     } else return error.NeverReady;
-    run.editing = true;
+    run.editing = options.edits;
+    run.period = options.period;
     for (0..64) |_| try run.step(io);
     // The second player asks for the columns around the block, whose handed light each tick's edit
-    // leaves stale by the next.
+    // leaves stale by the next pass.
     player_records[1] = standing;
     player_records[1].handle = .{ .index = 1, .generation = 1 };
     player_records[1].uuid = 2;
     try players.rebuildIndexes();
-    // Its view takes 6 ticks with no edit, 16 with this one, its columns' asks each waiting a tick
-    // for their light. It never came while a pass made one frame of handed light, the oldest, which
-    // the edit left stale. Stale light let go unread, it took 28.
-    for (0..32) |_| {
+    const joined = run.ticks;
+    const trailing_before = streaming.deliveries.trailing.value();
+    var batches: u32 = 0;
+    for (0..1024) |_| {
         if (run.viewed(1)) break;
+        const cursor = streaming.streams[1].cursor;
         try run.step(io);
+        batches += @intFromBool(streaming.streams[1].cursor != cursor);
+        if (options.quiet and streaming.deliveries.trailing.value() != trailing_before) run.editing = false;
     } else return error.NeverViewed;
+    const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .trailing = streaming.deliveries.trailing.value() - trailing_before };
+    if (!options.quiet) return result;
+    // It was sent light that trails its blocks, and is owed the light of them.
+    try std.testing.expect(streaming.deliveries.trailing.value() != trailing_before);
+    run.editing = false;
+    run.period = 1;
+    var settled = false;
+    for (0..256) |_| {
+        try run.step(io);
+        settled = !streaming.pending and streaming.lightSettled();
+        if (settled) break;
+    }
+    try std.testing.expect(settled);
+    const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
+    const truth = try allocator.create(ClientLight);
+    for (0..JoinClient.side * JoinClient.side) |index| {
+        const x = @as(i32, @intCast(index % JoinClient.side)) - radius;
+        const z = @as(i32, @intCast(index / JoinClient.side)) - radius;
+        try std.testing.expect(client.held[index]);
+        try solveColumn(reference, terrain, io, world, x, z, dimension, truth);
+        // Light section i lies over world section i - 1. One hidden from the player the client holds
+        // as air lit 0, which nothing shows it.
+        const hidden = streaming.occludedMask(1, .{ .x = x, .z = z }) << 1;
+        for (0..2) |layer| for (0..client.sections) |section| {
+            if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
+            if (std.mem.eql(u8, &truth.layers[layer][section], &client.light[index].layers[layer][section])) continue;
+            std.debug.print("stale light period={d} place={t} column={d},{d} layer={d} section={d}\n", .{ options.period, options.place, x, z, layer, section });
+            return error.StaleClientLight;
+        };
+    }
+    return result;
+}
+
+/// The second player's view as long as it takes with nothing changing, a terrain pass each period.
+fn joinUnedited(period: u32) !Joined {
+    const joined = try joinWhereEdited(.{ .period = period, .edits = false });
+    try std.testing.expectEqual(@as(u64, 0), joined.trailing);
+    return joined;
+}
+
+test "a player joining where a block changes every tick gets its view from one terrain pass a tick, every other or every third" {
+    for ([_]u32{ 1, 2, 3 }) |period| {
+        const unedited = try joinUnedited(period);
+        const edited = try joinWhereEdited(.{ .period = period });
+        // The view goes out in the batches it goes in unedited, a pass each, and each batch waits
+        // longer. Each holds columns around the block, whose frames each tick's edit leaves stale:
+        // such a column asks memory, which hands its light as the tick ends, and the next pass
+        // makes its frame and sends it, the light trailing if an edit since left it stale. That is
+        // one pass for the first batch. What the players see is worked out from the section their
+        // heads are in, which holds the block, so each edit has it worked out again, two passes,
+        // which each later batch waits for as well as for light. Before trailing light, with a
+        // pass less often than a tick, the column the player stands in was never sent.
+        try std.testing.expect(edited.ticks <= unedited.ticks + period * (1 + 3 * (unedited.batches - 1)));
+        if (period > 1) try std.testing.expect(edited.trailing != 0);
+    }
+}
+
+test "a player joining beside a block that changes every tick gets each batch of its view a pass later at most" {
+    for ([_]u32{ 1, 2, 3 }) |period| {
+        const unedited = try joinUnedited(period);
+        const edited = try joinWhereEdited(.{ .period = period, .place = .beside });
+        // Two columns east of the players, the block is not in the section their view is worked
+        // out from, and the first batch, the column the player stands in, is not around it. Each
+        // later batch waits a pass for light at most.
+        try std.testing.expect(edited.ticks <= unedited.ticks + period * (unedited.batches - 1));
+        if (period > 1) try std.testing.expect(edited.trailing != 0);
+    }
+}
+
+test "a player sent light that trails its blocks holds the light of them once the block is quiet" {
+    for ([_]u32{ 2, 3 }) |period| {
+        // Cold, the second player is sent columns while patches older than their frames still
+        // queue, and is not sent those.
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .cold = true });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .beside });
+    }
 }
