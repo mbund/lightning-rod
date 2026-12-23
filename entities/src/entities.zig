@@ -618,19 +618,14 @@ pub const Entities = struct {
 
     /// Why the server should stop after this tick, if a bound is nearly reached: past it, vanilla
     /// would crash, so stopping now checkpoints what the next tick might not finish. Read as the
-    /// tick ends, so what this tick took counts and the next begins with each bound's room.
+    /// tick ends, so what this tick took counts and the next begins with each bound's room. Memory
+    /// holds nothing back: the tick that finds the pool empty fails with `MemoryExhausted`, is not
+    /// committed, and the server stops at the tick before it.
     pub fn stopReason(self: *const Entities) ?anyerror {
         const capacity = self.directory.capacity();
         if (capacity - self.directory.count() < @min(capacity / 2, @max(64, capacity / 256))) return error.EntitiesFull;
-        if (self.pool.freeCount() < self.reservePages()) return error.MemoryExhausted;
         if (self.directory.high() - self.directory.free_count + entity_ids_after > std.math.maxInt(i32)) return error.NetworkIdsExhausted;
         return null;
-    }
-
-    /// Pages kept free as a tick ends: room for the next to add entities in. Less than this, and
-    /// the server stops after the tick rather than fail during the next.
-    pub fn reservePages(self: *const Entities) usize {
-        return @min(self.pool.pageCount() / 4, @max(8, self.pool.pageCount() / 32));
     }
 
     /// Where nothing holds records, as at the start of a tick: tables are maintained.
@@ -746,17 +741,6 @@ pub const EntityTicks = struct {
         try self.deps.entities.tickAll();
     }
 };
-
-test "memory near full as a tick ends stops the server cleanly before the next" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const held = try Entities.forTests(arena.allocator(), std.testing.io, 64 * pool.page_bytes);
-    try held.settle();
-    try std.testing.expectEqual(@as(?anyerror, null), held.stopReason());
-    // The tick's entities come until what is left is less than the next tick's room, read as it ends.
-    while (held.pool.freeCount() >= held.reservePages()) _ = try held.pool.take();
-    try std.testing.expectEqual(@as(?anyerror, error.MemoryExhausted), held.stopReason());
-}
 
 test "an entity placed that finds no room in the order is neither placed nor in it, and leaves memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

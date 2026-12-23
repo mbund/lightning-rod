@@ -224,14 +224,9 @@ pub const Tape = struct {
         return agreed;
     }
 
-    /// The rows the stop left, from the store it closed, opened again: none for a stop before the
-    /// first tick, as a server with less than a tick's room makes.
+    /// The rows the stop left, from the store it closed, opened again.
     pub fn keepStopped(self: *Tape, store: *storage.Store, resources: *records.Resources) !void {
         assert(self.stopped == null);
-        if (self.rows.items.len == 0) {
-            self.stopped = try self.allocator.alloc(?u64, 0);
-            return;
-        }
         self.stopped = try self.allocator.dupe(?u64, try self.rowsHeld(store, resources, self.rows.items.len));
     }
 
