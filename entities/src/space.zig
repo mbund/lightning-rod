@@ -369,6 +369,8 @@ pub const Space = struct {
     columns_made: u64 = 0,
     /// What each lookup found, one list for each lookup asked from inside another's visit.
     found: [max_depth]Array(Entry),
+    /// The order a column's finds go in, one key each: see `sortFound`.
+    sort_keys: Array(u128),
     /// Since the log was last taken: each entity placed, moved or removed, by slot, while
     /// the log is kept. Whoever needs to know what changed takes it once a tick.
     log: Array(Change),
@@ -429,8 +431,10 @@ pub const Space = struct {
             .celled = try .init(allocator, pool),
             .emptied = try .init(allocator, pool),
             .found = undefined,
+            .sort_keys = undefined,
         };
         for (&self.found) |*list| list.* = try .init(allocator, pool);
+        self.sort_keys = try .init(allocator, pool);
         return self;
     }
 
@@ -1680,7 +1684,7 @@ pub const Space = struct {
                             at = block.next;
                         }
                     }
-                    sortFound(found, start, found_count);
+                    try self.sortFound(found, start, found_count);
                 }
             }
         }
@@ -1729,25 +1733,55 @@ pub const Space = struct {
         return total;
     }
 
-    /// A column's finds in order: in place where they share a page, as most do.
-    fn sortFound(found: *Array(Entry), start: usize, end: usize) void {
-        // Most finds in a column are none or a few: those are in order already, or put in order
-        // in place. Entries never tie, so every sort gives the same order.
-        if (end - start < 2) return;
-        if (found.run(start, end)) |values| {
-            if (values.len <= 16) return std.sort.insertion(Entry, values, {}, lessThan);
-            return std.sort.pdq(Entry, values, {}, lessThan);
+    /// A column's finds in the order `before` gives. Entries never tie, so every sort gives the same
+    /// order. Most finds in a column are none or a few, put in order in place. More are ordered by
+    /// a key each, its order (`before`) above its place, and then moved once each to where its key
+    /// went: a crowd costs a sort of integers and a move of each entry, not a sort of entries.
+    fn sortFound(self: *Space, found: *Array(Entry), start: usize, end: usize) !void {
+        const total = end - start;
+        if (total < 2) return;
+        if (total <= 16) if (found.run(start, end)) |values| return std.sort.insertion(Entry, values, {}, lessThan);
+        // The place takes 32 bits, the time it entered its section 64, and its section's order 20.
+        assert(total <= std.math.maxInt(u32));
+        try self.sort_keys.ensure(total);
+        for (0..total) |place| {
+            const entry = found.at(start + place);
+            self.sort_keys.at(place).* = @as(u128, sectionOrder(entry.section)) << 96 | @as(u128, entry.entered) << 32 | place;
         }
-        const Order = struct {
-            values: *Array(Entry),
-            pub fn lessThan(order: @This(), a: usize, b: usize) bool {
-                return before(order.values.at(a).*, order.values.at(b).*);
+        if (self.sort_keys.run(0, total)) |keys| {
+            std.sort.pdq(u128, keys, {}, std.sort.asc(u128));
+        } else {
+            const Keys = struct {
+                keys: *Array(u128),
+                pub fn lessThan(order: @This(), a: usize, b: usize) bool {
+                    return order.keys.at(a).* < order.keys.at(b).*;
+                }
+                pub fn swap(order: @This(), a: usize, b: usize) void {
+                    std.mem.swap(u128, order.keys.at(a), order.keys.at(b));
+                }
+            };
+            std.sort.pdqContext(0, total, Keys{ .keys = &self.sort_keys });
+        }
+        // Each cycle of the permutation moved round once. A key whose place is its own is done.
+        for (0..total) |first| {
+            if (keyPlace(self.sort_keys.at(first).*) == first) continue;
+            const held = found.at(start + first).*;
+            var to = first;
+            while (true) {
+                const from = keyPlace(self.sort_keys.at(to).*);
+                self.sort_keys.at(to).* = to;
+                if (from == first) {
+                    found.at(start + to).* = held;
+                    break;
+                }
+                found.at(start + to).* = found.at(start + from).*;
+                to = from;
             }
-            pub fn swap(order: @This(), a: usize, b: usize) void {
-                std.mem.swap(Entry, order.values.at(a), order.values.at(b));
-            }
-        };
-        std.sort.pdqContext(start, end, Order{ .values = found });
+        }
+    }
+
+    fn keyPlace(key: u128) usize {
+        return @as(u32, @truncate(key));
     }
 };
 
@@ -1826,4 +1860,43 @@ test "lookups meet entities in vanilla's order and pass over what does not meet"
     const in_column = try collect(space, .{ .min = .{ 0, 60, 0 }, .max = .{ 2, 70, 2 } }, &many);
     try testing.expectEqual(@as(usize, 66), in_column.len);
     for (in_column[1..], in_column[0 .. in_column.len - 1]) |later, earlier| try testing.expect(later > earlier);
+}
+
+test "a column's finds come out in the order sorting the entries themselves gives" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator);
+    const space = &fixture.space;
+    const found = &space.found[0];
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+    const reference = try allocator.alloc(Entry, 9000);
+    const times = try allocator.alloc(u64, 9000);
+    for (0..200) |_| {
+        // Finds that cross pages, keys that cross pages, finds after others, a few or a crowd, in
+        // sections on both sides of zero, each with its own time.
+        const start = random.uintLessThan(usize, 64);
+        const count = if (random.boolean()) random.uintLessThan(usize, 24) else random.uintLessThan(usize, reference.len - 64);
+        found.reset();
+        try found.ensure(start + count);
+        for (times[0..count], 0..) |*time, at| time.* = at * 3 + random.uintLessThan(u64, 3);
+        random.shuffle(u64, times[0..count]);
+        for (0..count) |at| {
+            const entry: Entry = .{
+                .id = at,
+                .slot = @intCast(at),
+                .section = random.intRangeAtMost(i32, -4, 4),
+                .entered = if (random.uintLessThan(u8, 8) == 0) times[at] + (@as(u64, 1) << 40) else times[at],
+                .position = .{ 0, 0, 0 },
+                .shape = cow,
+            };
+            found.at(start + at).* = entry;
+            reference[at] = entry;
+        }
+        try space.sortFound(found, start, start + count);
+        std.sort.pdq(Entry, reference[0..count], {}, lessThan);
+        for (reference[0..count], 0..) |entry, at| try testing.expectEqual(entry.id, found.at(start + at).id);
+    }
 }
