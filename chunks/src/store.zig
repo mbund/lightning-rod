@@ -2360,6 +2360,13 @@ pub const Store = struct {
         try self.block_entities.getPacked(keys, output);
     }
 
+    /// Tiles waiting to be written, which `flush` writes.
+    pub fn dirtyTiles(self: *Store) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.bases.dirty_entries.count;
+    }
+
     pub fn flush(self: *Store) !void {
         self.beginWrite();
         defer self.endWrite();

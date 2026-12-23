@@ -458,6 +458,8 @@ pub const Chunks = struct {
     edit_sections: usize,
     mutex: std.Io.Mutex = .init,
     writeback_mutex: std.Io.Mutex = .init,
+    /// A pass found the write held and left its publish: a checkpoint lets it go and wakes it.
+    publish_missed: std.atomic.Value(bool) = .init(false),
     available: std.Io.Condition = .init,
     writing: []bool,
     writing_count: usize = 0,
@@ -1759,14 +1761,18 @@ pub const Chunks = struct {
         defer self.checkpointing = false;
         try self.flushDirtyLocked();
         self.mutex.unlock(self.io);
+        var tiles = false;
         const result = blk: {
             self.writeback_mutex.lockUncancelable(self.io);
             defer self.writeback_mutex.unlock(self.io);
+            tiles = self.cache.backend.store.dirtyTiles() != 0;
             break :blk self.cache.backend.flush();
         };
         self.mutex.lockUncancelable(self.io);
         try result;
-        self.ready().set(self.io);
+        // The terrain thread wakes for tiles written, or for a publish it left while this held the
+        // write: an idle tick wakes it for nothing. Columns written woke it as they were.
+        if (tiles or self.publish_missed.swap(false, .acq_rel)) self.ready().set(self.io);
     }
 
     pub fn attach(self: *Chunks) void {
@@ -1804,7 +1810,7 @@ pub const Chunks = struct {
         if (self.writeback_mutex.tryLock()) {
             defer self.writeback_mutex.unlock(self.io);
             progressed = try self.cache.backend.store.publishPrepared() != 0 or progressed;
-        }
+        } else self.publish_missed.store(true, .release);
         if (progressed) self.ready().set(self.io);
         return progressed;
     }
