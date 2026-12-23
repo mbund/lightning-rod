@@ -74,6 +74,53 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
     }
 }
 
+test "a checkpoint scans retired items only after one retired, and a reopened store once" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "retired", .io_mode = .standard };
+    var item: inventories.ItemId = undefined;
+    const slot: inventories.Slot = .{ .owner = 7, .index = 0 };
+    for (0..2) |round| {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
+        defer registry.deinit();
+        const space = try store.openSpace(inventories.Inventories.id);
+        var digests: lightning_rod.Digests = .{};
+        const inventory = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_items = 2, .cache_slots = 2 }, .{ .metrics = &registry, .digests = &digests, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
+        const backend = &inventory.references.backend;
+        // Opened, the store may hold items retired before it stopped.
+        try std.testing.expect(backend.retired_pending);
+        if (round == 0) {
+            item = try inventory.defineItem(&.{"kept until a checkpoint"});
+            try std.testing.expect(try inventory.set(slot, 0, .{ .item = .{ .definition = item }, .count = 1 }));
+            try inventory.checkpoint(space);
+            try std.testing.expect(!backend.retired_pending);
+            // A checkpoint with nothing retired since leaves it so.
+            try inventory.checkpoint(space);
+            try std.testing.expect(!backend.retired_pending);
+            // Retired and written, but stopped before a checkpoint reclaims it.
+            try std.testing.expect(try inventory.set(slot, 1, null));
+            try inventory.cache.flush();
+            try inventory.references.flush();
+            try std.testing.expect(backend.retired_pending);
+            try store.waitDurable(try store.commit(1));
+            continue;
+        }
+        {
+            const lease = try inventory.acquireItem(item);
+            lease.release();
+        }
+        try inventory.checkpoint(space);
+        try std.testing.expect(!backend.retired_pending);
+        try std.testing.expectError(error.UnknownItem, inventory.acquireItem(item));
+        try store.waitDurable(try store.commit(2));
+    }
+}
+
 test "reference batches coalesce duplicates and slot swaps cancel reference changes" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

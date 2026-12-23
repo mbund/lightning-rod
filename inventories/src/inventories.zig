@@ -731,6 +731,12 @@ pub const Inventories = struct {
         try self.hashes.flush();
         try self.cache.flush();
         try self.references.flush();
+        // The retired table is the keeper's, so scanning it waits a turn of the keeper: a
+        // checkpoint with nothing retired since the last skips it. What retires during the scan
+        // marks it again for the next.
+        if (!self.references.backend.retired_pending) return;
+        self.references.backend.retired_pending = false;
+        errdefer self.references.backend.retired_pending = true;
         var after: [4]u8 = undefined;
         var cursor: records.ScanCursor = .{ .after = &after };
         var keys: [records.Table.write_batch_size][4]u8 = undefined;
