@@ -48,8 +48,48 @@ fn prepare(allocator: std.mem.Allocator, source: []const u8, seed: u32, logged: 
     runner = replace(allocator, runner, "            .argv0 = fuzz_runner.threaded_io.argv0,", "            .async_limit = .nothing,\n            .concurrent_limit = .nothing,\n            .argv0 = fuzz_runner.threaded_io.argv0,");
     runner = replace(allocator, runner, "        builtin.test_functions[fuzz_runner.indexes[i]].func()", "        testing.environ = fuzz_runner.threaded_io.environ.process_environ;\n        builtin.test_functions[fuzz_runner.indexes[i]].func()");
     runner = replace(allocator, runner, "    if (builtin.fuzz) {\n        const cache_dir", try std.fmt.allocPrint(allocator, "    testing.random_seed = {d};\n    if (builtin.fuzz) {{\n        const cache_dir", .{seed}));
-    return runner;
+    return std.mem.concat(allocator, u8, &.{ runner, unfuzzed });
 }
+
+/// Modules built with the fuzz flag link the fuzzer's library, which calls back into the runner. A
+/// runner built without `--fuzz`, as Debug builds it to run the corpus, has none of those calls and
+/// never starts the fuzzer, so they are only names for the linker.
+const unfuzzed =
+    \\
+    \\const unfuzzed = struct {
+    \\    fn testRun(_: u32) callconv(.c) void {
+    \\        unreachable;
+    \\    }
+    \\    fn testName(_: u32) callconv(.c) fuzz_abi.Slice {
+    \\        unreachable;
+    \\    }
+    \\    fn poller() callconv(.c) void {
+    \\        unreachable;
+    \\    }
+    \\    fn futexWait(_: *const u32, _: u32) callconv(.c) bool {
+    \\        unreachable;
+    \\    }
+    \\    fn futexWake(_: *const u32, _: u32) callconv(.c) void {
+    \\        unreachable;
+    \\    }
+    \\    fn broadcastInput(_: u32, _: fuzz_abi.Slice) callconv(.c) void {
+    \\        unreachable;
+    \\    }
+    \\};
+    \\
+    \\comptime {
+    \\    if (!builtin.fuzz) {
+    \\        @export(&unfuzzed.testRun, .{ .name = "runner_test_run" });
+    \\        @export(&unfuzzed.testName, .{ .name = "runner_test_name" });
+    \\        @export(&unfuzzed.poller, .{ .name = "runner_start_input_poller" });
+    \\        @export(&unfuzzed.poller, .{ .name = "runner_stop_input_poller" });
+    \\        @export(&unfuzzed.futexWait, .{ .name = "runner_futex_wait" });
+    \\        @export(&unfuzzed.futexWake, .{ .name = "runner_futex_wake" });
+    \\        @export(&unfuzzed.broadcastInput, .{ .name = "runner_broadcast_input" });
+    \\    }
+    \\}
+    \\
+;
 
 fn replace(allocator: std.mem.Allocator, source: []const u8, before: []const u8, after: []const u8) []const u8 {
     std.debug.assert(std.mem.count(u8, source, before) == 1);
