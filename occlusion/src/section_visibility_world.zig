@@ -592,7 +592,7 @@ fn checkFuzzWorld(world: *World, blocks: *const FuzzBlocks, truth: *const FuzzTr
 /// Learns, edits and forgets sections of a few columns in any order, as streaming does, with
 /// fewer tiles, summaries and mixed sections than the columns hold, so each is reclaimed.
 fn fuzzGeometry(_: void, smith: *std.testing.Smith) !void {
-    var input: [256]u8 = undefined;
+    var input: [256]u8 = @splat(0);
     smith.bytesWithHash(&input, 1);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
