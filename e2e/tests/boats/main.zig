@@ -52,7 +52,10 @@ const Scene = struct {
         const boats = self.deps.boats;
         if (boats.count() == 0) return;
         self.waited += 1;
-        if (self.config.arrival == .diamond and self.waited < 100) return;
+        // The diamond comes once the client watches for it, 120 ticks after it put the boat down:
+        // an item on a boat falls through it once the boat moves up into it, and a client that
+        // looks only after that never sees it land.
+        if (self.config.arrival == .diamond and self.waited < 200) return;
         const boat = (try boats.deps.entities.getById(boats.ids()[0])) orelse return;
         self.spawned = true;
         switch (self.config.arrival) {
