@@ -14,12 +14,85 @@ fn rule(doc: nbt.Document, data: nbt.Node, name: []const u8) !bool {
     return error.InvalidGameRule;
 }
 
-/// The respawn radius in a world's own game rules file, data/minecraft/game_rules.dat, where
-/// worlds keep their game rules once they no longer sit in level.dat, or none where it is unset.
-pub fn respawnRadius(doc: nbt.Document) !?i32 {
-    const data = doc.childNamed("data") orelse return error.InvalidGameRules;
-    const value = data.childNamed(doc.nodes, "minecraft:respawn_radius") orelse return null;
-    return std.math.cast(i32, try fields.integer(value)) orelse error.InvalidGameRules;
+/// What 26.x worlds keep in files of their own rather than in level.dat, read out of each file
+/// before the next is loaded, as the reader loads every file into the same buffers. Each is none
+/// where the world has no such file, as a 1.21.x world has none, which keeps them in level.dat.
+pub const Separate = struct {
+    /// data/minecraft/game_rules.dat
+    rules: ?Rules = null,
+    /// data/minecraft/world_clocks.dat
+    clock: ?Clock = null,
+    /// data/minecraft/weather.dat
+    weather: ?Weather = null,
+    /// dimensions/minecraft/overworld/data/minecraft/world_border.dat
+    border: ?vanilla.WorldBorder.Settings = null,
+};
+
+/// The game rules the import carries, each none where the world leaves it unset.
+pub const Rules = struct { respawn_radius: ?i32 = null, advance_time: ?bool = null, advance_weather: ?bool = null };
+
+/// The overworld's clock, as ClockState.CODEC writes it, which keeps the day time.
+pub const Clock = struct { total_ticks: i64, paused: bool };
+
+/// The weather's countdowns, in ticks, and whether it rains and thunders.
+pub const Weather = struct { clear: i64, rain: i64, thunder: i64, raining: bool, thundering: bool };
+
+fn separateData(doc: nbt.Document) !nbt.Node {
+    return doc.childNamed("data") orelse error.InvalidLevelData;
+}
+
+/// The rules of data/minecraft/game_rules.dat, kept by their names.
+pub fn readRules(doc: nbt.Document) !Rules {
+    const data = try separateData(doc);
+    var found: Rules = .{};
+    if (data.childNamed(doc.nodes, "minecraft:respawn_radius")) |value| found.respawn_radius = std.math.cast(i32, try fields.integer(value)) orelse return error.InvalidGameRule;
+    if (data.childNamed(doc.nodes, "minecraft:advance_time")) |value| found.advance_time = try fields.integer(value) != 0;
+    if (data.childNamed(doc.nodes, "minecraft:advance_weather")) |value| found.advance_weather = try fields.integer(value) != 0;
+    return found;
+}
+
+/// The overworld's clock in data/minecraft/world_clocks.dat. A clock running at another rate than
+/// the day's is refused, as the server keeps the day time alone.
+pub fn readClock(doc: nbt.Document) !Clock {
+    const overworld = try fields.field(doc, try separateData(doc), "minecraft:overworld");
+    if (try fields.optionalFloat(doc, overworld, "rate", 1) != 1) return error.UnsupportedClockRate;
+    return .{
+        .total_ticks = try fields.integer(try fields.field(doc, overworld, "total_ticks")),
+        .paused = try fields.optionalInt(doc, overworld, "paused", 0) != 0,
+    };
+}
+
+/// The weather in data/minecraft/weather.dat.
+pub fn readWeather(doc: nbt.Document) !Weather {
+    const data = try separateData(doc);
+    return .{
+        .clear = try fields.optionalInt(doc, data, "clear_weather_time", 0),
+        .rain = try fields.optionalInt(doc, data, "rain_time", 0),
+        .thunder = try fields.optionalInt(doc, data, "thunder_time", 0),
+        .raining = try fields.optionalInt(doc, data, "raining", 0) != 0,
+        .thundering = try fields.optionalInt(doc, data, "thundering", 0) != 0,
+    };
+}
+
+/// The overworld's border in its world_border.dat, as WorldBorder.Settings.CODEC writes it, every
+/// field required: its time left to move in ticks, and its warning time in ticks, which the server
+/// keeps in seconds.
+pub fn readWorldBorder(doc: nbt.Document) !vanilla.WorldBorder.Settings {
+    const data = try separateData(doc);
+    const radius = vanilla.world_border.max_radius;
+    const remaining = try fields.integer(try fields.field(doc, data, "lerp_time"));
+    const size = try fields.number(try fields.field(doc, data, "size"));
+    return .{
+        .center_x = std.math.clamp(try fields.number(try fields.field(doc, data, "center_x")), -radius, radius),
+        .center_z = std.math.clamp(try fields.number(try fields.field(doc, data, "center_z")), -radius, radius),
+        .size = size,
+        .damage_per_block = try fields.number(try fields.field(doc, data, "damage_per_block")),
+        .safe_zone = try fields.number(try fields.field(doc, data, "safe_zone")),
+        .warning_blocks = std.math.cast(i32, try fields.integer(try fields.field(doc, data, "warning_blocks"))) orelse return error.InvalidWorldBorder,
+        .warning_time = std.math.cast(i32, @divTrunc(try fields.integer(try fields.field(doc, data, "warning_time")), 20)) orelse return error.InvalidWorldBorder,
+        .target = if (remaining > 0) try fields.number(try fields.field(doc, data, "lerp_target")) else size,
+        .remaining = @max(remaining, 0),
+    };
 }
 
 const Placed = struct { dimension: []const u8, definition: vanilla.Spawn.Definition };
@@ -61,33 +134,65 @@ fn spawn(doc: nbt.Document, data: nbt.Node, respawn_radius: ?i32) !Placed {
     };
 }
 
-pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node, respawn_radius: ?i32) !void {
-    const placed = try spawn(doc, data, respawn_radius);
+/// The world's state as the import keeps it: from the 26.x files where the world has them, else
+/// from level.dat as 1.21.x kept it.
+const State = struct {
+    game_time: i64,
+    day_time: i64,
+    daylight_cycle: bool,
+    weather_cycle: bool,
+    weather: Weather,
+    border: vanilla.WorldBorder.Settings,
+};
+
+/// The day time is the overworld clock's, or DayTime, which PrimaryLevelData.parse reads as the
+/// game time where it is missing. The day advances where the advance_time rule allows and the
+/// clock is not paused, or where doDaylightCycle allows, and the weather likewise.
+fn state(doc: nbt.Document, data: nbt.Node, separate: Separate) !State {
+    const game_time = try fields.optionalInt(doc, data, "Time", 0);
+    const advance_time = if (separate.rules) |found| found.advance_time orelse true else try rule(doc, data, "doDaylightCycle");
+    return .{
+        .game_time = game_time,
+        .day_time = if (separate.clock) |found| found.total_ticks else try fields.optionalInt(doc, data, "DayTime", game_time),
+        .daylight_cycle = advance_time and !(if (separate.clock) |found| found.paused else false),
+        .weather_cycle = if (separate.rules) |found| found.advance_weather orelse true else try rule(doc, data, "doWeatherCycle"),
+        .weather = separate.weather orelse .{
+            .clear = try fields.optionalInt(doc, data, "clearWeatherTime", 0),
+            .rain = try fields.optionalInt(doc, data, "rainTime", 0),
+            .thunder = try fields.optionalInt(doc, data, "thunderTime", 0),
+            .raining = try fields.optionalInt(doc, data, "raining", 0) != 0,
+            .thundering = try fields.optionalInt(doc, data, "thundering", 0) != 0,
+        },
+        .border = separate.border orelse try border(doc, data),
+    };
+}
+
+pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node, separate: Separate) !void {
+    const placed = try spawn(doc, data, if (separate.rules) |found| found.respawn_radius else null);
     const world = owner.worlds.find(placed.dimension) orelse return error.InvalidSpawn;
     try owner.spawn.set(world.id, placed.definition);
-    var clock: vanilla.Time = .{ .game_time = try fields.optionalInt(doc, data, "Time", 0), .day_time = try fields.optionalInt(doc, data, "DayTime", 0), .daylight_cycle = try rule(doc, data, "doDaylightCycle"), .resources = owner.workspace.resources };
+    const saved = try state(doc, data, separate);
+    var time: vanilla.Time = .{ .game_time = saved.game_time, .day_time = saved.day_time, .daylight_cycle = saved.daylight_cycle, .resources = owner.workspace.resources };
     // The import commits as of tick zero, where the server begins.
-    try clock.write(try owner.store.openSpace(vanilla.Time.id), 0);
+    try time.write(try owner.store.openSpace(vanilla.Time.id), 0);
     var setting = try difficulty(doc, data);
     setting.resources = owner.workspace.resources;
     try setting.checkpoint(try owner.store.openSpace(vanilla.Difficulty.id));
-    const clear = try fields.optionalInt(doc, data, "clearWeatherTime", 0);
-    const rain = try fields.optionalInt(doc, data, "rainTime", 0);
-    const thunder = try fields.optionalInt(doc, data, "thunderTime", 0);
-    if (clear < 0 or rain < 0 or thunder < 0) return error.InvalidWeather;
-    var weather: vanilla.Weather = .{
-        .weather_cycle = try rule(doc, data, "doWeatherCycle"),
-        .clear_ticks = std.math.cast(i32, clear) orelse return error.InvalidWeather,
-        .rain_ticks = std.math.cast(i32, rain) orelse return error.InvalidWeather,
-        .thunder_ticks = std.math.cast(i32, thunder) orelse return error.InvalidWeather,
-        .raining = try fields.optionalInt(doc, data, "raining", 0) != 0,
-        .thundering = try fields.optionalInt(doc, data, "thundering", 0) != 0,
+    const countdowns = saved.weather;
+    if (countdowns.clear < 0 or countdowns.rain < 0 or countdowns.thunder < 0) return error.InvalidWeather;
+    var sky: vanilla.Weather = .{
+        .weather_cycle = saved.weather_cycle,
+        .clear_ticks = std.math.cast(i32, countdowns.clear) orelse return error.InvalidWeather,
+        .rain_ticks = std.math.cast(i32, countdowns.rain) orelse return error.InvalidWeather,
+        .thunder_ticks = std.math.cast(i32, countdowns.thunder) orelse return error.InvalidWeather,
+        .raining = countdowns.raining,
+        .thundering = countdowns.thundering,
         .resources = owner.workspace.resources,
     };
-    weather.rain_level = if (weather.raining) 1 else 0;
-    weather.thunder_level = if (weather.thundering) 1 else 0;
-    try weather.write(try owner.store.openSpace(vanilla.Weather.id), 0);
-    try vanilla.WorldBorder.save(try owner.store.openSpace(vanilla.WorldBorder.id), owner.workspace.resources, try border(doc, data));
+    sky.rain_level = if (sky.raining) 1 else 0;
+    sky.thunder_level = if (sky.thundering) 1 else 0;
+    try sky.write(try owner.store.openSpace(vanilla.Weather.id), 0);
+    try vanilla.WorldBorder.save(try owner.store.openSpace(vanilla.WorldBorder.id), owner.workspace.resources, saved.border);
 }
 
 /// A number level.dat may hold as any numeric tag, as Dynamic.asDouble reads it.
@@ -157,8 +262,15 @@ fn levelData(bytes: []u8, nodes: []nbt.Node, layout: Layout) !struct { nbt.Docum
             try writer.putInt("SpawnY", 72);
             try writer.putInt("SpawnZ", 456);
             try writer.putFloat("SpawnAngle", 12.5);
+            try writer.putLong("DayTime", 12345);
+            try writer.putInt("rainTime", 6000);
+            try writer.putInt("thunderTime", 8000);
+            try writer.putByte("raining", 1);
+            try writer.putDouble("BorderSize", 64);
             try writer.beginNamedCompound("GameRules");
             try writer.putString("spawnRadius", "7");
+            try writer.putString("doDaylightCycle", "false");
+            try writer.putString("doWeatherCycle", "false");
             try writer.endCompound();
         },
         .none => {},
@@ -192,19 +304,115 @@ test "the spawn is read from level.dat as 26.x and as 1.21.x keep it, and none i
     try std.testing.expectError(error.MissingSpawn, spawn(none, none_data, null));
 }
 
-test "the respawn radius is read from the game rules file, and none where it is unset" {
-    var bytes: [256]u8 = undefined;
+/// A 26.x file of its own: its fields in a `data` compound, as SavedData writes them.
+fn separateFile(bytes: []u8, nodes: []nbt.Node, body: *const fn (*nbt.Writer) nbt.Error!void) !nbt.Document {
     var frames: [8]nbt.WriteFrame = undefined;
-    var nodes: [16]nbt.Node = undefined;
+    var writer = nbt.Writer.init(bytes, &frames);
+    try writer.beginNamedCompound("");
+    try writer.beginNamedCompound("data");
+    try body(&writer);
+    try writer.endCompound();
+    try writer.putInt("DataVersion", 5023);
+    try writer.endCompound();
     var stack: [8]nbt.Frame = undefined;
-    for ([_]?i32{ 4, null }) |radius| {
-        var writer = nbt.Writer.init(&bytes, &frames);
-        try writer.beginNamedCompound("");
-        try writer.beginNamedCompound("data");
+    return nbt.scan_named(try writer.finish(), nodes, &stack);
+}
+
+const files = struct {
+    fn rules(writer: *nbt.Writer) nbt.Error!void {
         try writer.putByte("minecraft:keep_inventory", 0);
-        if (radius) |value| try writer.putInt("minecraft:respawn_radius", value);
-        try writer.endCompound();
-        try writer.endCompound();
-        try std.testing.expectEqual(radius, try respawnRadius(try nbt.scan_named(try writer.finish(), &nodes, &stack)));
+        try writer.putInt("minecraft:respawn_radius", 4);
+        try writer.putByte("minecraft:advance_time", 0);
     }
+    fn noRules(writer: *nbt.Writer) nbt.Error!void {
+        try writer.putByte("minecraft:keep_inventory", 0);
+    }
+    fn clock(writer: *nbt.Writer) nbt.Error!void {
+        try writer.beginNamedCompound("minecraft:overworld");
+        try writer.putLong("total_ticks", 30000);
+        try writer.putByte("paused", 1);
+        try writer.endCompound();
+        try writer.beginNamedCompound("minecraft:the_end");
+        try writer.putLong("total_ticks", 7);
+        try writer.endCompound();
+    }
+    fn fastClock(writer: *nbt.Writer) nbt.Error!void {
+        try writer.beginNamedCompound("minecraft:overworld");
+        try writer.putLong("total_ticks", 30000);
+        try writer.putFloat("rate", 2);
+        try writer.endCompound();
+    }
+    fn weather(writer: *nbt.Writer) nbt.Error!void {
+        try writer.putInt("rain_time", 125000);
+        try writer.putByte("raining", 1);
+        try writer.putByte("thundering", 0);
+        try writer.putInt("thunder_time", 20000);
+        try writer.putInt("clear_weather_time", 0);
+    }
+    fn worldBorder(writer: *nbt.Writer) nbt.Error!void {
+        try writer.putDouble("center_x", 100.5);
+        try writer.putDouble("center_z", 300);
+        try writer.putDouble("damage_per_block", 0.5);
+        try writer.putInt("warning_time", 300);
+        try writer.putDouble("size", 512);
+        try writer.putDouble("safe_zone", 5);
+        try writer.putInt("warning_blocks", 8);
+        try writer.putDouble("lerp_target", 256);
+        try writer.putLong("lerp_time", 40);
+    }
+};
+
+test "the 26.x files of game rules, clocks, weather and border are read as vanilla writes them" {
+    var bytes: [1024]u8 = undefined;
+    var nodes: [64]nbt.Node = undefined;
+    try std.testing.expectEqualDeep(Rules{ .respawn_radius = 4, .advance_time = false }, try readRules(try separateFile(&bytes, &nodes, files.rules)));
+    try std.testing.expectEqualDeep(Rules{}, try readRules(try separateFile(&bytes, &nodes, files.noRules)));
+    try std.testing.expectEqualDeep(Clock{ .total_ticks = 30000, .paused = true }, try readClock(try separateFile(&bytes, &nodes, files.clock)));
+    try std.testing.expectError(error.UnsupportedClockRate, readClock(try separateFile(&bytes, &nodes, files.fastClock)));
+    try std.testing.expectEqualDeep(Weather{ .clear = 0, .rain = 125000, .thunder = 20000, .raining = true, .thundering = false }, try readWeather(try separateFile(&bytes, &nodes, files.weather)));
+    try std.testing.expectEqualDeep(vanilla.WorldBorder.Settings{
+        .center_x = 100.5,
+        .center_z = 300,
+        .size = 512,
+        .damage_per_block = 0.5,
+        .safe_zone = 5,
+        .warning_time = 15,
+        .warning_blocks = 8,
+        .target = 256,
+        .remaining = 40,
+    }, try readWorldBorder(try separateFile(&bytes, &nodes, files.worldBorder)));
+    // A border missing a field the codec requires is refused, not given vanilla's defaults.
+    try std.testing.expectError(error.MissingNbtField, readWorldBorder(try separateFile(&bytes, &nodes, files.weather)));
+}
+
+test "the day, weather and border come from the 26.x files where a world has them, else level.dat" {
+    var bytes: [1024]u8 = undefined;
+    var nodes: [64]nbt.Node = undefined;
+    const settings: vanilla.WorldBorder.Settings = .{ .size = 512 };
+    const separate: Separate = .{
+        .rules = .{ .advance_weather = false },
+        .clock = .{ .total_ticks = 30000, .paused = false },
+        .weather = .{ .clear = 0, .rain = 5, .thunder = 6, .raining = true, .thundering = true },
+        .border = settings,
+    };
+    const compound, const compound_data = try levelData(&bytes, &nodes, .compound);
+    const new = try state(compound, compound_data, separate);
+    try std.testing.expectEqual(@as(i64, 90000), new.game_time);
+    try std.testing.expectEqual(@as(i64, 30000), new.day_time);
+    try std.testing.expect(new.daylight_cycle and !new.weather_cycle);
+    try std.testing.expectEqualDeep(separate.weather.?, new.weather);
+    try std.testing.expectEqualDeep(settings, new.border);
+    // A paused clock stops the day as the rule does.
+    var paused = separate;
+    paused.clock.?.paused = true;
+    try std.testing.expect(!(try state(compound, compound_data, paused)).daylight_cycle);
+    // Without DayTime the day is the game time, as PrimaryLevelData.parse reads it.
+    try std.testing.expectEqual(@as(i64, 90000), (try state(compound, compound_data, .{})).day_time);
+
+    const keys, const keys_data = try levelData(&bytes, &nodes, .keys);
+    const old = try state(keys, keys_data, .{});
+    try std.testing.expectEqual(@as(i64, 12345), old.day_time);
+    try std.testing.expect(!old.daylight_cycle and !old.weather_cycle);
+    try std.testing.expectEqualDeep(Weather{ .clear = 0, .rain = 6000, .thunder = 8000, .raining = true, .thundering = false }, old.weather);
+    try std.testing.expectEqual(@as(f64, 64), old.border.size);
 }

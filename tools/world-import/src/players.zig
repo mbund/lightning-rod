@@ -14,21 +14,16 @@ pub fn all(owner: *world_import.Import) !void {
     defer reader.deinit();
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    // The game rules file first, as each file the reader loads takes the place of the last.
-    const rules_path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "data", "minecraft", "game_rules.dat" });
-    const rules_document = reader.loadFile(rules_path) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    const respawn_radius = if (rules_document) |doc| try level.respawnRadius(doc) else null;
-    const level_path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "level.dat" });
-    const level_document = reader.loadFile(level_path) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (level_document) |doc| {
+    // The 26.x files first, each read out before the next is loaded, as each file the reader
+    // loads takes the place of the last.
+    var separate: level.Separate = .{};
+    if (try optionalFile(owner, &reader, &.{ "data", "minecraft", "game_rules.dat" })) |doc| separate.rules = try level.readRules(doc);
+    if (try optionalFile(owner, &reader, &.{ "data", "minecraft", "world_clocks.dat" })) |doc| separate.clock = try level.readClock(doc);
+    if (try optionalFile(owner, &reader, &.{ "data", "minecraft", "weather.dat" })) |doc| separate.weather = try level.readWeather(doc);
+    if (try optionalFile(owner, &reader, &.{ "dimensions", "minecraft", "overworld", "data", "minecraft", "world_border.dat" })) |doc| separate.border = try level.readWorldBorder(doc);
+    if (try optionalFile(owner, &reader, &.{"level.dat"})) |doc| {
         const data = doc.childNamed("Data") orelse return error.InvalidLevelData;
-        try level.read(owner, doc, data, respawn_radius);
+        try level.read(owner, doc, data, separate);
         if (data.childNamed(doc.nodes, "Player")) |player| try one(owner, scratch.allocator(), doc, player);
     }
     const path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "playerdata" });
@@ -59,6 +54,22 @@ pub fn all(owner: *world_import.Import) !void {
         try one(owner, scratch.allocator(), doc, doc.root_node());
         if (owner.counts.players % 8 == 0) try owner.save();
     }
+}
+
+/// A file of the world at `parts` under its directory, loaded into the reader's buffers, or none
+/// where the world has no such file.
+fn optionalFile(owner: *world_import.Import, reader: *anvil.Reader, parts: []const []const u8) !?nbt.Document {
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(owner.allocator);
+    try path.appendSlice(owner.allocator, owner.options.input);
+    for (parts) |part| {
+        try path.append(owner.allocator, std.fs.path.sep);
+        try path.appendSlice(owner.allocator, part);
+    }
+    return reader.loadFile(path.items) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
 }
 
 fn one(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Document, root: nbt.Node) !void {
