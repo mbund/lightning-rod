@@ -510,9 +510,9 @@ pub const Explosions = struct {
 
     /// Keeps an exposure with the stamps of the sections its paths read, where they span two
     /// sections at most along each axis and none may hold scaffolding or powder snow, whose
-    /// shapes are the entity's, which the key leaves out.
+    /// shapes are the entity's, which the key leaves out. One it does not keep leaves the slot to
+    /// what it held, still right for its own key.
     fn keep(self: *const Explosions, kept: *Seen, world: u32, center: [3]f64, box: Box, cells: [2][3]i32, seen: f32) void {
-        kept.used = false;
         const blocks = self.deps.world_blocks;
         var entry: Seen = .{ .used = true, .world = world, .center = center, .box = box, .seen = seen };
         for (0..3) |axis| {
