@@ -459,15 +459,26 @@ pub const Server = struct {
         if (!self.damage.full and !self.damage.wal) std.debug.panic("fuzz shutdown failed: {t}", .{err});
     }
 
-    /// What failed a step: once the disk was full, or a tick's pages passed the WAL's budget,
-    /// whatever error reached the caller came of it, as the store and the keeper fail every call
-    /// after their first failure.
+    /// What failed a step: once the disk was full, or a tick's pages passed the WAL's budget, the
+    /// errors of a failed write are that bound, the error the write gave and the latch the store
+    /// and the keeper fail every call after it with. Any other error is the run's own, whenever it
+    /// came: a check that fails after the disk filled fails the run.
     pub fn failure(self: *const Server, result: anyerror!void) anyerror!void {
         result catch |err| {
-            if (self.damage.full) return error.DiskFull;
-            if (self.damage.wal) return error.WalFull;
-            return err;
+            const bound = self.haltingBound() orelse return err;
+            return switch (err) {
+                error.DiskFull, error.WalFull, error.NoSpace, error.FailedTransaction, error.IoFailure => bound,
+                else => err,
+            };
         };
+    }
+
+    /// The bound that halts the server at its next poll, if a write reached one: as damage does,
+    /// so nothing is owed after it.
+    pub fn haltingBound(self: *const Server) ?anyerror {
+        if (self.damage.full) return error.DiskFull;
+        if (self.damage.wal) return error.WalFull;
+        return null;
     }
 
     /// Stops after a bound ended its run, as the embedded server does: terrain makes frames of the

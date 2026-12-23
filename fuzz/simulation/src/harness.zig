@@ -412,7 +412,9 @@ fn gap(server: *Server, random: std.Random, stop: usize) !bool {
         taken += 1;
     }
     const quieted = terrain == null or quietTerrain(terrain.?, quiet);
-    if (terrain != null and quieted) try floodWaitsOnWork(terrain.?);
+    // Terrain stops writing once a write reached a bound, and the server halts at its next poll:
+    // a flood may wait for what will not come, which nothing owes it.
+    if (terrain != null and quieted and server.haltingBound() == null) try floodWaitsOnWork(terrain.?);
     try server.keeper.check();
     return quieted;
 }
