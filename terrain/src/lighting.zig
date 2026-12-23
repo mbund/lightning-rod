@@ -869,7 +869,7 @@ pub const Lighting = struct {
     }
 
     /// What the first step of a frame made from handed light did: there was none, the blocks around
-    /// it are on their way, its world was gone so it was let go, or they are copied.
+    /// it are on their way, it was let go (its world gone, its light stale), or they are copied.
     pub const Copied = enum { none, waiting, dropped, copied };
 
     /// The first step of a frame made from light a column was handed as it went from memory, which
@@ -879,7 +879,14 @@ pub const Lighting = struct {
         assert(self.held == null);
         const memory = self.memory orelse return .none;
         var light: memory_light.Sections = .{};
-        const handed = memory.nextHanded(&light) orelse return .none;
+        var let_go = false;
+        const handed = while (memory.nextHanded(&light)) |next| {
+            if (!next.stale) break next;
+            // An edit near it changed its light since: the frame would not be kept, so its blocks
+            // are not copied for it.
+            _ = memory.releaseHanded(next.stamp);
+            let_go = true;
+        } else return if (let_go) .dropped else .none;
         const key = handed.key;
         const dimension = (self.deps.worlds.get(key.world) orelse {
             // Its world is gone: nothing is made of it.

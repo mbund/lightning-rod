@@ -502,7 +502,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             }
         }.of;
         var settled = false;
-        for (0..512) |_| {
+        for (0..32) |_| {
             try background.poll();
             while (try terrain.generation.processOne(io)) {}
             try terrain.poll();
@@ -768,4 +768,119 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
     Pass.known(streaming, &.{beside}, &after);
     try std.testing.expect(before[0] != after[0]);
+}
+
+test "a player joining where a block changes every tick gets its view from one terrain pass a tick" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const radius = 2;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+    defer registry.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "edited-every-tick", .io_mode = .standard });
+    defer store.deinit();
+    const resources = try records.Workspaces.init(allocator, io, .{});
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = resources });
+    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 3, .section_count = 3, .skylight = true };
+    const world = try dimensions.create(.{ .name = "test:edited", .dimension = dimension });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    defer {
+        if (service.tick_active) service.endTick(false);
+        service.deinit();
+    }
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    // The first player stands where the block changes. The second joins there once it changes
+    // every tick.
+    const standing: Players.Player = .{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8, .y = 70, .z = 8 }, .protocol = catalog.values[0].number };
+    var player_records: [2]Players.Player = .{ standing, .{} };
+    for (0..2) |index| service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = 2, .render_distance = radius, .simulation_distance = 6 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const chunk_space = try store.openSpace("chunks");
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + 144, .cache_groups = 8 }, .{ .metrics = &registry, .storage = chunk_space, .record_workspaces = resources });
+    var source: Scene = .{};
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const light_rules = try test_blocks.vanilla(allocator);
+    const domains = try Domains.init(allocator, .{}, .{ .players = &players });
+    const digests = try allocator.create(lightning_rod.Digests);
+    digests.* = .{};
+    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .digests = digests, .inputs = try idleInputs(allocator) });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    background.start();
+    defer background.stop();
+    const Run = struct {
+        server: *sessions.Service,
+        domains: *Domains,
+        memory: *WorldBlocks,
+        streams: *Streaming,
+        sync: *BlockSynchronization,
+        terrain: *chunks.Chunks,
+        background: *Terrain,
+        space: storage.Space,
+        world: u32,
+        editing: bool = false,
+        ticks: u32 = 0,
+
+        /// A tick in a tick's order: the block put or taken away and written, light patched and
+        /// handed, then committed. Then one pass of the terrain thread, all a thread busy with many
+        /// players gets between two ticks.
+        fn step(self: *@This(), io_: std.Io) !void {
+            self.server.beginTick();
+            self.domains.tick();
+            try self.memory.tick();
+            if (self.editing) {
+                const state: u16 = if (self.ticks % 2 == 0) @intCast(game_data.registry.block_stone_default_state) else 0;
+                try self.memory.set(self.world, &.{.{ .position = .{ .x = 8, .y = 72, .z = 8 }, .state = state }}, .{});
+                try self.memory.write();
+            }
+            self.ticks += 1;
+            self.streams.endTick(true);
+            self.sync.endTick(true);
+            self.server.endTick(true);
+            try self.terrain.checkpoint(self.space);
+            try self.background.poll();
+            while (try self.terrain.generation.processOne(io_)) {}
+            try self.terrain.poll();
+            var output = self.server.outputBatch();
+            while (output.next()) |taken| self.streams.clientsTook(taken);
+        }
+
+        fn viewed(self: *const @This(), index: usize) bool {
+            const stream = self.streams.streams[index];
+            return stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
+        }
+    };
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .space = chunk_space, .world = world };
+    // The block's column is in memory, where the tick changes it, and the first player has its view.
+    for (0..256) |_| {
+        const edited = domains.simulation.find(.{ .world = world, .x = 0, .z = 0 });
+        if (run.viewed(0) and edited != @import("domains").domains.none and loaded.thereRow(edited)) break;
+        try run.step(io);
+    } else return error.NeverReady;
+    run.editing = true;
+    for (0..64) |_| try run.step(io);
+    // The second player asks for the columns around the block, whose handed light each tick's edit
+    // leaves stale by the next.
+    player_records[1] = standing;
+    player_records[1].handle = .{ .index = 1, .generation = 1 };
+    player_records[1].uuid = 2;
+    try players.rebuildIndexes();
+    // Its view takes 6 ticks with no edit, 16 with this one, its columns' asks each waiting a tick
+    // for their light. It never came while a pass made one frame of handed light, the oldest, which
+    // the edit left stale. Stale light let go unread, it took 28.
+    for (0..32) |_| {
+        if (run.viewed(1)) break;
+        try run.step(io);
+    } else return error.NeverViewed;
 }

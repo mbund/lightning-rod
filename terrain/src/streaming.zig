@@ -1483,12 +1483,19 @@ pub const Streaming = struct {
     fn copy(self: *Streaming) !bool {
         // What the window holds is made first.
         if (self.deps.lighting.held != null) return false;
-        switch (try self.deps.lighting.copyHanded()) {
-            .none => {},
-            .waiting => return false,
-            .dropped => return true,
-            .copied => return false,
-        }
+        // Every frame light was handed for is made in the pass, before the next tick's edits near it
+        // can leave its light stale: one a pass would trail a spot edited every tick forever.
+        var made = false;
+        while (true) switch (try self.deps.lighting.copyHanded()) {
+            .none => break,
+            .waiting => return made,
+            .dropped => made = true,
+            // One whose blocks around wait to be written is handed again once they are.
+            .copied => if (try self.publishHeld()) {
+                made = true;
+            } else return made,
+        };
+        if (made) return true;
         if (self.producing == null) {
             if (try self.deps.lighting.waitingTile()) |column| {
                 self.producing = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied } };
