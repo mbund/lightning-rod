@@ -515,6 +515,8 @@ pub const WorldBlocks = struct {
     /// Removes from the store the data of block entities whose blocks went, in order, a world's
     /// together, each told with the state its cell holds now.
     fn flushRemovals(self: *WorldBlocks) !void {
+        // Before the batch, which a safe build fills: most ticks remove no block entity.
+        if (self.removal_count == 0) return;
         var writes: [chunks.Chunks.block_entity_batch_max]chunks.Chunks.BlockEntityWrite = undefined;
         var at: usize = 0;
         while (at < self.removal_count) {

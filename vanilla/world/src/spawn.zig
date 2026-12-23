@@ -124,8 +124,12 @@ pub const Spawn = struct {
     }
 
     pub fn checkpoint(self: *Spawn, space: storage.Space) !void {
-        var begin: usize = 0;
         const worlds = self.deps.worlds.all();
+        // Most ticks change no world's spawn: nothing is batched, which a safe build fills first.
+        for (self.entries[0..worlds.len]) |*value| {
+            if (value.initialized and !std.mem.eql(u8, &value.encode(), &value.saved)) break;
+        } else return;
+        var begin: usize = 0;
         while (begin < worlds.len) {
             const count = @min(192, worlds.len - begin);
             var keys: [192][4]u8 = undefined;

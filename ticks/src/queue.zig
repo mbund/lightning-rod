@@ -97,6 +97,9 @@ pub const Queue = struct {
     /// The place the next event scheduled takes: the tick and a count within it, so that places only
     /// rise though none is saved but with what took it.
     next_order: u64 = 0,
+    /// Some row may be dirty: set with any row's mark, cleared once a checkpoint saved them all, so an
+    /// idle tick's checkpoint looks at no row.
+    any_dirty: bool = false,
 
     const Run = struct { at: u32, end: u32 };
 
@@ -153,6 +156,7 @@ pub const Queue = struct {
         try self.restore(row, event, self.now + delay, self.next_order);
         _ = self.takeOrder();
         self.rows[row].dirty = true;
+        self.any_dirty = true;
     }
 
     /// As `schedule`, for an event read back, at its time and place.
@@ -353,6 +357,7 @@ pub const Queue = struct {
         assert(self.places.remove(keyOf(slot.row, self.eventOf(slot))).? == index);
         state.count -= 1;
         state.dirty = true;
+        self.any_dirty = true;
         slot.heap = self.free;
         self.free = index;
         self.used -= 1;

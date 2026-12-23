@@ -259,6 +259,7 @@ pub const Ticks = struct {
         };
         // What is saved says it left, or is of an earlier run, unless it was only out of memory.
         self.queue.rows[row].dirty = count > 0 and !was_away;
+        if (self.queue.rows[row].dirty) self.queue.any_dirty = true;
     }
 
     /// How long a column's delays stood still, saved as unloaded at a tick or as loaded by a run.
@@ -423,7 +424,12 @@ pub const Ticks = struct {
             try self.table().put(kinds_key, self.names[0..self.names_length]);
             self.names_dirty = false;
         }
-        for (self.queue.rows, 0..) |*state, row| if (state.live and state.dirty) try self.save(@intCast(row), still_loaded);
+        if (!self.queue.any_dirty) return;
+        var kept = false;
+        for (self.queue.rows, 0..) |*state, row| if (state.dirty) {
+            if (state.live) try self.save(@intCast(row), still_loaded) else kept = true;
+        };
+        self.queue.any_dirty = kept;
     }
 
     /// Once a run, as it first saves: the run before ended where this one began.
