@@ -549,7 +549,7 @@ fn onItsWay(server: *Server, streams_moved: bool) bool {
     if (memory.results.count != 0 or lighting.held != null) return true;
     const kept = lighting.tiles_kept.load(.acquire);
     for (memory.asked[0..memory.asked_count]) |asked| if (!asked.waiting or asked.kept != kept) return true;
-    for (memory.handover.entries, memory.handover.used) |entry, used| if (used and entry.ready) return true;
+    for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     if (memory.request_count != 0 or (server.terrain.streaming.pending and streams_moved)) return true;
     return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
 }

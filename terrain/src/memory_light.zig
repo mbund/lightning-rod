@@ -170,8 +170,6 @@ pub const Handed = struct {
     /// the frame is kept with its light trailing (`chunks.Light.Header.trailing`), and made again
     /// once the column is quiet.
     trails: bool = false,
-    dense: [2]u32 = .{ 0, 0 },
-    slots: [2][sections_max]u8 = undefined,
 };
 
 /// Whether a frame no read found comes from light in memory, or from its tile solved.
@@ -189,17 +187,197 @@ const Request = struct {
 /// `mutex`. Declined if the column is not in memory.
 const LightRequest = struct { key: Key, declined: bool = false };
 
-/// Room for the columns just outside one player's readable area, which wait for the columns beside
-/// them to go, for those a move of a column across both axes readies at once, and for a delivery
-/// batch of columns asked for. More are solved from their blocks when next needed.
+/// Where the light of a handed column is: each section's level, or for a dense one its place in
+/// `sections`, which holds where in the pool it lies.
+const HandedLight = struct {
+    dense: [2]u32,
+    slots: [2][sections_max]u8,
+    sections: [capacity]u32,
+    dense_count: u8,
+};
+
+/// Light handed to the terrain thread for frames, live below `count`. Room for the columns just
+/// outside every player's readable area, which wait for the columns beside them to go, for those a
+/// move of a column across both axes readies at once, and for a delivery batch of columns asked for.
+/// Dense sections lie in pages of the blocks' pool, the owner's budget the light in memory lives in
+/// too, a page taken as sections need one and given back once all of its are free. More light than
+/// the slots or the pages allowed hold is not handed, and its tile is solved when next needed.
 const Handover = struct {
     entries: []Handed,
-    used: []bool,
-    bytes: [][capacity][section_bytes]u8,
+    light: []HandedLight,
+    count: usize = 0,
+    pool: *Pages.Pool,
+    /// By page of the pool, the sections free of a page held here, a bit each.
+    free: []u32,
+    /// The pages of the pool held here.
+    held: []u32,
+    held_count: usize = 0,
+    free_sections: usize = 0,
+    /// Light handed only in case an edit beside it might leave its frame stale, let go for light
+    /// whose frame one did.
+    evicted: u64 = 0,
 
-    fn slots(maximum_radius: i32) usize {
+    const per_page = Pages.page_bytes / section_bytes;
+    comptime {
+        assert(per_page == 32);
+    }
+    const all_free: u32 = std.math.maxInt(u32);
+
+    /// The bound light found no room under.
+    const Full = error{ HandoverSlotsFull, HandoverMemoryFull };
+
+    fn slots(players: usize, maximum_radius: i32) usize {
+        assert(players > 0 and maximum_radius >= 0);
         const side: usize = @intCast(2 * (maximum_radius + 2) + 1);
-        return 4 * (side + 1) + 2 * side - 1 + lighting_module.Lighting.delivery_batch_max;
+        return players * (4 * (side + 1) + 2 * side - 1) + lighting_module.Lighting.delivery_batch_max;
+    }
+
+    fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, slot_count: usize) !Handover {
+        assert(slot_count > 0);
+        const self: Handover = .{
+            .entries = try system.Reserved(Handed).places(allocator, slot_count),
+            .light = try system.Reserved(HandedLight).places(allocator, slot_count),
+            .pool = pool,
+            .free = try allocator.alloc(u32, pool.pageCount()),
+            .held = try system.Reserved(u32).places(allocator, pool.pageCount()),
+        };
+        @memset(self.free, 0);
+        return self;
+    }
+
+    fn live(self: *Handover) []Handed {
+        return self.entries[0..self.count];
+    }
+
+    /// Hands a column's light. It takes at most `spare_pages` pages more of the pool. If `evict`,
+    /// light handed only in case an edit beside it might is let go to make room, if that makes
+    /// enough. Under `mutex`, simulation thread.
+    fn put(self: *Handover, entry: Handed, sections: *const Sections, spare_pages: usize, evict: bool) Full!void {
+        assert(!entry.ready or entry.dirty);
+        var dense: usize = 0;
+        for (0..2) |layer| for (0..entry.shape.sections()) |section| {
+            if (sections.light[layer][section] == .dense) dense += 1;
+        };
+        try self.makeRoom(dense, spare_pages, evict);
+        const light = &self.light[self.count];
+        light.dense = .{ 0, 0 };
+        light.dense_count = 0;
+        for (0..2) |layer| for (0..entry.shape.sections()) |section| switch (sections.light[layer][section]) {
+            .uniform => |value| light.slots[layer][section] = value,
+            .dense => |bytes| {
+                const place = self.takeSection();
+                self.sectionBytes(place).* = bytes.*;
+                light.sections[light.dense_count] = place;
+                light.slots[layer][section] = light.dense_count;
+                light.dense[layer] |= @as(u32, 1) << @intCast(section);
+                light.dense_count += 1;
+            },
+        };
+        assert(light.dense_count == dense);
+        self.entries[self.count] = entry;
+        self.count += 1;
+    }
+
+    fn makeRoom(self: *Handover, dense: usize, spare_pages: usize, evict: bool) Full!void {
+        var spare = spare_pages;
+        while (self.free_sections < dense and spare > 0) : (spare -= 1) {
+            const page = self.pool.take() catch break;
+            assert(self.free[page] == 0 and self.held_count < self.held.len);
+            self.free[page] = all_free;
+            self.held[self.held_count] = page;
+            self.held_count += 1;
+            self.free_sections += per_page;
+        }
+        const roomy = self.count < self.entries.len;
+        if (roomy and self.free_sections >= dense) return;
+        const bound: Full = if (!roomy) error.HandoverSlotsFull else error.HandoverMemoryFull;
+        if (!evict) return bound;
+        // Only if letting light go makes room enough.
+        var speculative: usize = 0;
+        var reclaimable: usize = self.free_sections;
+        for (self.live(), self.light[0..self.count]) |entry, light| if (!entry.dirty) {
+            assert(!entry.ready);
+            speculative += 1;
+            reclaimable += light.dense_count;
+        };
+        if (speculative == 0 or reclaimable < dense) return bound;
+        while (self.count == self.entries.len or self.free_sections < dense) {
+            var oldest: ?usize = null;
+            for (self.live(), 0..) |entry, at| {
+                if (!entry.dirty and (oldest == null or entry.stamp < self.entries[oldest.?].stamp)) oldest = at;
+            }
+            self.remove(oldest.?);
+            self.evicted += 1;
+        }
+    }
+
+    fn takeSection(self: *Handover) u32 {
+        assert(self.free_sections > 0);
+        for (self.held[0..self.held_count]) |page| {
+            if (self.free[page] == 0) continue;
+            const bit: u5 = @intCast(@ctz(self.free[page]));
+            self.free[page] &= ~(@as(u32, 1) << bit);
+            self.free_sections -= 1;
+            return page * @as(u32, per_page) + bit;
+        }
+        unreachable;
+    }
+
+    /// The bytes of a section in the pool. The pool's memory stays where it is, so any thread.
+    fn sectionBytes(self: *const Handover, place: u32) *[section_bytes]u8 {
+        return self.pool.memory[@as(usize, place) * section_bytes ..][0..section_bytes];
+    }
+
+    /// The light handed at `at`, borrowed while it is here.
+    fn view(self: *const Handover, at: usize, output: *Sections) void {
+        assert(at < self.count);
+        const entry = self.entries[at];
+        const light = &self.light[at];
+        output.* = .{};
+        for (0..2) |layer| for (0..entry.shape.sections()) |section| {
+            const slot = light.slots[layer][section];
+            output.light[layer][section] = if (light.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(slot) } else .{ .dense = self.sectionBytes(light.sections[slot]) };
+        };
+    }
+
+    /// Lets the light at `at` go, the last taking its place. Under `mutex`, any thread.
+    fn remove(self: *Handover, at: usize) void {
+        assert(at < self.count);
+        const light = &self.light[at];
+        for (light.sections[0..light.dense_count]) |place| {
+            const page = place / per_page;
+            const bit = @as(u32, 1) << @intCast(place % per_page);
+            assert(self.free[page] & bit == 0);
+            self.free[page] |= bit;
+            self.free_sections += 1;
+        }
+        self.count -= 1;
+        self.entries[at] = self.entries[self.count];
+        self.light[at] = self.light[self.count];
+    }
+
+    /// Gives the pool back the pages no light here holds. Under `mutex`, simulation thread.
+    fn trim(self: *Handover) void {
+        var at: usize = 0;
+        while (at < self.held_count) {
+            const page = self.held[at];
+            if (self.free[page] != all_free) {
+                at += 1;
+                continue;
+            }
+            self.free[page] = 0;
+            self.free_sections -= per_page;
+            self.pool.give(page);
+            self.held_count -= 1;
+            self.held[at] = self.held[self.held_count];
+        }
+    }
+
+    fn find(self: *Handover, key: Key, ready: bool) ?usize {
+        for (self.live(), 0..) |entry, at| {
+            if (entry.ready == ready and std.meta.eql(entry.key, key)) return at;
+        }
+        return null;
     }
 };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
@@ -213,8 +391,11 @@ const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, l
 
 /// `relit` counts relights asked of frames, `solved` relights solved on the tick, and `wide`,
 /// `unheld` and `roomless` relights sent to frames because the area outgrew the window, blocks of
-/// its window were not in memory, or there was no room for its light.
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
+/// its window were not in memory, or there was no room for its light. `unhanded` counts light not
+/// handed for want of room, and of it `slots_full` and `memory_full` light whose frame an edit left
+/// stale, by the bound it found no room under. `evicted` counts light handed only in case an edit
+/// beside it might, let go for light whose frame one did.
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0, taken_back: u64 = 0 };
 
 /// Columns across the window a relight is solved in on the tick: the columns it lights and one
 /// beyond them on each side, whose blocks reach them.
@@ -360,14 +541,9 @@ pub const MemoryLight = struct {
             .leaving = try allocator.alloc(Key, rows),
             .inputs = blocks.deps.inputs,
             .named = try allocator.alloc(Named, rows + in_flight),
-            .handover = .{
-                .entries = try allocator.alloc(Handed, Handover.slots(domains.simulation.maximum_radius)),
-                .used = try allocator.alloc(bool, Handover.slots(domains.simulation.maximum_radius)),
-                .bytes = try system.Reserved([capacity][section_bytes]u8).places(allocator, Handover.slots(domains.simulation.maximum_radius)),
-            },
+            .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius)),
         };
         @memset(self.unsent, .{});
-        @memset(self.handover.used, false);
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
         // Light is copied in before it is read, so none of it is written here.
@@ -397,7 +573,7 @@ pub const MemoryLight = struct {
             self.mutex.lockUncancelable(self.owner.deps.chunks.io);
             defer self.mutex.unlock(self.owner.deps.chunks.io);
             // Light of other rules is not sent even as trailing.
-            for (self.handover.entries) |*entry| {
+            for (self.handover.live()) |*entry| {
                 entry.stale = true;
                 entry.trails = false;
             }
@@ -458,7 +634,9 @@ pub const MemoryLight = struct {
         {
             self.mutex.lockUncancelable(self.owner.deps.chunks.io);
             defer self.mutex.unlock(self.owner.deps.chunks.io);
-            self.handed_any = std.mem.indexOfScalar(bool, self.handover.used, true) != null;
+            self.handed_any = self.handover.count != 0;
+            // Pages light no longer holds are the blocks' again before they ask for more.
+            self.handover.trim();
         }
         // What is asked of terrain is worked out from the store.
         self.blocks.write() catch |err| {
@@ -560,27 +738,23 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const handover = &self.handover;
-        const slot = for (handover.entries, handover.used, 0..) |entry, used, slot| {
-            if (used and !entry.ready and std.meta.eql(entry.key, key)) break slot;
-        } else return false;
-        const entry = &handover.entries[slot];
+        const at = handover.find(key, false) orelse return false;
+        const entry = handover.entries[at];
         if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) {
-            handover.used[slot] = false;
+            handover.remove(at);
             return false;
         }
         // A replayed tick takes back only light its record names, as the tick it replays found room
         // for it beside what the blocks keep. Light not taken back is made into its frame if no frame
         // is of it, and the column's light is read from frames once there is room.
         if (if (self.inputs.replaying()) self.namedAt(key) == null else !self.room()) {
-            if (entry.dirty) entry.ready = true else handover.used[slot] = false;
+            if (entry.dirty) handover.entries[at].ready = true else handover.remove(at);
             return false;
         }
-        handover.used[slot] = false;
         var sections: Sections = .{};
-        for (0..2) |layer| for (0..entry.shape.sections()) |section| {
-            const at = entry.slots[layer][section];
-            sections.light[layer][section] = if (entry.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(at) } else .{ .dense = &handover.bytes[slot][at] };
-        };
+        handover.view(at, &sections);
+        // Read before it goes: nothing takes its sections while the mutex is held.
+        defer handover.remove(at);
         self.light.load(row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
         if (entry.dirty) self.frame_stale.set(row);
         self.came(key, row, 1, if (self.inputs.verify) version(entry.shape, &sections) else 0);
@@ -648,18 +822,20 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         var waits = false;
-        for (self.handover.entries, self.handover.used) |*entry, *used| {
-            if (!used.* or entry.ready) {
-                waits = waits or used.*;
-                continue;
+        var at: usize = 0;
+        while (at < self.handover.count) {
+            const entry = &self.handover.entries[at];
+            if (entry.ready) {
+                waits = true;
+            } else if (!self.besideMemory(entry.key)) {
+                if (!entry.dirty) {
+                    self.handover.remove(at);
+                    continue;
+                }
+                entry.ready = true;
+                waits = true;
             }
-            if (self.besideMemory(entry.key)) continue;
-            if (!entry.dirty) {
-                used.* = false;
-                continue;
-            }
-            entry.ready = true;
-            waits = true;
+            at += 1;
         }
         return waits;
     }
@@ -752,7 +928,7 @@ pub const MemoryLight = struct {
     pub fn isIdle(self: *MemoryLight) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |entry, used| if (used and entry.ready) return false;
+        for (self.handover.live()) |entry| if (entry.ready) return false;
         return self.idle and self.op_count == 0 and self.working_count == 0 and self.results.count == 0;
     }
 
@@ -1274,8 +1450,8 @@ pub const MemoryLight = struct {
         if (!self.handed_any) return;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |*entry, used| {
-            if (used and entry.key.near(key)) entry.dirty = true;
+        for (self.handover.live()) |*entry| {
+            if (entry.key.near(key)) entry.dirty = true;
         }
     }
 
@@ -1289,7 +1465,7 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         // Light it took back when it came is never left behind: it was taken with the column.
-        for (self.handover.entries, self.handover.used) |entry, used| assert(!used or entry.ready or !std.meta.eql(entry.key, key));
+        assert(self.handover.find(key, false) == null);
         _ = self.store(key, row, shape, .{ .dirty = dirty });
     }
 
@@ -1304,32 +1480,31 @@ pub const MemoryLight = struct {
         return self.shapeOf(key.world);
     }
 
-    /// Copies a row's light into a free slot of the handover. Under `mutex`. Answers whether there
-    /// was room.
+    /// Copies a row's light into the handover. Light whose frame an edit left stale takes the room of
+    /// light handed only in case one beside it might. Under `mutex`. Answers whether there was room.
     fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false }) bool {
         var sections: Sections = .{};
         self.light.view(row, &sections);
-        const handover = &self.handover;
-        const slot = std.mem.indexOfScalar(bool, handover.used, false) orelse {
+        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails };
+        defer self.counters.evicted = self.handover.evicted;
+        self.handover.put(entry, &sections, self.handoverPages(), flags.dirty) catch |full| {
             self.counters.unhanded += 1;
+            if (flags.dirty) switch (full) {
+                error.HandoverSlotsFull => self.counters.slots_full += 1,
+                error.HandoverMemoryFull => self.counters.memory_full += 1,
+            };
             return false;
         };
-        const entry = &handover.entries[slot];
-        entry.* = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails };
-        var used: u8 = 0;
-        for (0..2) |layer| for (0..shape.sections()) |section| switch (sections.light[layer][section]) {
-            .uniform => |value| entry.slots[layer][section] = value,
-            .dense => |bytes| {
-                handover.bytes[slot][used] = bytes.*;
-                entry.slots[layer][section] = used;
-                entry.dense[layer] |= @as(u32, 1) << @intCast(section);
-                used += 1;
-            },
-        };
-        handover.used[slot] = true;
         self.handed_any = true;
         self.counters.handed += 1;
         return true;
+    }
+
+    /// Pages of the blocks' pool the handover may take more of. What the blocks keep to ask for their
+    /// next column stays free, and room for the light of every column that may be on its way and one
+    /// more at its densest, so `room` holds whatever the handover takes.
+    fn handoverPages(self: *const MemoryLight) usize {
+        return self.blocks.pool.freeCount() -| (self.blocks.keptPages() + (in_flight + 1) * column_pages + 1);
     }
 
     /// As the server stops, before its stop's commit: the light of every column here whose frame an
@@ -1351,21 +1526,34 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const handover = &self.handover;
+        handover.trim();
         // Light handed as its column went waits for the columns beside it, which all go now.
-        for (handover.entries, handover.used) |*entry, *used| {
-            if (!used.* or entry.ready) continue;
-            if (entry.dirty and !entry.stale) entry.ready = true else used.* = false;
+        var at: usize = 0;
+        while (at < handover.count) {
+            const entry = &handover.entries[at];
+            if (!entry.ready) {
+                if (!entry.dirty or entry.stale) {
+                    handover.remove(at);
+                    continue;
+                }
+                entry.ready = true;
+            }
+            at += 1;
         }
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
             if (!self.frame_stale.isSet(change.row)) continue;
-            if (std.mem.indexOfScalar(bool, handover.used, false) == null) break;
             const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            const shape = self.handable(key, change.row) orelse {
+                self.frame_stale.unset(change.row);
+                continue;
+            };
+            // Without room it waits for the light handed to be made into frames, and with none
+            // handed its tile is solved when next needed.
+            if (!self.store(key, change.row, shape, .{ .dirty = true, .ready = true })) break;
             self.frame_stale.unset(change.row);
-            const shape = self.handable(key, change.row) orelse continue;
-            assert(self.store(key, change.row, shape, .{ .dirty = true, .ready = true }));
         }
-        const waits = std.mem.indexOfScalar(bool, handover.used, true) != null;
+        const waits = handover.count != 0;
         if (waits) self.handed_out.reset() else self.handed_out.set(io);
         return waits;
     }
@@ -1389,10 +1577,7 @@ pub const MemoryLight = struct {
             if (request.answer == .asked and std.meta.eql(request.key, key)) return true;
         }
         if (!self.handed_any) return false;
-        for (self.handover.entries, self.handover.used) |entry, used| {
-            if (used and entry.ready and std.meta.eql(entry.key, key)) return true;
-        }
-        return false;
+        return self.handover.find(key, true) != null;
     }
 
     /// Terrain thread. Every column `awaited` answers yes for now, sorted, at most
@@ -1408,8 +1593,8 @@ pub const MemoryLight = struct {
                 out[count] = request.key;
                 count += 1;
             }
-            if (self.handed_any) for (self.handover.entries, self.handover.used) |entry, used| {
-                if (!used or !entry.ready) continue;
+            if (self.handed_any) for (self.handover.live()) |entry| {
+                if (!entry.ready) continue;
                 out[count] = entry.key;
                 count += 1;
             };
@@ -1427,9 +1612,7 @@ pub const MemoryLight = struct {
     pub fn askFrame(self: *MemoryLight, key: Key) Coming {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |entry, used| {
-            if (used and entry.ready and std.meta.eql(entry.key, key)) return .coming;
-        }
+        if (self.handover.find(key, true) != null) return .coming;
         for (self.requests[0..self.request_count], 0..) |request, at| {
             if (!std.meta.eql(request.key, key)) continue;
             if (request.answer == .asked) return .coming;
@@ -1465,8 +1648,8 @@ pub const MemoryLight = struct {
     /// Under `mutex`.
     fn answerFor(self: *MemoryLight, key: Key) Request.Answer {
         // Light gone with the column is made into its frame now, not once those beside it are gone.
-        for (self.handover.entries, self.handover.used) |*entry, used| {
-            if (!used or entry.ready or !std.meta.eql(entry.key, key)) continue;
+        if (self.handover.find(key, false)) |at| {
+            const entry = &self.handover.entries[at];
             if (entry.stale) return .declined;
             entry.ready = true;
             entry.dirty = true;
@@ -1486,8 +1669,8 @@ pub const MemoryLight = struct {
     fn staleHanded(self: *MemoryLight, key: Key) void {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |*entry, used| {
-            if (!used or !entry.key.near(key)) continue;
+        for (self.handover.live()) |*entry| {
+            if (!entry.key.near(key)) continue;
             entry.stale = true;
             if (!entry.trails) continue;
             const row = self.rowOf(entry.key) orelse continue;
@@ -1583,17 +1766,12 @@ pub const MemoryLight = struct {
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const handover = &self.handover;
         var oldest: ?usize = null;
-        for (handover.entries, handover.used, 0..) |entry, used, slot| {
-            if (used and entry.ready and (oldest == null or entry.stamp < handover.entries[oldest.?].stamp)) oldest = slot;
+        for (handover.live(), 0..) |entry, at| {
+            if (entry.ready and (oldest == null or entry.stamp < handover.entries[oldest.?].stamp)) oldest = at;
         }
-        const slot = oldest orelse return null;
-        const entry = handover.entries[slot];
-        output.* = .{};
-        for (0..2) |layer| for (0..entry.shape.sections()) |section| {
-            const at = entry.slots[layer][section];
-            output.light[layer][section] = if (entry.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(at) } else .{ .dense = &handover.bytes[slot][at] };
-        };
-        return entry;
+        const at = oldest orelse return null;
+        handover.view(at, output);
+        return handover.entries[at];
     }
 
     /// What handed light is to its blocks as it is let go: still theirs, trailing them (an edit near
@@ -1604,13 +1782,14 @@ pub const MemoryLight = struct {
     pub fn releaseHanded(self: *MemoryLight, stamp: u64) Released {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |entry, *used| {
-            if (!used.* or entry.stamp != stamp) continue;
-            used.* = false;
+        for (self.handover.live(), 0..) |entry, at| {
+            if (entry.stamp != stamp) continue;
+            assert(entry.ready);
+            self.handover.remove(at);
             // As the server stops, no tick wakes the terrain thread for the next.
             if (self.left) {
                 const io = self.owner.deps.chunks.io;
-                if (std.mem.indexOfScalar(bool, self.handover.used, true) == null) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
+                if (self.handover.count == 0) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
             }
             return if (!entry.stale) .current else if (entry.trails) .trailing else .stale;
         }
@@ -1622,8 +1801,8 @@ pub const MemoryLight = struct {
     pub fn handedIn(self: *MemoryLight, world: u32, x: i32, z: i32, side: i32) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.entries, self.handover.used) |entry, used| {
-            if (used and entry.ready and entry.key.world == world and entry.key.x - x >= 0 and entry.key.x - x < side and entry.key.z - z >= 0 and entry.key.z - z < side) return true;
+        for (self.handover.live()) |entry| {
+            if (entry.ready and entry.key.world == world and entry.key.x - x >= 0 and entry.key.x - x < side and entry.key.z - z >= 0 and entry.key.z - z < side) return true;
         }
         return false;
     }
@@ -1744,3 +1923,112 @@ pub const MemoryLight = struct {
         results.count += 1;
     }
 };
+
+const test_shape: Shape = .{ .minimum = 0, .count = sections_max - 2, .skylight = true };
+
+/// Light of a column of the most sections with `dense` of them dense, each its own bytes.
+fn testLight(bytes: *[capacity][section_bytes]u8, dense: usize, seed: u8) Sections {
+    const shape = test_shape;
+    var sections: Sections = .{};
+    var made: usize = 0;
+    for (0..2) |layer| for (0..shape.sections()) |section| {
+        if (made == dense) {
+            sections.light[layer][section] = .{ .uniform = @intCast((layer * 7 + section) % 16) };
+            continue;
+        }
+        @memset(&bytes[made], seed +% @as(u8, @intCast(made)));
+        sections.light[layer][section] = .{ .dense = &bytes[made] };
+        made += 1;
+    };
+    assert(made == dense);
+    return sections;
+}
+
+fn testEntry(x: i32, stamp: u64, dirty: bool) Handed {
+    return .{ .key = .{ .world = 0, .x = x, .z = 0 }, .shape = test_shape, .stamp = stamp, .dirty = dirty };
+}
+
+fn expectHandedLight(handover: *Handover, x: i32, expected: *const Sections) !void {
+    const at = handover.find(.{ .world = 0, .x = x, .z = 0 }, false) orelse return error.TestHandedLightMissing;
+    var seen: Sections = .{};
+    handover.view(at, &seen);
+    for (0..2) |layer| for (0..handover.entries[at].shape.sections()) |section| switch (expected.light[layer][section]) {
+        .uniform => |value| try std.testing.expectEqual(value, seen.light[layer][section].uniform),
+        .dense => |bytes| try std.testing.expectEqualSlices(u8, bytes, seen.light[layer][section].dense),
+    };
+}
+
+test "handed light keeps its dense sections in pages of the pool, each given back once all of it is free" {
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var pool = try Pages.Pool.init(arena.allocator(), 4 * Pages.page_bytes);
+    var handover = try Handover.init(arena.allocator(), &pool, 8);
+    const bytes = try arena.allocator().create([8][capacity][section_bytes]u8);
+
+    // Uniform light takes no page.
+    const uniform = testLight(&bytes[0], 0, 0);
+    try handover.put(testEntry(0, 1, false), &uniform, 4, false);
+    try std.testing.expectEqual(pool.pageCount(), pool.freeCount());
+    try expectHandedLight(&handover, 0, &uniform);
+    // Each column's sections are its own, whatever goes around them.
+    var lights: [7]Sections = undefined;
+    for (&lights, 1..) |*light, x| {
+        light.* = testLight(&bytes[x], 9, @intCast(x * 16));
+        try handover.put(testEntry(@intCast(x), x + 1, true), light, 4, false);
+    }
+    // 63 sections, two pages.
+    try std.testing.expectEqual(pool.pageCount() - 2, pool.freeCount());
+    handover.remove(handover.find(.{ .world = 0, .x = 3, .z = 0 }, false).?);
+    handover.remove(handover.find(.{ .world = 0, .x = 0, .z = 0 }, false).?);
+    for (&lights, 1..) |*light, x| if (x != 3) try expectHandedLight(&handover, @intCast(x), light);
+    // Pages with light in them stay.
+    handover.trim();
+    try std.testing.expectEqual(pool.pageCount() - 2, pool.freeCount());
+    while (handover.count > 0) handover.remove(handover.count - 1);
+    handover.trim();
+    try std.testing.expectEqual(pool.pageCount(), pool.freeCount());
+    try std.testing.expectEqual(@as(usize, 0), handover.free_sections);
+}
+
+test "handed light past its slots or pages is refused, and light whose frame is stale takes the room of light handed in case" {
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var pool = try Pages.Pool.init(arena.allocator(), 2 * Pages.page_bytes);
+    var handover = try Handover.init(arena.allocator(), &pool, 3);
+    const bytes = try arena.allocator().create([capacity][section_bytes]u8);
+
+    // One page allowed: 32 sections.
+    try handover.put(testEntry(1, 1, false), &testLight(bytes, 10, 1), 1, false);
+    try handover.put(testEntry(2, 2, false), &testLight(bytes, 10, 2), 1, false);
+    try handover.put(testEntry(3, 3, true), &testLight(bytes, 10, 3), 1, false);
+    try std.testing.expectEqual(pool.pageCount() - 1, pool.freeCount());
+    // Slots full: light handed in case is refused, and takes no room from any.
+    try std.testing.expectError(error.HandoverSlotsFull, handover.put(testEntry(4, 4, false), &testLight(bytes, 0, 4), 1, false));
+    // Light whose frame is stale lets the oldest handed in case go.
+    const stale = testLight(bytes, 5, 5);
+    try handover.put(testEntry(5, 5, true), &stale, 0, true);
+    try std.testing.expectEqual(@as(u64, 1), handover.evicted);
+    try std.testing.expect(handover.find(.{ .world = 0, .x = 1, .z = 0 }, false) == null);
+    try expectHandedLight(&handover, 5, &stale);
+    // Slots full, and letting the one in case go makes no room enough for 30 sections: nothing goes.
+    try std.testing.expectError(error.HandoverSlotsFull, handover.put(testEntry(6, 6, true), &testLight(bytes, 30, 6), 0, true));
+    try std.testing.expectEqual(@as(usize, 3), handover.count);
+    try std.testing.expectEqual(@as(u64, 1), handover.evicted);
+    // A slot free but no page to take: memory is the bound.
+    handover.remove(handover.find(.{ .world = 0, .x = 3, .z = 0 }, false).?);
+    try std.testing.expectError(error.HandoverMemoryFull, handover.put(testEntry(6, 6, true), &testLight(bytes, 30, 6), 0, true));
+    try std.testing.expectEqual(@as(usize, 2), handover.count);
+    // A page more allowed is room.
+    const wide = testLight(bytes, 30, 7);
+    try handover.put(testEntry(7, 7, true), &wide, 1, true);
+    try expectHandedLight(&handover, 7, &wide);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeCount());
+    // The pool itself has none: memory is the bound, whatever is allowed.
+    handover.remove(handover.find(.{ .world = 0, .x = 2, .z = 0 }, false).?);
+    try std.testing.expectError(error.HandoverMemoryFull, handover.put(testEntry(8, 8, true), &testLight(bytes, 40, 8), 8, true));
+    // Light whose frame is stale is never let go for more of it.
+    for (handover.live()) |entry| try std.testing.expect(entry.dirty);
+    try std.testing.expectEqual(@as(u64, 1), handover.evicted);
+}

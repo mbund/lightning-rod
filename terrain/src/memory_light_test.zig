@@ -37,7 +37,8 @@ const Fixture = struct {
     terrain: *chunks.Chunks,
     dimension: worlds.Worlds.Dimension,
     players: Players,
-    records: [1]Players.Player = @splat(.{}),
+    /// As many players as the many-player test places, the rest of the tests placing the first.
+    records: [16]Players.Player = @splat(.{}),
     domains: *Domains,
     blocks: *WorldBlocks,
     digests: lightning_rod.Digests = .{},
@@ -115,7 +116,11 @@ const Fixture = struct {
     }
 
     fn place(self: *Fixture, x: i32, z: i32) void {
-        self.domains.simulation.move(0, .{ .world = 0, .x = x, .z = z, .radius = 1 });
+        self.placePlayer(0, x, z);
+    }
+
+    fn placePlayer(self: *Fixture, slot: u32, x: i32, z: i32) void {
+        self.domains.simulation.move(slot, .{ .world = 0, .x = x, .z = z, .radius = 1 });
     }
 
     /// A tick, then what the terrain thread does before the next.
@@ -395,6 +400,49 @@ test "a frame made from the light a column had as it went equals one solved from
         }
     }
     try testing.expect(compared > 0 and asked > 0);
+}
+
+test "the light of columns many players' edits left frames stale goes to frames as they all leave at once, none solved" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    const allocator = fixture.arena.allocator();
+    var read = try chunks.Light.Workspace.init(allocator);
+    const players = fixture.records.len;
+    try testing.expect(players >= 16);
+    // Apart, each in its own columns.
+    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 0);
+    try fixture.settle();
+    // Each lights the middle of its column, which leaves the frames of the nine around it stale.
+    for (0..players) |slot| {
+        const x: i32 = @intCast(slot * 10 * 16 + 8);
+        try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = 20, .z = 8 }, .state = state("minecraft:glowstone") }}, .{});
+    }
+    try fixture.settle();
+    try testing.expectEqual(players * 49, try fixture.expectAllExact());
+    // All of them go in one tick.
+    fixture.handed_count = 0;
+    const handed = fixture.memory().counters.handed;
+    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);
+    try fixture.settle();
+    const counters = fixture.memory().counters;
+    try testing.expectEqual(@as(u64, 0), counters.slots_full);
+    try testing.expectEqual(@as(u64, 0), counters.memory_full);
+    try testing.expect(counters.handed - handed >= players * 9);
+    // The frame of every column around an edit was made from the light it went with, not solved.
+    for (0..players) |slot| for (0..9) |index| {
+        const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;
+        const z: i32 = @as(i32, @intCast(index / 3)) - 1;
+        for (fixture.handed[0..fixture.handed_count]) |column| {
+            if (column.x == x and column.z == z) break;
+        } else {
+            std.debug.print("no frame made from handed light column={d},{d}\n", .{ x, z });
+            return error.TestUnexpectedResult;
+        }
+    };
+    // And each is the frame its tile solved from blocks makes.
+    try testing.expect(try fixture.expectHandedSolved(allocator, &read) >= players * 9);
+    try testing.expectEqual(players * 49, try fixture.expectAllExact());
 }
 
 /// The columns listed as awaited are sorted, each awaited, and these keys listed when awaited.
