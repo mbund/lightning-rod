@@ -656,11 +656,14 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
         const reason = why orelse continue;
         taken[@backingInt(reason)] += 1;
         const since = clock.now();
-        // What a crash now leaves: the last commit synced, and every write since, as the kernel
-        // keeps a process's writes it was handed.
-        try server.store.waitDurable(server.store.lastCommit());
-        try tape.keepTables(server.keeper, &server.store);
-        try tape.crashAfter(tick, reason, try groundOf(&server));
+        var ground: tape_module.Ground = undefined;
+        // Terrain's writes, which the tick does not wait on, can fail the store on a full disk:
+        // the crash's reads then meet a bound, as the tick's own steps do.
+        if (try boundOf(server.failure(crashPoint(&server, tape, &ground)))) |bound| {
+            tape.bound = .{ .reason = bound, .armed = armed, .reached = tick };
+            break;
+        }
+        try tape.crashAfter(tick, reason, ground);
         const image = deterministic.disk.image(.{ .mode = .persist });
         // The last tick's crash waits for the stop after it, which the check holds to it.
         if (reason == .last) {
@@ -960,6 +963,14 @@ fn blocksHash(bytes: []const u8) !u64 {
         hasher.update(std.mem.sliceAsBytes(&states));
     }
     return hasher.final();
+}
+
+/// What a crash after the tick leaves: the last commit synced, and every write since, as the
+/// kernel keeps a process's writes it was handed, the keeper's tables and the ground the store holds.
+fn crashPoint(server: *Server, tape: *Tape, ground: *tape_module.Ground) !void {
+    try server.store.waitDurable(server.store.lastCommit());
+    try tape.keepTables(server.keeper, &server.store);
+    ground.* = try groundOf(server);
 }
 
 /// The fuzz ground as the chunk store holds it, after a tick's commit or before the first tick.

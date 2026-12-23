@@ -92,6 +92,18 @@ test "a kernel that dies under the server fails it with an I/O error, and its di
     }.change);
 }
 
+test "a full disk that fails the chunk store under terrain's writes is a bound at a crash's reads" {
+    // A coverage guided input (CI run 51195838565): its disk fills, terrain's next write fails the
+    // chunk store, and the tick's own steps pass before a crash reads the ground from it.
+    const explorers = [_]fuzz.Explorer{fuzz.registry.create()};
+    var bytes: [16 * 1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&bytes);
+    const agreed = try fuzz.harness.runBytes(std.heap.page_allocator, std.testing.io, @embedFile("inputs/full_disk_ground.bytes"), &explorers, &writer);
+    std.debug.print("{s}", .{writer.buffered()});
+    try std.testing.expect(agreed);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " bound=DiskFull") != null);
+}
+
 /// Whether a server of the fuzzer's scene opens with `bytes` of entity memory past what players
 /// take.
 fn opensWith(bytes: usize) !bool {
