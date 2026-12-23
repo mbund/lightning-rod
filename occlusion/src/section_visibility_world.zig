@@ -274,6 +274,9 @@ const View = struct {
 
     origin: Source = undefined,
     source_dirty: bool = false,
+    // The masks are what a whole flood from `origin` over the topology as it is now decides,
+    // so a source made again that floods the same way may take them as they are.
+    masks_valid: bool = false,
 
     ready: bool = false,
     revision: u64 = 0,
@@ -864,6 +867,8 @@ pub const World = struct {
     started: u64 = 0,
     completed: u64 = 0,
     shared: u64 = 0,
+    /// Views whose source was made again after edits and flooded as before, so kept their masks.
+    restored_sources: u64 = 0,
     radius: i32,
     grid: chunk_horizon.Index,
 
@@ -1459,11 +1464,14 @@ pub const World = struct {
         };
         if (occupancy_changed or flags_changed) {
             const box = sectionBox(column, offset);
-            // Views flood over each section's topology and read whether it is all air or all
-            // stone, nothing else of it: blocks that move within a section and leave those as
-            // they were change no view. Sources near it read its cells, so they are made again.
-            if (flags_changed or shape_changed or before.paths != data.topology.paths) {
-                self.invalidateViews(column.world, box);
+            // Views flood over each section's topology alone: blocks that move within a section
+            // and leave its paths as they were change no view. Where it turned all air, all stone
+            // or neither with the same paths, its views flood the same, so they are looked at again
+            // and keep their masks. Sources near it read its cells, so they are made again.
+            if (before.paths != data.topology.paths) {
+                self.invalidateViews(column.world, box, false);
+            } else if (flags_changed or shape_changed) {
+                self.invalidateViews(column.world, box, true);
             } else self.views_kept += 1;
             self.refreshSources(column.world, box);
         }
@@ -1661,6 +1669,7 @@ pub const World = struct {
         self.query.capture_frontier = view.capture_frontier;
         const key = view.key.?;
         view.ready = false;
+        view.masks_valid = false;
         self.outdated = false;
         const side: usize = @intCast(key.radius * 2 + 1);
         if (view.origin.cells == 1 << 13 and view.origin.starts[13] == 0 and key.section.y >= key.minimum and key.section.y < key.minimum + @as(i32, @intCast(key.count))) {
@@ -1742,6 +1751,7 @@ pub const World = struct {
         self.recordMasks(destination, input.masks);
         if (target.capture_frontier) self.recordOutgoing(destination, input.outgoing);
         target.ready = true;
+        target.masks_valid = true;
         target.revision += @intFromBool(!unchanged);
         self.shared += 1;
         self.rememberSource(destination);
@@ -1765,6 +1775,32 @@ pub const World = struct {
             return true;
         }
         return false;
+    }
+
+    /// Takes `origin`, made again for the view after edits near its source, when it floods
+    /// as the view's own did: from the same section, cells, starts and eye over the topology
+    /// the masks were decided on. The masks stand, as the flood would decide them again, and
+    /// the view is ready as after that flood. False when the view must flood.
+    pub fn restoreSource(self: *World, index: usize, origin: *const Source, minimum: i32, count: usize, radius: i32) bool {
+        assert(self.active == null and index < self.views.len);
+        const view = &self.views[index];
+        if (!view.masks_valid) return false;
+        const key = view.key.?;
+        const before = &view.origin;
+        if (!std.meta.eql(key.section, origin.section) or key.minimum != minimum or key.count != count or key.radius != radius) return false;
+        if (before.precision != origin.precision or before.cells != origin.cells or !std.mem.eql(u6, &before.starts, &origin.starts) or !std.meta.eql(before.eye, origin.eye)) return false;
+        assert(std.meta.eql(view.masks_key.?, key));
+        view.key.?.component = origin.component;
+        view.masks_key = view.key;
+        if (origin != &view.origin) view.origin = origin.*;
+        view.source_dirty = false;
+        view.ready = true;
+        // A flood that decides the masks again changes none of them.
+        view.mask_changes.setRangeValue(.{ .start = 0, .end = view.mask_changes.bit_length }, false);
+        view.revision += 1;
+        self.restored_sources += 1;
+        self.rememberSource(index);
+        return true;
     }
 
     fn forgetSource(self: *World, index: usize) void {
@@ -2067,6 +2103,7 @@ pub const World = struct {
         if (enabled) {
             @memset(view.outgoing, 0);
             view.ready = false;
+            view.masks_valid = false;
             if (self.active == index) self.outdated = true;
         }
     }
@@ -2074,6 +2111,7 @@ pub const World = struct {
     fn finish(self: *World) void {
         const index = self.active.?;
         self.views[index].ready = !self.outdated;
+        self.views[index].masks_valid = !self.outdated;
         self.views[index].revision += 1;
         self.completed += 1;
         self.active = null;
@@ -2083,6 +2121,7 @@ pub const World = struct {
 
     pub fn invalidateView(self: *World, index: usize) void {
         self.views[index].ready = false;
+        self.views[index].masks_valid = false;
         if (self.active == index) self.outdated = true;
     }
 
@@ -2223,19 +2262,24 @@ pub const World = struct {
             }
         }
         if (unresolved) {
-            self.invalidateViews(world, box);
+            self.invalidateViews(world, box, false);
             self.refreshSources(world, box);
         }
     }
 
-    fn invalidateViews(self: *World, world: u32, box: geometry.Box) void {
+    /// Views that may see `box` are out of date. With `masks_stand`, what changed there decides
+    /// the same floods, so the views are only looked at again: they keep their masks, and a flood
+    /// under way goes on.
+    fn invalidateViews(self: *World, world: u32, box: geometry.Box, masks_stand: bool) void {
         for (self.views, 0..) |*entry, index| {
             const key = entry.key orelse continue;
             if (key.section.world != world) continue;
             const at = key.section;
             if (@divFloor(box.minimum[0], 16) > at.x + key.radius + 1 or @divFloor(box.maximum[0] - 1, 16) < at.x - key.radius - 1 or
                 @divFloor(box.minimum[2], 16) > at.z + key.radius + 1 or @divFloor(box.maximum[2] - 1, 16) < at.z - key.radius - 1) continue;
-            self.invalidateView(index);
+            if (!masks_stand) {
+                self.invalidateView(index);
+            } else if (self.active != index) entry.ready = false;
         }
     }
 
@@ -2336,7 +2380,10 @@ fn finishView(world: *World, index: usize) !void {
         if (world.active == null) {
             const key = world.views[index].key.?;
             var origin: Source = undefined;
-            const source = world.source(key.section.world, key.minimum, key.count, world.views[index].origin.point, &origin) orelse return error.MissingSource;
+            const view = &world.views[index];
+            const source = world.narrowSource(key.section.world, key.minimum, key.count, view.origin.point, view.origin.precision, &origin) orelse return error.MissingSource;
+            // As streaming does: a view whose source floods as before keeps its masks.
+            if (world.restoreSource(index, source, key.minimum, key.count, key.radius)) continue;
             world.begin(index, source, key.minimum, key.count, key.radius);
         }
         if (!world.ready(index)) try std.testing.expectEqual(@as(usize, 0), world.advance().requests.len);
@@ -2519,4 +2566,106 @@ test "seeded edits keep views equal to fresh visibility, sweeping again only whe
         try std.testing.expectEqualSlices(u32, fresh.views[0].masks, incremental.views[0].masks);
     }
     try std.testing.expect(kept > 50 and swept > 20);
+}
+
+test "edits beside a head's source keep its view where the source floods as before, equal to fresh visibility" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const radius = 2;
+    const height = 3;
+    const area: visibility.Grid = .{ .minimum = .{ -radius, 0, -radius }, .size = .{ 2 * radius + 1, height, 2 * radius + 1 } };
+    const states = try allocator.alloc([4096]u16, area.count());
+    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
+    var random = std.Random.DefaultPrng.init(0x4e57);
+    // Stone with a room around the head and two tunnels out of it.
+    for (states, 0..) |*blocks, node| {
+        const at = area.position(node);
+        @memset(blocks, stone);
+        // A tunnel along x through the head's row, and one along z through its column.
+        if (at[1] == 1 and at[2] == 0) for (0..16) |x| for (8..10) |y| for (8..10) |z| {
+            blocks[y * 256 + z * 16 + x] = 0;
+        };
+        if (at[1] == 1 and at[0] == 0) for (0..16) |z| for (8..10) |y| for (8..10) |x| {
+            blocks[y * 256 + z * 16 + x] = 0;
+        };
+        if (at[0] == 0 and at[1] == 1 and at[2] == 0) for (2..14) |y| for (2..14) |z| for (2..14) |x| {
+            blocks[y * 256 + z * 16 + x] = 0;
+        };
+    }
+    var incremental = try World.init(allocator, .{ .columns = 25, .views = 1, .radius = radius, .mixed_sections = area.count() });
+    var fresh = try World.init(allocator, .{ .columns = 25, .views = 1, .radius = radius, .mixed_sections = area.count() });
+    const head: [3]i32 = .{ 4, 25, 4 };
+    for ([_]*World{ &incremental, &fresh }) |world| {
+        for (states, 0..) |*blocks, node| {
+            const at = area.position(node);
+            world.learnSection(.{ .world = 0, .x = at[0], .z = at[2], .minimum = 0 }, height, @intCast(at[1]), .{ .dense = blocks });
+        }
+        var origin: Source = undefined;
+        const source = world.narrowSource(0, 0, height, head, .head, &origin).?;
+        try std.testing.expect(source.eye != null);
+        world.begin(0, source, 0, height, radius);
+        try finishView(world, 0);
+    }
+    var restored: usize = 0;
+    var swept: usize = 0;
+    for (0..300) |_| {
+        // In the source's sections: single blocks, walls across a section, or a shell around the
+        // head that cuts it off from the tunnels and leaves every section's topology as it was.
+        var node: usize = undefined;
+        while (true) {
+            node = random.random().uintLessThan(usize, states.len);
+            const at = area.position(node);
+            if (@abs(at[0]) <= 1 and @abs(at[2]) <= 1) break;
+        }
+        const block: u16 = if (random.random().boolean()) stone else 0;
+        var low: [3]usize = undefined;
+        var high: [3]usize = undefined;
+        const kind = random.random().uintLessThan(u8, 4);
+        if (kind == 0) {
+            node = area.index(.{ 0, 1, 0 }).?;
+            low = .{ 2, 7, 2 };
+            high = .{ 7, 12, 7 };
+            for (low[1]..high[1]) |y| for (low[2]..high[2]) |z| for (low[0]..high[0]) |x| {
+                const inside = x > low[0] and x < high[0] - 1 and y > low[1] and y < high[1] - 1 and z > low[2] and z < high[2] - 1;
+                if (!inside) states[node][y * 256 + z * 16 + x] = block;
+            };
+        } else {
+            const local = random.random().uintLessThan(usize, 4096);
+            low = .{ local % 16, local / 256, local / 16 % 16 };
+            high = .{ low[0] + 1, low[1] + 1, low[2] + 1 };
+            if (kind == 1) {
+                const axis = random.random().uintLessThan(usize, 3);
+                for (0..3) |other| if (other != axis) {
+                    low[other] = 0;
+                    high[other] = 16;
+                };
+            }
+            // Never the block the head is in.
+            if (std.meta.eql(area.position(node), .{ 0, 1, 0 }) and low[0] <= 4 and high[0] > 4 and low[1] <= 9 and high[1] > 9 and low[2] <= 4 and high[2] > 4) continue;
+            for (low[1]..high[1]) |y| for (low[2]..high[2]) |z| for (low[0]..high[0]) |x| {
+                states[node][y * 256 + z * 16 + x] = block;
+            };
+        }
+        const at = area.position(node);
+        const origin = [3]i32{ at[0] * 16, at[1] * 16, at[2] * 16 };
+        const box: geometry.Box = .{
+            .minimum = .{ origin[0] + @as(i32, @intCast(low[0])), origin[1] + @as(i32, @intCast(low[1])), origin[2] + @as(i32, @intCast(low[2])) },
+            .maximum = .{ origin[0] + @as(i32, @intCast(high[0])), origin[1] + @as(i32, @intCast(high[1])), origin[2] + @as(i32, @intCast(high[2])) },
+        };
+        const restored_before = incremental.restored_sources;
+        const started_before = incremental.started;
+        for ([_]*World{ &incremental, &fresh }) |world| {
+            world.changed(0, 0, box, world == &incremental);
+            world.learnSection(.{ .world = 0, .x = at[0], .z = at[2], .minimum = 0 }, height, @intCast(at[1]), .{ .dense = &states[node] });
+            world.settleChanges();
+        }
+        fresh.invalidateView(0);
+        try finishView(&incremental, 0);
+        try finishView(&fresh, 0);
+        try std.testing.expectEqualSlices(u32, fresh.views[0].masks, incremental.views[0].masks);
+        restored += @intFromBool(incremental.restored_sources != restored_before);
+        swept += @intFromBool(incremental.started != started_before);
+    }
+    try std.testing.expect(restored > 50 and swept > 50);
 }

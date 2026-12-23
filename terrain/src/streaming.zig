@@ -868,6 +868,7 @@ pub const Streaming = struct {
     sweeps_started: metrics.Counter = .{},
     sweeps_completed: metrics.Counter = .{},
     sweeps_shared: metrics.Counter = .{},
+    sweeps_restored: metrics.Counter = .{},
     section_builds: metrics.Counter,
     packet_summaries: metrics.Counter,
     concealed_sections: metrics.Counter,
@@ -1144,6 +1145,7 @@ pub const Streaming = struct {
             .sweeps_started = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.started", .description = "Visibility snapshots started" }),
             .sweeps_completed = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.completed", .description = "Visibility snapshots completed" }),
             .sweeps_shared = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.shared", .description = "Completed visibility snapshots copied between equivalent observers" }),
+            .sweeps_restored = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.restored", .description = "Views kept without a sweep when edits left their source flooding as before" }),
             .section_builds = try deps.metrics.counter(.{ .name = "streaming.visibility.section_builds", .description = "Section face connectivity rebuilt" }),
             .packet_summaries = try deps.metrics.counter(.{ .name = "streaming.encoding.summaries", .description = "Section packet summaries prepared" }),
             .topology = .{
@@ -1474,6 +1476,7 @@ pub const Streaming = struct {
         const started = self.geometry.started;
         const completed = self.geometry.completed;
         const shared = self.geometry.shared;
+        const restored_sources = self.geometry.restored_sources;
         defer {
             self.section_builds.add(self.geometry.builds - builds);
             self.packet_summaries.add(self.encoding.summary_builds - summaries);
@@ -1490,6 +1493,7 @@ pub const Streaming = struct {
             self.sweeps_started.add(self.geometry.started - started);
             self.sweeps_completed.add(self.geometry.completed - completed);
             self.sweeps_shared.add(self.geometry.shared - shared);
+            self.sweeps_restored.add(self.geometry.restored_sources - restored_sources);
         }
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
@@ -4155,6 +4159,18 @@ pub const Streaming = struct {
                 // Slow heads get rays from their head cell. Fast heads keep section-wide reuse.
                 source.origin = self.geometry.narrowSource(view.world, dimension.minimumSection(), dimension.sectionCount(), point, source.pace.precision(), &self.origin_scratch);
                 if (source.origin == null) return false;
+            }
+            // A view edits left flooding as before keeps its masks, as a flood would decide them again.
+            if (self.geometry.restoreSource(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index))) {
+                source.origin = self.geometry.sourceSnapshot(index);
+                source.known = source.origin.?.supports(view.world, point);
+                if (source.known) {
+                    self.source_players.remove(index);
+                    self.refreshVisibility(index);
+                } else source.origin = null;
+                self.pending = true;
+                self.changed.set(self.io);
+                return true;
             }
             {
                 const timing = self.cpu.visibility.start();
