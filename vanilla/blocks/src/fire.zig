@@ -206,13 +206,19 @@ pub const Fire = struct {
         }
         try deps.world_blocks.on(.placed, &.{self.states.soul_fire}, .init(Fire, self, soulFirePlaced));
         try deps.world_blocks.on(.shape, &.{self.states.soul_fire}, .init(Fire, self, soulFireShape));
-        const lava = try deps.random_ticks.addSet();
-        for (0..registry.block_state_names.len) |index| {
-            if (deps.block_definitions.get(@intCast(index)).fluid == .lava) deps.random_ticks.include(lava, @intCast(index));
-        }
-        try deps.random_ticks.register(.{ .selected = lava }, .init(Fire, self, lavaRandomTick));
+        try registerRandomTicks(deps.random_ticks, deps.block_definitions, .init(Fire, self, lavaRandomTick));
         try registerBodies(deps.levels);
         return self;
+    }
+
+    /// Lava ticks randomly to set fire around it. The rule reads only the block definitions, so a
+    /// tool counts what it selects as the server does, without a simulation.
+    pub fn registerRandomTicks(ticking: *random_ticks.RandomTicks.Registry, blocks: *const Blocks, lava_tick: random_ticks.Handler) !void {
+        const lava = try ticking.addSet();
+        for (0..registry.block_state_names.len) |index| {
+            if (blocks.get(@intCast(index)).fluid == .lava) ticking.include(lava, @intCast(index));
+        }
+        try ticking.register(.{ .selected = lava }, lava_tick);
     }
 
     /// What fire does to the bodies inside it, which fixtures without fire's ticks register too.

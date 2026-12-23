@@ -140,6 +140,9 @@ pub const Growth = struct {
         levels: *Levels,
     };
 
+    /// What runs when each random tick rule hits.
+    pub const RandomTickHandlers = struct { grass: random_ticks.Handler, sugar_cane: random_ticks.Handler, leaves: random_ticks.Handler };
+
     deps: Dependencies,
     leaves_tick: ticks.Kind,
     sugar_cane_tick: ticks.Kind,
@@ -163,7 +166,11 @@ pub const Growth = struct {
         try deps.block_definitions.registry.onChange(self, readTags);
         self.leaves_tick = try deps.ticks.register("minecraft:leaves", .block, .init(Growth, self, leavesTick));
         self.sugar_cane_tick = try deps.ticks.register("minecraft:sugar_cane", .block, .init(Growth, self, sugarCaneTick));
-        try self.registerRandomTicks(deps.random_ticks);
+        try registerRandomTicks(deps.random_ticks, deps.block_definitions, .{
+            .grass = .init(Growth, self, grassRandomTick),
+            .sugar_cane = .init(Growth, self, sugarCaneRandomTick),
+            .leaves = .init(Growth, self, leavesRandomTick),
+        });
         for (tables.kinds, 0..) |kind, index| {
             const state = [1]u16{@intCast(index)};
             switch (kind) {
@@ -202,8 +209,10 @@ pub const Growth = struct {
 
     /// Random ticks reach only cells a hit could change: grass that dies or has dirt to spread
     /// to, sugar cane that can grow, and leaves that decay. A hit on any other of them does
-    /// nothing in vanilla.
-    fn registerRandomTicks(self: *Growth, ticking: *random_ticks.RandomTicks.Registry) !void {
+    /// nothing in vanilla. The rules read only the block definitions, so a tool counts what they
+    /// select as the server does, without a simulation.
+    pub fn registerRandomTicks(ticking: *random_ticks.RandomTicks.Registry, blocks: *const Blocks, handlers: RandomTickHandlers) !void {
+        ensureTables();
         const grass = try ticking.addSet();
         const dirt = try ticking.addSet();
         // What grass and dirt cannot live under: grass under it dies, and dirt under it is
@@ -217,10 +226,10 @@ pub const Growth = struct {
             const state: u16 = @intCast(index);
             if (tables.kinds[state] == .grass) ticking.include(grass, state);
             if (state == tables.dirt) ticking.include(dirt, state);
-            if (!self.livesUnder(tables.grass[0], state)) ticking.include(cover, state);
-            if (self.physics(state).fluid == .water) ticking.include(water, state);
+            if (!livesUnderIn(blocks, tables.grass[0], state)) ticking.include(cover, state);
+            if (blocks.get(state).fluid == .water) ticking.include(water, state);
             if (tables.kinds[state] == .sugar_cane) ticking.include(sugar_cane, state);
-            if (self.physics(state).air) ticking.include(air, state);
+            if (blocks.get(state).air) ticking.include(air, state);
             if (tables.kinds[state] == .leaves and tables.distance[state] == 7 and !tables.persistent[state]) ticking.include(decaying, state);
         }
         // SpreadingSnowyBlock.randomTick: grass dies when covered, and otherwise tries cells
@@ -237,7 +246,7 @@ pub const Growth = struct {
             .{ .offset = .{ .of = 1, .by = .{ 0, 1, 0 } } },
             .{ .either = .{ 7, 8 } },
         };
-        try ticking.register(.{ .selected = grass, .nodes = &grass_nodes }, .init(Growth, self, grassRandomTick));
+        try ticking.register(.{ .selected = grass, .nodes = &grass_nodes }, handlers.grass);
         // SugarCaneBlock.randomTick: cane grows into air above it until it is three tall.
         const sugar_cane_nodes = [_]random_ticks.Node{
             .{ .set = air },
@@ -249,9 +258,9 @@ pub const Growth = struct {
             .{ .not = 5 },
             .{ .both = .{ 1, 6 } },
         };
-        try ticking.register(.{ .selected = sugar_cane, .nodes = &sugar_cane_nodes }, .init(Growth, self, sugarCaneRandomTick));
+        try ticking.register(.{ .selected = sugar_cane, .nodes = &sugar_cane_nodes }, handlers.sugar_cane);
         // LeavesBlock.randomTick: leaves no log holds decay.
-        try ticking.register(.{ .selected = decaying }, .init(Growth, self, leavesRandomTick));
+        try ticking.register(.{ .selected = decaying }, handlers.leaves);
     }
 
     fn block(state: u16) u16 {
@@ -292,10 +301,14 @@ pub const Growth = struct {
     }
 
     fn livesUnder(self: *Growth, state: u16, above: u16) bool {
+        return livesUnderIn(self.deps.block_definitions, state, above);
+    }
+
+    fn livesUnderIn(blocks: *const Blocks, state: u16, above: u16) bool {
         if (above == tables.snow_layer) return true;
-        const fluid = self.physics(above);
+        const fluid = blocks.get(above);
         if (fluid.fluid != .none and fluid.amount == 8) return false;
-        const light = self.deps.block_definitions.light;
+        const light = blocks.light;
         const dampening: u8 = if (light.blocked(state, above, .up)) 16 else light.states[above].opacity;
         return dampening < 15;
     }
