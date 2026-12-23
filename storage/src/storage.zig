@@ -627,6 +627,7 @@ pub const DiskCache = struct {
         store.locations.clear();
         store.metadata = metadata;
         store.saved = metadata;
+        store.ahead = false;
         store.mutation += 1;
         store.failed = false;
         // A write that failed latched the file as unusable. The file is a new one now, and
@@ -635,7 +636,9 @@ pub const DiskCache = struct {
     }
 
     /// Complete all page writes before publishing allocation and namespace metadata.
-    /// Existing pages are written in place. No WAL or durability request is issued.
+    /// Existing pages are written in place. No WAL or durability request is issued. Pages
+    /// written since the last publish mark the header on disk first, so a file a crash or a
+    /// failed write leaves between the two is replaced when opened, not trusted.
     pub fn publish(self: *DiskCache) Error!void {
         const store = &self.store;
         assert(store.disposable);
@@ -661,10 +664,11 @@ pub const DiskCache = struct {
             }
             try store.writeDisposable(ids[0..count], owners[0..count], bytes[0..count]);
         }
-        if (std.meta.eql(store.metadata, store.saved)) return;
+        if (!store.ahead and std.meta.eql(store.metadata, store.saved)) return;
         const page = store.metadata.encode();
         try store.writeDisposable(&.{0}, &.{0}, &.{&page});
         store.saved = store.metadata;
+        store.ahead = false;
     }
 };
 
@@ -914,6 +918,9 @@ pub const Store = struct {
     opened: u64,
     caches: ?*DiskCache = null,
     disposable: bool = false,
+    /// A disposable store's header on disk says pages were written in place since it was
+    /// published. The next publish clears it.
+    ahead: bool = false,
     mutex: std.Io.Mutex = .init,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
     writer: std.Thread.Id = 0,
@@ -2081,6 +2088,15 @@ pub const Store = struct {
 
     fn writeDisposable(self: *Store, ids: []const u64, owners: []const u32, pages: []const []const u8) Error!void {
         assert(self.disposable and ids.len <= batch_size);
+        // The header says so before the first page goes ahead of it, and opening refuses a
+        // file whose header says so.
+        if (!self.ahead and std.mem.indexOfNone(u64, ids, &.{0}) != null) {
+            var marked = self.saved;
+            marked.sequence = 1;
+            const header = marked.encode();
+            try self.writeDisposable(&.{0}, &.{0}, &.{&header});
+            self.ahead = true;
+        }
         var requests: [batch_size]backend.Io.Write = undefined;
         var numbers: [batch_size]u64 = undefined;
         var count: usize = 0;

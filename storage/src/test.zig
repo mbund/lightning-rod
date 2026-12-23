@@ -713,6 +713,65 @@ test "corrupt disposable cache roots are discarded without changing the world" {
     try std.testing.expectEqual(@as(u64, 5), owner.lastTick());
 }
 
+test "a disposable cache written in place past its last publish, as a crash or a failed write leaves it, is replaced when opened" {
+    // CI run 51410896668: a full disk failed a cache write after the root was rewritten in place
+    // and before the page it named, and the next start allocated that page again under the root.
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "cache-ahead", .io_mode = .standard, .maximum_wal_pages = 64 };
+    const page: storage.Page = @splat(7);
+    {
+        var owner = try storage.Store.init(std.testing.allocator, io, options);
+        defer owner.deinit();
+        const cache = try owner.openCache(".cache", .{});
+        const space = try cache.openSpace("records");
+        var ids: [1]storage.PageId = undefined;
+        try space.allocatePages(&ids);
+        try space.writePages(&.{.{ .id = ids[0], .source = &page }});
+        try space.setRoot(ids[0]);
+        try cache.publish();
+        const rewritten: storage.Page = @splat(8);
+        try space.writePages(&.{.{ .id = ids[0], .source = &rewritten }});
+        // Closed before the publish that would vouch for it.
+    }
+    var owner = try storage.Store.init(std.testing.allocator, io, options);
+    defer owner.deinit();
+    const cache = try owner.openCache(".cache", .{});
+    const space = try cache.openSpace("records");
+    try std.testing.expectEqual(@as(?storage.PageId, null), try space.getRoot());
+}
+
+test "a published disposable cache opens with its pages" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "cache-published", .io_mode = .standard, .maximum_wal_pages = 64 };
+    const page: storage.Page = @splat(7);
+    var ids: [1]storage.PageId = undefined;
+    {
+        var owner = try storage.Store.init(std.testing.allocator, io, options);
+        defer owner.deinit();
+        const cache = try owner.openCache(".cache", .{});
+        const space = try cache.openSpace("records");
+        try space.allocatePages(&ids);
+        try space.writePages(&.{.{ .id = ids[0], .source = &page }});
+        try space.setRoot(ids[0]);
+        try cache.publish();
+        const rewritten: storage.Page = @splat(8);
+        try space.writePages(&.{.{ .id = ids[0], .source = &rewritten }});
+        try cache.publish();
+    }
+    var owner = try storage.Store.init(std.testing.allocator, io, options);
+    defer owner.deinit();
+    const cache = try owner.openCache(".cache", .{});
+    const space = try cache.openSpace("records");
+    try std.testing.expectEqual(@as(?storage.PageId, ids[0]), try space.getRoot());
+    var read: storage.Page = undefined;
+    try space.readPages(&.{.{ .id = ids[0], .destination = &read }});
+    try std.testing.expectEqual(@as(u8, 8), read[0]);
+}
+
 test "a cache page found damaged after the cache opened is corrupt and names no file, the world is not damaged" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

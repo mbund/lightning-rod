@@ -842,6 +842,8 @@ test "a cache written under another fragment table is emptied when opened" {
                 try space.readPages(&.{.{ .id = root, .destination = &page }});
                 page[70] = ~page[70];
                 try space.writePages(&.{.{ .id = root, .source = &page }});
+                // Published, as a build of another table would have left it.
+                try store.derived.publish();
                 try store.flush();
             },
             1 => {
