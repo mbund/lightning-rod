@@ -157,6 +157,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: world_import.Optio
 
 test {
     _ = fields;
+    _ = @import("level.zig");
 }
 
 test {

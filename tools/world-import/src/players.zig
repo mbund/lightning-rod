@@ -14,6 +14,13 @@ pub fn all(owner: *world_import.Import) !void {
     defer reader.deinit();
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
+    // The game rules file first, as each file the reader loads takes the place of the last.
+    const rules_path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "data", "minecraft", "game_rules.dat" });
+    const rules_document = reader.loadFile(rules_path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    const respawn_radius = if (rules_document) |doc| try level.respawnRadius(doc) else null;
     const level_path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "level.dat" });
     const level_document = reader.loadFile(level_path) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -21,7 +28,7 @@ pub fn all(owner: *world_import.Import) !void {
     };
     if (level_document) |doc| {
         const data = doc.childNamed("Data") orelse return error.InvalidLevelData;
-        try level.read(owner, doc, data);
+        try level.read(owner, doc, data, respawn_radius);
         if (data.childNamed(doc.nodes, "Player")) |player| try one(owner, scratch.allocator(), doc, player);
     }
     const path = try std.fs.path.join(owner.allocator, &.{ owner.options.input, "playerdata" });

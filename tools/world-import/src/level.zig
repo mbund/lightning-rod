@@ -14,19 +14,57 @@ fn rule(doc: nbt.Document, data: nbt.Node, name: []const u8) !bool {
     return error.InvalidGameRule;
 }
 
-pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node) !void {
-    const game_rules = data.childNamed(doc.nodes, "GameRules");
-    const radius = if (game_rules) |rules| if (rules.childNamed(doc.nodes, "spawnRadius")) |value| try std.fmt.parseInt(i32, try value.string(), 10) else 10 else 10;
+/// The respawn radius in a world's own game rules file, data/minecraft/game_rules.dat, where
+/// worlds keep their game rules once they no longer sit in level.dat, or none where it is unset.
+pub fn respawnRadius(doc: nbt.Document) !?i32 {
+    const data = doc.childNamed("data") orelse return error.InvalidGameRules;
+    const value = data.childNamed(doc.nodes, "minecraft:respawn_radius") orelse return null;
+    return std.math.cast(i32, try fields.integer(value)) orelse error.InvalidGameRules;
+}
+
+const Placed = struct { dimension: []const u8, definition: vanilla.Spawn.Definition };
+
+/// Where players join, as level.dat keeps it: a `spawn` compound of a dimension, a position and a
+/// yaw, as RespawnData.CODEC writes it in 26.x, or SpawnX, SpawnY, SpawnZ and SpawnAngle in the
+/// overworld, as 1.21.x wrote it. Its radius is the respawn radius rule: from the game rules file
+/// where the world has one, else level.dat's GameRules spawnRadius, else vanilla's 10. A level.dat
+/// with neither form is refused, rather than given a spawn the world never had.
+fn spawn(doc: nbt.Document, data: nbt.Node, respawn_radius: ?i32) !Placed {
+    const rules = data.childNamed(doc.nodes, "GameRules");
+    const old_radius = if (rules) |found| if (found.childNamed(doc.nodes, "spawnRadius")) |value| try std.fmt.parseInt(i32, try value.string(), 10) else null else null;
+    const radius = respawn_radius orelse old_radius orelse 10;
+    if (data.childNamed(doc.nodes, "spawn")) |compound| {
+        const position = try (try fields.field(doc, compound, "pos")).intArray();
+        if (position.len() != 3) return error.InvalidSpawn;
+        return .{
+            .dimension = try (try fields.field(doc, compound, "dimension")).string(),
+            .definition = .{
+                .position = .{ .x = position.get(0), .y = position.get(1), .z = position.get(2) },
+                .angle = @floatCast(try fields.number(try fields.field(doc, compound, "yaw"))),
+                .radius = radius,
+            },
+        };
+    }
+    if (data.childNamed(doc.nodes, "SpawnX") == null) return error.MissingSpawn;
     const angle: f32 = if (data.childNamed(doc.nodes, "SpawnAngle")) |value| @floatCast(try fields.number(value)) else 0;
-    try owner.spawn.set(owner.worlds.find("minecraft:overworld").?.id, .{
-        .position = .{
-            .x = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnX", 0)) orelse return error.InvalidSpawn,
-            .y = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnY", 64)) orelse return error.InvalidSpawn,
-            .z = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnZ", 0)) orelse return error.InvalidSpawn,
+    return .{
+        .dimension = "minecraft:overworld",
+        .definition = .{
+            .position = .{
+                .x = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnX", 0)) orelse return error.InvalidSpawn,
+                .y = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnY", 64)) orelse return error.InvalidSpawn,
+                .z = std.math.cast(i32, try fields.optionalInt(doc, data, "SpawnZ", 0)) orelse return error.InvalidSpawn,
+            },
+            .angle = angle,
+            .radius = radius,
         },
-        .angle = angle,
-        .radius = radius,
-    });
+    };
+}
+
+pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node, respawn_radius: ?i32) !void {
+    const placed = try spawn(doc, data, respawn_radius);
+    const world = owner.worlds.find(placed.dimension) orelse return error.InvalidSpawn;
+    try owner.spawn.set(world.id, placed.definition);
     var clock: vanilla.Time = .{ .game_time = try fields.optionalInt(doc, data, "Time", 0), .day_time = try fields.optionalInt(doc, data, "DayTime", 0), .daylight_cycle = try rule(doc, data, "doDaylightCycle"), .resources = owner.workspace.resources };
     // The import commits as of tick zero, where the server begins.
     try clock.write(try owner.store.openSpace(vanilla.Time.id), 0);
@@ -94,4 +132,79 @@ fn difficulty(doc: nbt.Document, data: nbt.Node) !vanilla.Difficulty {
     }
     const id = try fields.optionalInt(doc, data, "Difficulty", 2);
     return .{ .level = @fromBackingInt(@intCast(@as(u2, @truncate(@as(u8, @bitCast(@as(i8, @truncate(id)))))))), .locked = try fields.optionalInt(doc, data, "DifficultyLocked", 0) != 0 };
+}
+
+const Layout = enum { compound, keys, none };
+
+/// A level.dat's Data with its spawn in one layout, parsed into `nodes`.
+fn levelData(bytes: []u8, nodes: []nbt.Node, layout: Layout) !struct { nbt.Document, nbt.Node } {
+    var frames: [8]nbt.WriteFrame = undefined;
+    var writer = nbt.Writer.init(bytes, &frames);
+    try writer.beginNamedCompound("");
+    try writer.beginNamedCompound("Data");
+    try writer.putLong("Time", 90000);
+    switch (layout) {
+        .compound => {
+            try writer.beginNamedCompound("spawn");
+            try writer.putIntArray("pos", &.{ 16, 64, 80 });
+            try writer.putFloat("yaw", 37.5);
+            try writer.putFloat("pitch", 0);
+            try writer.putString("dimension", "minecraft:overworld");
+            try writer.endCompound();
+        },
+        .keys => {
+            try writer.putInt("SpawnX", -123);
+            try writer.putInt("SpawnY", 72);
+            try writer.putInt("SpawnZ", 456);
+            try writer.putFloat("SpawnAngle", 12.5);
+            try writer.beginNamedCompound("GameRules");
+            try writer.putString("spawnRadius", "7");
+            try writer.endCompound();
+        },
+        .none => {},
+    }
+    try writer.endCompound();
+    try writer.endCompound();
+    var stack: [16]nbt.Frame = undefined;
+    const doc = try nbt.scan_named(try writer.finish(), nodes, &stack);
+    return .{ doc, doc.childNamed("Data").? };
+}
+
+test "the spawn is read from level.dat as 26.x and as 1.21.x keep it, and none is refused" {
+    var bytes: [1024]u8 = undefined;
+    var nodes: [64]nbt.Node = undefined;
+
+    const compound, const compound_data = try levelData(&bytes, &nodes, .compound);
+    const placed = try spawn(compound, compound_data, 3);
+    try std.testing.expectEqualStrings("minecraft:overworld", placed.dimension);
+    try std.testing.expectEqualDeep(vanilla.Spawn.Definition{ .position = .{ .x = 16, .y = 64, .z = 80 }, .angle = 37.5, .radius = 3 }, placed.definition);
+    // No respawn radius rule anywhere is vanilla's default.
+    try std.testing.expectEqual(@as(i32, 10), (try spawn(compound, compound_data, null)).definition.radius);
+
+    const keys, const keys_data = try levelData(&bytes, &nodes, .keys);
+    const old = try spawn(keys, keys_data, null);
+    try std.testing.expectEqualStrings("minecraft:overworld", old.dimension);
+    try std.testing.expectEqualDeep(vanilla.Spawn.Definition{ .position = .{ .x = -123, .y = 72, .z = 456 }, .angle = 12.5, .radius = 7 }, old.definition);
+    // The game rules file is the newer place for the rule, and wins.
+    try std.testing.expectEqual(@as(i32, 0), (try spawn(keys, keys_data, 0)).definition.radius);
+
+    const none, const none_data = try levelData(&bytes, &nodes, .none);
+    try std.testing.expectError(error.MissingSpawn, spawn(none, none_data, null));
+}
+
+test "the respawn radius is read from the game rules file, and none where it is unset" {
+    var bytes: [256]u8 = undefined;
+    var frames: [8]nbt.WriteFrame = undefined;
+    var nodes: [16]nbt.Node = undefined;
+    var stack: [8]nbt.Frame = undefined;
+    for ([_]?i32{ 4, null }) |radius| {
+        var writer = nbt.Writer.init(&bytes, &frames);
+        try writer.beginNamedCompound("");
+        try writer.beginNamedCompound("data");
+        try writer.putByte("minecraft:keep_inventory", 0);
+        if (radius) |value| try writer.putInt("minecraft:respawn_radius", value);
+        try writer.endCompound();
+        try writer.endCompound();
+        try std.testing.expectEqual(radius, try respawnRadius(try nbt.scan_named(try writer.finish(), &nodes, &stack)));
+    }
 }
