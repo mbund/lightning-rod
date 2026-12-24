@@ -5,7 +5,8 @@
 //! Rows handed over go to the log, and at once into their tables, whose pages the store rewrites
 //! in place until they are committed. The log alone makes them durable: a commit ends with a
 //! marker, synced while the keeper goes on. The store commits its pages now and then, at a marker
-//! that is synced and with nothing past it applied, and the log before that is not needed again.
+//! with nothing past it applied, and the log before that is not needed again. Nothing the keeper
+//! does between commits waits for a sync: reads and rows handed over go on while one is out.
 //!
 //! Every commit writes its marker, but only a commit with rows, or the first one without rows after
 //! one with rows, is synced. A commit without rows after one without rows changes nothing a crash
@@ -131,6 +132,7 @@ pub const Keeper = struct {
     const apply_max = 1024;
 
     const EntryKind = enum(u32) { skip, rows, commit, call };
+    const Roll = enum { none, waiting, ending, naming };
     const Entry = extern struct { length: u32, kind: u32, argument: u64 };
 
     /// Work another thread waits for the keeper to do, in its place among what was handed over.
@@ -195,13 +197,21 @@ pub const Keeper = struct {
     rows_before: bool = true,
     durable_tick: std.atomic.Value(u64),
     sync_active: bool = false,
+    /// Where a roll is, the log's syncs its own until it is done: none, waiting for the sync under
+    /// way, the ended segment's last sync, then the next segment's and the directory's.
+    roll: Roll = .none,
+    /// The commits in the segment the roll ended, and the tick of the last.
+    roll_logged: u64 = 0,
+    roll_tick: u64 = 0,
     synced_mutex: std.Io.Mutex = .init,
     synced_changed: std.Io.Condition = .init,
 
     /// Where the log was as the store last committed its pages, and that commit while under way:
     /// the log before it is not needed once it is durable.
     settled_end: log_module.Position = 0,
-    settling: ?struct { commit: storage.CommitId, segment: u64 } = null,
+    settling: ?struct { commit: storage.CommitId, position: log_module.Position } = null,
+    /// Where the log was as of the store's last durable commit.
+    settled_durable: log_module.Position = 0,
     last_tick: u64,
     /// What the log held was left out as it was opened.
     left_out: bool,
@@ -272,7 +282,7 @@ pub const Keeper = struct {
         const continues = control.commit == @backingInt(store.lastCommit());
         const left_out = !continues and recovery.written;
         if (left_out) std.log.warn("event=log_left_out reason=store_committed_since commit={d} expected={d}", .{ @backingInt(store.lastCommit()), control.commit });
-        if (continues and control.segment != 0) recovery.from(control.segment, store.damage, lost);
+        if (continues and control.segment != 0) recovery.from(control.segment, control.position, store.damage, lost);
         const recovered: Replayed = if (continues) try replay(allocator, &recovery, store, resources, control) else .{};
         const tick = @max(recovered.tick orelse 0, store.lastTick());
         const next: Control = .{
@@ -582,13 +592,31 @@ pub const Keeper = struct {
     /// What a failed write or sync of the log gives: a full disk names its segment. The store names
     /// its own files.
     fn logFailure(self: *Keeper, err: anyerror) anyerror {
-        return switch (err) {
-            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig, error.DiskFull => {
-                var buffer: [std.fs.max_name_bytes]u8 = undefined;
-                return storage.Damage.diskFull(self.store.damage, self.log.fileName(&buffer));
+        var buffer: [std.fs.max_name_bytes]u8 = undefined;
+        return fileFailure(self.store.damage, err, self.log.fileName(&buffer));
+    }
+
+    /// A failed sync names the file it covered: the ended segment while a roll waits for its last
+    /// sync, the next once it has its name.
+    fn syncFailure(self: *Keeper, err: anyerror) anyerror {
+        var buffer: [std.fs.max_name_bytes]u8 = undefined;
+        return fileFailure(self.store.damage, err, switch (self.roll) {
+            .none => self.log.fileName(&buffer),
+            .waiting, .ending => self.log.endedFileName(&buffer),
+            .naming => self.log.fileName(&buffer),
+        });
+    }
+
+    /// A full disk names the file as damage does, which stops the server. Any other failure is
+    /// told with the file before it stops it.
+    fn fileFailure(damage: ?*storage.Damage, err: anyerror, file: []const u8) anyerror {
+        switch (err) {
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig, error.DiskFull => return storage.Damage.diskFull(damage, file),
+            else => {
+                std.log.warn("event=log_failed file={s} error={t}", .{ file, err });
+                return err;
             },
-            else => err,
-        };
+        }
     }
 
     fn fail(self: *Keeper, err: anyerror) void {
@@ -1047,12 +1075,69 @@ pub const Keeper = struct {
             audit.committed_rows = self.rows_in_commit;
         }
         self.rows_in_commit = false;
+        // A roll always has a sync of its own under way.
+        assert(self.roll == .none or self.sync_active);
         if (!self.sync_active) try self.syncOrPublish();
-        // The store commits its pages only here, between one commit and the next, and only once
-        // the log has all of it synced: when what a crash would replay reaches its budget.
-        if (self.settling == null and self.unsettled() >= self.settleBudget()) {
-            while (self.sync_active) try self.pollSync(true);
-            try self.settle();
+        // The store commits its pages only here, between one commit and the next, when what a
+        // crash would replay reaches its budget. A roll may be under way still, as it outlives the
+        // settle it began with: the control then names the segment that roll ended.
+        if (self.settling == null and self.unsettled() >= self.settleBudget()) try self.settle();
+    }
+
+    /// The log begins its next segment, under a name no reader takes for one, and its syncs are
+    /// the roll's until the segment is named and synced: the ended one's last sync once the sync
+    /// under way is done, then the name.
+    fn beginRoll(self: *Keeper) !void {
+        assert(self.roll == .none);
+        self.log.beginNext() catch |err| {
+            var buffer: [std.fs.max_name_bytes]u8 = undefined;
+            return fileFailure(self.store.damage, err, self.log.nextFileName(&buffer));
+        };
+        self.defined = .empty;
+        self.roll = .waiting;
+        self.roll_logged = self.logged;
+        self.roll_tick = self.last_tick;
+        if (!self.sync_active) try self.endSegment();
+    }
+
+    /// The ended segment's last sync: every commit in it is durable once it is done.
+    fn endSegment(self: *Keeper) !void {
+        assert(self.roll == .waiting and !self.sync_active);
+        self.syncing = self.roll_logged;
+        self.syncing_tick = self.roll_tick;
+        self.log.counters.fsyncs.add(1);
+        try self.syncs.submit(&.{.{ .sync_data = self.log.ended.? }});
+        self.sync_active = true;
+        self.roll = .ending;
+    }
+
+    /// The ended segment is whole: the next takes its name, and it and the directory are synced,
+    /// after which a control may name it. The commits written to it so far are durable with them.
+    fn nameSegment(self: *Keeper) !void {
+        assert(self.roll == .ending and !self.sync_active);
+        self.log.nameNext() catch |err| {
+            var buffer: [std.fs.max_name_bytes]u8 = undefined;
+            return fileFailure(self.store.damage, err, self.log.nextFileName(&buffer));
+        };
+        self.syncing = self.logged;
+        self.syncing_tick = self.last_tick;
+        self.log.counters.fsyncs.add(2);
+        try self.syncs.submit(&.{ .{ .sync = self.log.file }, .{ .sync = self.log.directoryFile() } });
+        self.sync_active = true;
+        self.roll = .naming;
+    }
+
+    /// What follows a sync's end: the roll's next step if one is under way, or else the next sync.
+    fn afterSync(self: *Keeper) !void {
+        assert(!self.sync_active);
+        switch (self.roll) {
+            .none => try self.syncOrPublish(),
+            .waiting => try self.endSegment(),
+            .ending => try self.nameSegment(),
+            .naming => {
+                self.roll = .none;
+                try self.syncOrPublish();
+            },
         }
     }
 
@@ -1069,11 +1154,11 @@ pub const Keeper = struct {
     fn pollSync(self: *Keeper, wait: bool) !void {
         if (!self.sync_active) return;
         if (wait) {
-            self.syncs.drain() catch |err| return self.logFailure(err);
-        } else if (!(self.syncs.poll() catch |err| return self.logFailure(err))) return;
+            self.syncs.drain() catch |err| return self.syncFailure(err);
+        } else if (!(self.syncs.poll() catch |err| return self.syncFailure(err))) return;
         self.sync_active = false;
         self.publishDurable(self.syncing, self.syncing_tick);
-        try self.syncOrPublish();
+        try self.afterSync();
     }
 
     /// With no sync under way: one begun if a commit logged since the last needs it, or else every
@@ -1105,31 +1190,38 @@ pub const Keeper = struct {
         return @as(u64, self.store.walUse().limit) * storage.page_size / 2;
     }
 
-    /// The store commits its pages as of the last marker, and the log begins a segment, so what is
-    /// before it can go once the store is durable.
+    /// The store commits its pages as of the last marker, and the log rolls there if no roll is
+    /// under way. Nothing waits for a sync. The control names the last segment whose name and
+    /// header are synced: recovery reads from it, or from the next if it is gone, when that one
+    /// begins by the marker. The log need not be synced to the marker: a store durable past the
+    /// log recovers that much more, and replay begins at the marker, past the log's end or not.
     fn settle(self: *Keeper) !void {
-        assert(!self.sync_active and self.synced.load(.monotonic) == self.logged);
-        try self.log.roll();
-        self.defined = .empty;
-        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment, .commit = nextCommit(self.store) });
+        const named = if (self.roll == .none) self.log.segment else self.log.segment - 1;
+        const position = self.log.end();
+        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = position, .segment = named, .commit = nextCommit(self.store) });
         const id = try self.store.commit(self.last_tick);
         try self.store.submitSync(id);
         self.counters.settles.add(1);
-        self.settled_end = self.log.end();
-        self.settling = .{ .commit = id, .segment = self.log.segment };
+        self.settled_end = position;
+        self.settling = .{ .commit = id, .position = position };
+        if (self.roll == .none) try self.beginRoll();
     }
 
+    /// The store's commit durable, the segments before the newest named one go once it begins by
+    /// the commit's marker: recovery reads none of them.
     fn pollSettled(self: *Keeper) !void {
-        const pending = self.settling orelse return;
-        try self.store.progress();
-        if (!self.store.isDurable(pending.commit)) return;
-        try self.log.cut(pending.segment);
-        self.settling = null;
+        if (self.settling) |pending| {
+            try self.store.progress();
+            if (!self.store.isDurable(pending.commit)) return;
+            self.settled_durable = pending.position;
+            self.settling = null;
+        }
+        if (self.roll == .none and self.log.oldest < self.log.segment and self.log.start <= self.settled_durable) try self.log.cut(self.log.segment);
     }
 
     /// Everything in the store is durable, and the log holds nothing. With the keeper not running.
     fn settleNow(self: *Keeper) !void {
-        assert(self.thread == null and !self.sync_active and self.synced.load(.monotonic) == self.logged);
+        assert(self.thread == null and !self.sync_active and self.roll == .none and self.synced.load(.monotonic) == self.logged);
         try self.log.flush();
         try self.log.roll();
         self.defined = .empty;
@@ -1138,6 +1230,7 @@ pub const Keeper = struct {
         try self.store.waitDurable(try self.store.commit(self.last_tick));
         try self.log.cut(self.log.segment);
         self.settled_end = self.log.end();
+        self.settled_durable = self.settled_end;
         self.settling = null;
     }
 };

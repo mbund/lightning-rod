@@ -58,6 +58,9 @@ pub const Log = struct {
     buffer: []u8,
     buffered: usize = 0,
     hash: std.hash.Wyhash = .init(0),
+    /// The segment written before the next began, open until it is synced whole and the next
+    /// takes its name.
+    ended: ?std.Io.File = null,
     /// Bytes of each kind of entry appended, headers counted, and files synced.
     counters: Counters = .{},
 
@@ -69,9 +72,25 @@ pub const Log = struct {
         return std.fmt.bufPrint(buffer, "{s}.log.{d:0>12}", .{ name, number }) catch unreachable;
     }
 
-    /// The name of the segment written now.
+    /// The next segment's name until the one before it is whole: no reader takes it for one.
+    fn nextName(buffer: []u8, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "{s}.log.next", .{name}) catch unreachable;
+    }
+
+    /// The name of the file written now: the next segment's until it takes its own.
     pub fn fileName(self: *const Log, buffer: []u8) []const u8 {
+        if (self.ended != null) return nextName(buffer, self.name);
         return segmentName(buffer, self.name, self.segment);
+    }
+
+    /// The name the next segment has until the one before is whole.
+    pub fn nextFileName(self: *const Log, buffer: []u8) []const u8 {
+        return nextName(buffer, self.name);
+    }
+
+    /// The name of the segment before the one written now.
+    pub fn endedFileName(self: *const Log, buffer: []u8) []const u8 {
+        return segmentName(buffer, self.name, self.segment - 1);
     }
 
     /// A new segment for a new run, after whatever is there. Its header is synced before it
@@ -94,11 +113,18 @@ pub const Log = struct {
             .written = 0,
             .buffer = buffer,
         };
+        // A next segment a crash left unnamed holds nothing recovery reads.
+        var next: [name_max]u8 = undefined;
+        directory.deleteFile(io, nextName(&next, name)) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
         try self.begin();
         return self;
     }
 
     pub fn deinit(self: *Log, allocator: std.mem.Allocator) void {
+        if (self.ended) |file| file.close(self.io);
         self.file.close(self.io);
         allocator.free(self.buffer);
         allocator.free(self.name);
@@ -130,6 +156,7 @@ pub const Log = struct {
     /// closed once the next began: a roll that fails, as on a full disk, leaves the log with the
     /// segment it had, which its deinit closes, and no handle closed twice.
     pub fn roll(self: *Log) !void {
+        assert(self.ended == null);
         try self.flush();
         try self.file.sync(self.io);
         self.counters.fsyncs.add(1);
@@ -144,6 +171,42 @@ pub const Log = struct {
         }
         try self.begin();
         ended.close(self.io);
+    }
+
+    /// The roll's work with nothing waited on, between two commits: the next segment begins under
+    /// a name no reader takes for one, and what is appended goes to it from here. It takes its
+    /// name in `nameNext`, once the one that ended was synced whole, so a crash never finds a
+    /// segment of a run after a torn one, as `roll` keeps it.
+    pub fn beginNext(self: *Log) !void {
+        assert(self.ended == null and self.buffered == 0);
+        var buffer: [name_max]u8 = undefined;
+        const file = try self.directory.createFile(self.io, nextName(&buffer, self.name), .{ .read = true, .truncate = true });
+        errdefer file.close(self.io);
+        const start = self.end();
+        const header = encodeHeader(self.identity, self.run, self.segment + 1, start);
+        try file.writePositionalAll(self.io, &header, 0);
+        self.ended = self.file;
+        self.file = file;
+        self.segment += 1;
+        self.start = start;
+        self.written = header_bytes;
+        self.hash = .init(0);
+    }
+
+    /// The segment that ended was synced whole: the next takes its name, and the ended one is
+    /// closed. The name and the next's header are durable once that segment and the directory are
+    /// synced, which the caller asks for.
+    pub fn nameNext(self: *Log) !void {
+        var from: [name_max]u8 = undefined;
+        var to: [name_max]u8 = undefined;
+        try self.directory.rename(nextName(&from, self.name), self.directory, segmentName(&to, self.name, self.segment), self.io);
+        self.ended.?.close(self.io);
+        self.ended = null;
+    }
+
+    /// The directory the segments are in, as a file to sync.
+    pub fn directoryFile(self: *const Log) std.Io.File {
+        return .{ .handle = self.directory.handle, .flags = .{ .nonblocking = false } };
     }
 
     /// Segments before one go: what they held is in the store, synced.
@@ -241,6 +304,8 @@ pub const Recovery = struct {
     written: bool = false,
     /// The next segment is the one a store's control names, and must be there, sound.
     named: bool = false,
+    /// Where the control says reading begins.
+    position: Position = 0,
     damage: ?*storage.Damage = null,
     lost: ?[]const u8 = null,
 
@@ -262,10 +327,13 @@ pub const Recovery = struct {
     /// Reading begins at the segment a store's control names: what is before it is in the store.
     /// Its header was synced before the control naming it was. Missing, the store lost the commits
     /// the log was cut after, and `lost` names the store's file whose tail it took for torn, if
-    /// any. Unsound, the segment itself was damaged. Either way nothing may be replayed.
-    pub fn from(self: *Recovery, number: u64, damage: ?*storage.Damage, lost: ?[]const u8) void {
+    /// any. Unsound, the segment itself was damaged. Either way nothing may be replayed. A segment
+    /// named at its end goes once the next is named and synced, which then begins where the
+    /// control says and is read from instead.
+    pub fn from(self: *Recovery, number: u64, position: Position, damage: ?*storage.Damage, lost: ?[]const u8) void {
         assert(number != 0);
         self.next = number;
+        self.position = position;
         self.found = true;
         self.named = true;
         self.damage = damage;
@@ -303,6 +371,8 @@ pub const Recovery = struct {
     /// shows the damage came after it was whole, and that stops the server.
     pub fn segment(self: *Recovery) !?Segment {
         if (!self.found) return null;
+        // The segment named went after the next was named, which holds all from the control on.
+        if (self.named and try self.replaced(self.next)) self.next += 1;
         var buffer: [Log.name_max]u8 = undefined;
         const file_name = Log.segmentName(&buffer, self.name, self.next);
         const named = self.named;
@@ -350,6 +420,24 @@ pub const Recovery = struct {
         self.header_run = run;
         self.next += 1;
         return .{ .number = self.last, .start = start, .bytes = bytes[0..size], .commits = whole.end };
+    }
+
+    /// The segment of that number is gone, and a sound one after it begins by where reading does:
+    /// nothing the one gone held is read.
+    fn replaced(self: *const Recovery, number: u64) !bool {
+        var buffer: [Log.name_max]u8 = undefined;
+        if (self.directory.openFile(self.io, Log.segmentName(&buffer, self.name, number), .{})) |file| {
+            file.close(self.io);
+            return false;
+        } else |err| if (err != error.FileNotFound) return err;
+        const file = self.directory.openFile(self.io, Log.segmentName(&buffer, self.name, number + 1), .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer file.close(self.io);
+        var header: [header_bytes]u8 = undefined;
+        if (try file.readPositionalAll(self.io, &header, 0) != header.len) return false;
+        return self.sound(&header, number + 1) and std.mem.readInt(u64, header[40..48], .little) <= self.position;
     }
 
     /// A header that is this world's, as written, for the segment of that number.
