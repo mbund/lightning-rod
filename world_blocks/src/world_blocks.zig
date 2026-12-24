@@ -906,14 +906,19 @@ pub const WorldBlocks = struct {
         return (rows * (column_pages + light_column_pages) + (loads + 1) * column_pages + light_kept_pages) * Pages.page_bytes;
     }
 
-    /// `formatMemory`, or less if the machine has less left beside what the server reserved.
+    /// `formatMemory`, or less if the machine has less left as the server starts: what the kernel
+    /// counts available, or what the server's control group has left if less, beside what the
+    /// server reserved and has not touched yet, which takes from that as it is used.
     fn derivedMemory(deps: Dependencies, rows: usize, loads: usize) usize {
         const format = formatMemory(rows, loads);
+        const io = deps.chunks.io;
         const reserved = if (deps.memory) |memory| memory.reserved() else 0;
-        const usable = system.machine.usableMemory(deps.chunks.io);
-        const machine: usize = if (usable) |bytes| @intCast(@min(bytes -| reserved, std.math.maxInt(usize))) else format;
+        const untouched = reserved -| (system.machine.resident(io) orelse 0);
+        const left = system.machine.memoryLeft(io);
+        const machine: usize = if (left) |found| @intCast(@min(found.bytes -| untouched, std.math.maxInt(usize))) else format;
+        const bound: []const u8 = if (format <= machine) "format" else @tagName(left.?.bound);
         const chosen = std.mem.alignBackward(usize, @min(format, machine), Pages.page_bytes);
-        std.log.info("event=world_blocks_memory bytes={d} format_bytes={d} usable_bytes={?d} reserved_bytes={d} rows={d}", .{ chosen, format, usable, reserved, rows });
+        std.log.info("event=world_blocks_memory bytes={d} bound={s} format_bytes={d} left_bytes={?d} untouched_bytes={d} rows={d}", .{ chosen, bound, format, if (left) |found| found.bytes else null, untouched, rows });
         return chosen;
     }
 
