@@ -308,7 +308,11 @@ test "every column the store holds is counted once in the background, its record
         domains.tick();
         try loaded.tick();
         try random.tick();
-        for (0..8) |_| try terrain.poll();
+        // Each pass, as a terrain pass where nothing else had work.
+        for (0..8) |_| {
+            try terrain.poll();
+            _ = try terrain.countSaved();
+        }
     }
     try std.testing.expect(ticks > side * side / requests);
 

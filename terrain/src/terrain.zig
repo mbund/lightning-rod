@@ -13,8 +13,10 @@ pub const Terrain = struct {
     /// The terrain thread's work in the order a pass takes it, each step handing what it made to
     /// the next or to the tick: blocks generated, the chunk store's own work, the producer's steps,
     /// the send that reads what they made, block changes, then the light the tick asked for taken
-    /// and read. A thread runs whole passes. A test may run the tick between any two steps.
-    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, take_light, read_light };
+    /// and read. Last, saved columns counted in the background, only in a pass where nothing else
+    /// had work, so the count never stands before a send. A thread runs whole passes. A test may
+    /// run the tick between any two steps.
+    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, take_light, read_light, count };
 
     pub fn start(self: *Terrain) void {
         self.chunks.attach();
@@ -22,7 +24,11 @@ pub const Terrain = struct {
     }
 
     pub fn poll(self: *Terrain) !void {
-        for (std.enums.values(Step)) |which| _ = try self.step(which);
+        var progressed = false;
+        for (std.enums.values(Step)) |which| {
+            if (which == .count and progressed) continue;
+            progressed = try self.step(which) or progressed;
+        }
     }
 
     /// One step. Whether it did anything, as what makes the terrain thread run another pass.
@@ -37,6 +43,7 @@ pub const Terrain = struct {
             .blocks => try self.blocks.poll(self.io),
             .take_light => self.streaming.deps.lighting.takeMemory(),
             .read_light => try self.streaming.pollLight(),
+            .count => try self.chunks.countSaved(),
         };
     }
 

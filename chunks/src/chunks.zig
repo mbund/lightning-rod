@@ -1172,10 +1172,7 @@ pub const Chunks = struct {
         var cursor = self.topologies;
         while (cursor) |queue| : (cursor = queue.next) {
             const count = queue.claim(&queue.claimed);
-            if (count == 0) {
-                answered = try self.countSaved(queue) or answered;
-                continue;
-            }
+            if (count == 0) continue;
             const columns = queue.claimed[0..count];
             const answers = queue.found[0..count];
             // A failed read is answered too, so the asker does not wait, and stops the terrain
@@ -1191,10 +1188,22 @@ pub const Chunks = struct {
         return answered;
     }
 
+    /// Terrain thread, in a pass where nothing else had work. A batch of the store's columns for
+    /// each topology, as far as its budget lets. Whether it looked at any, which wakes the thread
+    /// for another pass, where everything else goes first again.
+    pub fn countSaved(self: *Chunks) !bool {
+        assert(self.ownsCurrentThread());
+        var counted = false;
+        var cursor = self.topologies;
+        while (cursor) |queue| : (cursor = queue.next) counted = try self.countSavedOf(queue) or counted;
+        if (counted) self.ready().set(self.io);
+        return counted;
+    }
+
     /// Terrain thread. A batch of the columns the store holds, as far as the topology's budget
     /// lets, counted as asked columns are and saved, unless their records hold. Nothing is
     /// answered. Whether it looked at any.
-    fn countSaved(self: *Chunks, queue: *topology.Topology) !bool {
+    fn countSavedOf(self: *Chunks, queue: *topology.Topology) !bool {
         const most = queue.takeSaved(topology.batch_max);
         if (most == 0) return false;
         var found: [topology.batch_max]Light.Column = undefined;
