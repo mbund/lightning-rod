@@ -1654,62 +1654,99 @@ pub const Space = struct {
                     const index = self.indexOf(.{ .world = world, .x = x, .z = z }) orelse continue;
                     const held = self.columns.at(index);
                     if (held.folded & folded == 0) continue;
-                    const start = found_count;
-                    var run_at = held.first_run;
-                    while (run_at != none) {
-                        const run_index = run_at;
-                        const run = self.runs.at(run_index);
-                        run_at = run.next;
-                        if (!kinds.has(run.kind)) continue;
-                        // A crowded run is read by the cells the query may meet entities from, made the
-                        // first time a lookup reads it crowded.
-                        if (self.read_cells and run.count > self.crowded) {
-                            if (run.cells == none) self.makeCells(run_index);
-                            if (run.cells != none) {
-                                run.looked = self.lookup_round;
-                                found_count = try self.findInCells(found, found_count, held, run, query, .{ first[1], last[1] });
-                                continue;
-                            }
-                        }
-                        var at = run.first;
-                        while (at != none) {
-                            const block = self.blocks.at(at);
-                            for (0..block.count) |r| {
-                                const row: u32 = @intCast(r);
-                                const section = coordinate(block.y[row]);
-                                if (section < first[1] or section > last[1]) continue;
-                                const half: f64 = block.half_width[row];
-                                const box_of_row: Box = .{
-                                    .min = .{ block.x[row] - half, block.y[row], block.z[row] - half },
-                                    .max = .{ block.x[row] + half, block.y[row] + block.height[row], block.z[row] + half },
-                                };
-                                if (!box_of_row.intersects(query)) continue;
-                                try found.ensure(found_count + 1);
-                                found.at(found_count).* = self.entryAt(block, row);
-                                found_count += 1;
-                            }
-                            at = block.next;
-                        }
-                    }
-                    try self.sortFound(found, start, found_count);
+                    var finds: Finds = .{ .found = found, .count = found_count };
+                    _ = try self.meetingIn(held, kinds, query, .{ first[1], last[1] }, &finds, Finds.add);
+                    try self.sortFound(found, found_count, finds.count);
+                    found_count = finds.count;
                 }
             }
         }
         for (0..found_count) |at| if (try visit(context, found.at(at).*)) return;
     }
 
-    /// The entities of a crowded run whose boxes meet a query, and whose sections are within
-    /// `sections`, found from the cells their feet may be in: an entity's box reaches no further
-    /// from its feet than the run's widest half width. The same entities reading all its blocks
-    /// finds, in another order, which `sortFound` then gives.
-    fn findInCells(self: *Space, found: *Array(Entry), start: usize, held: *const ColumnData, run: *const Run, query: Box, sections: [2]i32) !usize {
+    /// As `each`, in no order: for a visit whose effect is the same whichever comes first, as a
+    /// count up to a bound, which must not change the space. Each is visited as it is met, nothing
+    /// is found ahead or sorted, and the walk ends when `visit` returns that it stops.
+    pub fn eachAnyOrder(self: *Space, world: u32, query: Box, kinds: Kinds, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!bool) !void {
+        if (self.placed == 0) return;
+        const folded = kinds.fold();
+        const first: [3]i32 = .{ coordinate(query.min[0] - 2), coordinate(query.min[1] - 4), coordinate(query.min[2] - 2) };
+        const last: [3]i32 = .{ coordinate(query.max[0] + 2), coordinate(query.max[1]), coordinate(query.max[2] + 2) };
+        var x = first[0];
+        while (x <= last[0]) : (x += 1) {
+            var z = first[2];
+            while (z <= last[2]) : (z += 1) {
+                const index = self.indexOf(.{ .world = world, .x = x, .z = z }) orelse continue;
+                const held = self.columns.at(index);
+                if (held.folded & folded == 0) continue;
+                if (try self.meetingIn(held, kinds, query, .{ first[1], last[1] }, context, visit)) return;
+            }
+        }
+    }
+
+    /// What `each` keeps of a column's finds, to sort before any is visited.
+    const Finds = struct {
+        found: *Array(Entry),
+        count: usize,
+
+        fn add(finds: *Finds, entry: Entry) !bool {
+            try finds.found.ensure(finds.count + 1);
+            finds.found.at(finds.count).* = entry;
+            finds.count += 1;
+            return false;
+        }
+    };
+
+    /// Visits the entities of some kinds in a column whose boxes meet a query, and whose sections
+    /// are within `sections`, run by run in no order. Whether `visit` stopped the walk.
+    fn meetingIn(self: *Space, held: *const ColumnData, kinds: Kinds, query: Box, sections: [2]i32, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!bool) !bool {
+        var run_at = held.first_run;
+        while (run_at != none) {
+            const run_index = run_at;
+            const run = self.runs.at(run_index);
+            run_at = run.next;
+            if (!kinds.has(run.kind)) continue;
+            // A crowded run is read by the cells the query may meet entities from, made the first
+            // time a lookup reads it crowded.
+            if (self.read_cells and run.count > self.crowded) {
+                if (run.cells == none) self.makeCells(run_index);
+                if (run.cells != none) {
+                    run.looked = self.lookup_round;
+                    if (try self.meetingInCells(held, run, query, sections, context, visit)) return true;
+                    continue;
+                }
+            }
+            var at = run.first;
+            while (at != none) {
+                const block = self.blocks.at(at);
+                for (0..block.count) |r| {
+                    const row: u32 = @intCast(r);
+                    const section = coordinate(block.y[row]);
+                    if (section < sections[0] or section > sections[1]) continue;
+                    const half: f64 = block.half_width[row];
+                    const box_of_row: Box = .{
+                        .min = .{ block.x[row] - half, block.y[row], block.z[row] - half },
+                        .max = .{ block.x[row] + half, block.y[row] + block.height[row], block.z[row] + half },
+                    };
+                    if (!box_of_row.intersects(query)) continue;
+                    if (try visit(context, self.entryAt(block, row))) return true;
+                }
+                at = block.next;
+            }
+        }
+        return false;
+    }
+
+    /// As `meetingIn` for a crowded run, from the cells their feet may be in: an entity's box
+    /// reaches no further from its feet than the run's widest half width. The same entities
+    /// reading all its blocks meets, in another order, which `sortFound` then gives.
+    fn meetingInCells(self: *Space, held: *const ColumnData, run: *const Run, query: Box, sections: [2]i32, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!bool) !bool {
         // A thousandth of a block more, so rounding never leaves out a cell an entity is in.
         const reach: f64 = @as(f64, run.max_half) + 0.001;
         const base_x: f64 = @floatFromInt(@as(i64, held.column.x) * 16);
         const base_z: f64 = @floatFromInt(@as(i64, held.column.z) * 16);
-        const xs = cellSpan(query.min[0] - reach - base_x, query.max[0] + reach - base_x) orelse return start;
-        const zs = cellSpan(query.min[2] - reach - base_z, query.max[2] + reach - base_z) orelse return start;
-        var total = start;
+        const xs = cellSpan(query.min[0] - reach - base_x, query.max[0] + reach - base_x) orelse return false;
+        const zs = cellSpan(query.min[2] - reach - base_z, query.max[2] + reach - base_z) orelse return false;
         const heads = &self.cell_heads.at(run.cells).heads;
         for (zs[0]..zs[1] + 1) |cz| for (xs[0]..xs[1] + 1) |cx| {
             // Each entity a line: all that is tested, and all an entry is made of.
@@ -1725,19 +1762,17 @@ pub const Space = struct {
                     .max = .{ spot.x + half, spot.y + spot.height, spot.z + half },
                 };
                 if (!box_of_spot.intersects(query)) continue;
-                try found.ensure(total + 1);
-                found.at(total).* = .{
+                if (try visit(context, .{
                     .id = spot.id,
                     .slot = spot.slot,
                     .section = section,
                     .entered = spot.entered,
                     .position = spot.position(),
                     .shape = .{ .kind = spot.kind, .half_width = spot.half_width, .height = spot.height },
-                };
-                total += 1;
+                })) return true;
             }
         };
-        return total;
+        return false;
     }
 
     /// A column's finds in the order `before` gives. Entries never tie, so every sort gives the same
@@ -1867,6 +1902,44 @@ test "lookups meet entities in vanilla's order and pass over what does not meet"
     const in_column = try collect(space, .{ .min = .{ 0, 60, 0 }, .max = .{ 2, 70, 2 } }, &many);
     try testing.expectEqual(@as(usize, 66), in_column.len);
     for (in_column[1..], in_column[0 .. in_column.len - 1]) |later, earlier| try testing.expect(later > earlier);
+}
+
+test "a lookup in no order meets what the ordered one meets, and stops when asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator());
+    const space = &fixture.space;
+    var prng: std.Random.DefaultPrng = .init(0xc0de);
+    const random = prng.random();
+    // A crowd in one column, read by its cells, and a few scattered around it.
+    for (1..601) |at| try fixture.insert(at, .{ 4 + random.float(f64) * 8, 64 + random.float(f64) * 20, 4 + random.float(f64) * 8 });
+    for (601..641) |at| try fixture.insert(at, .{ -20 + random.float(f64) * 56, 64 + random.float(f64) * 20, -20 + random.float(f64) * 56 });
+    const Met = struct {
+        ids: [640]Id = @splat(0),
+        count: usize = 0,
+        stop_at: usize = std.math.maxInt(usize),
+        fn visit(met: *@This(), entry: Entry) anyerror!bool {
+            met.ids[met.count] = entry.id;
+            met.count += 1;
+            return met.count >= met.stop_at;
+        }
+    };
+    const ordered = try arena.allocator().alloc(Id, 640);
+    for (0..200) |_| {
+        const low: [3]f64 = .{ -16 + random.float(f64) * 40, 60 + random.float(f64) * 24, -16 + random.float(f64) * 40 };
+        const query: Box = .{ .min = low, .max = .{ low[0] + random.float(f64) * 6, low[1] + random.float(f64) * 6, low[2] + random.float(f64) * 6 } };
+        const expected = try collect(space, query, ordered);
+        var met: Met = .{};
+        try space.eachAnyOrder(0, query, .all, &met, Met.visit);
+        std.sort.pdq(Id, expected, {}, std.sort.asc(Id));
+        std.sort.pdq(Id, met.ids[0..met.count], {}, std.sort.asc(Id));
+        try testing.expectEqualSlices(Id, expected, met.ids[0..met.count]);
+        if (expected.len < 2) continue;
+        var stopped: Met = .{ .stop_at = expected.len / 2 };
+        try space.eachAnyOrder(0, query, .all, &stopped, Met.visit);
+        try testing.expectEqual(expected.len / 2, stopped.count);
+    }
 }
 
 test "a column's finds come out in the order sorting the entries themselves gives" {

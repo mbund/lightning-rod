@@ -964,7 +964,7 @@ pub const Mobs = struct {
     fn crowded(self: *Mobs, world: u32, query: body.Box, except: u32, found: u32, free: bool) !bool {
         if (found > cramming - 1) return true;
         var crowd: Crowd = .{ .mobs = self, .query = query, .except = except, .free = free, .count = found };
-        try self.places.space.each(world, .{ .min = query.min, .max = query.max }, player_kinds, &crowd, Crowd.visit);
+        try self.places.space.eachAnyOrder(world, .{ .min = query.min, .max = query.max }, player_kinds, &crowd, Crowd.visit);
         return crowd.count > cramming - 1;
     }
 
