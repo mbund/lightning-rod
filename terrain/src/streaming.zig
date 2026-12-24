@@ -907,6 +907,9 @@ pub const Streaming = struct {
     /// The ticks seen as each column was last sent its light whole from a frame, whose light is
     /// that of every tick seen: a patch of one of them is older than what the client holds.
     light_since: []u64,
+    /// The ticks seen as each column owed light from a frame that trails was last asked of light
+    /// in memory, which answers as a tick ends: it is asked again a tick later, not at every poll.
+    light_asked: []u64,
     /// The light sections a column sent again since `light_since` was sent from a frame, the last
     /// time as of `delivered_at`: a patch of those as old is older than what the client holds.
     light_revealed: []u32,
@@ -1131,6 +1134,8 @@ pub const Streaming = struct {
         @memset(delivered_at, 0);
         const light_since = try allocator.alloc(u64, occluded.len);
         @memset(light_since, 0);
+        const light_asked = try allocator.alloc(u64, occluded.len);
+        @memset(light_asked, std.math.maxInt(u64));
         const light_revealed = try allocator.alloc(u32, occluded.len);
         @memset(light_revealed, 0);
         const biome_disclosed = try allocator.alloc(u32, occluded.len);
@@ -1181,6 +1186,7 @@ pub const Streaming = struct {
             .near_revisions = near_revisions,
             .delivered_at = delivered_at,
             .light_since = light_since,
+            .light_asked = light_asked,
             .light_revealed = light_revealed,
             .painted = try allocator.dupe(u32, stale),
             .biome_disclosed = biome_disclosed,
@@ -3170,6 +3176,8 @@ pub const Streaming = struct {
             const at = position.?;
             const slot = self.sentIndex(index, at);
             if (!self.visibilityReady(index, at)) continue;
+            // Asked of light in memory this tick, which answers as a tick ends.
+            if (self.light_asked[self.columnIndex(index, at)] == self.ticks_seen) continue;
             var duplicate = false;
             for (plans[0..planned]) |plan| duplicate = duplicate or (plan.world == view.world and self.sameLightFamily(plan.protocol, view.protocol) and std.meta.eql(plan.at, at) and plan.occluded == self.occludedMask(index, at));
             if (duplicate) continue;
@@ -3207,7 +3215,9 @@ pub const Streaming = struct {
             // Its light trails its blocks: it comes whole from memory as a tick ends, or else from a
             // frame its tile keeps, solved again.
             if (kept.header.trailing) {
-                if (!self.deps.lighting.lightComing(view.world, at.x, at.z)) self.missed(index, view.world, at);
+                if (self.deps.lighting.lightComing(view.world, at.x, at.z)) {
+                    self.light_asked[self.columnIndex(index, at)] = self.ticks_seen;
+                } else self.missed(index, view.world, at);
                 continue;
             }
             self.light_edit_counts.framed.add(1);
