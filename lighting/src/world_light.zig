@@ -34,6 +34,18 @@ pub const Outcome = union(enum) {
     out_of_reach,
 };
 
+/// Dense light sections, and those another thread wrote for the tick to take over.
+pub const Dense = Pages.Held([section_bytes]u8);
+pub const Filled = Pages.Filled([section_bytes]u8);
+
+/// A column's light as another thread read it: each section's level, or its index among those filled
+/// of one that has more.
+pub const Read = struct {
+    dense: [2]u32 = .{ 0, 0 },
+    levels: [2][sections_max]u4 = undefined,
+    places: [2][sections_max]u32 = undefined,
+};
+
 pub const WorldLight = struct {
     /// A level, or where the section lies.
     const Ref = packed struct(u32) {
@@ -44,9 +56,8 @@ pub const WorldLight = struct {
     };
 
     pool: *Pages.Pool,
-    dense: Pages.Array([section_bytes]u8),
-    /// The ref of each dense section, by place.
-    owners: Pages.Array(u32),
+    /// Each held by its ref.
+    dense: Dense,
     /// By row, layer and light section, written as a row's light comes: those of a row read only while
     /// it is lit.
     refs: []Ref,
@@ -71,7 +82,6 @@ pub const WorldLight = struct {
         const self: WorldLight = .{
             .pool = pool,
             .dense = try .init(allocator, pool),
-            .owners = try .init(allocator, pool),
             .refs = try Reserved(Ref).places(allocator, rows * row_refs),
             .counts = try allocator.alloc(u8, rows),
             .skylight = try .initEmpty(allocator, rows),
@@ -106,6 +116,39 @@ pub const WorldLight = struct {
         self.counts[row] = count;
         self.lit += 1;
         self.skylight.setValue(row, skylight);
+    }
+
+    /// The dense sections another thread filled, taken over with their pages: to bring in with their
+    /// columns, or to refuse once all brought in are. Nothing else changes the light meanwhile.
+    pub fn adopt(self: *WorldLight, filled: *Filled) !Pages.Adopted {
+        return self.dense.adopt(filled);
+    }
+
+    /// A column's light comes in, its dense sections where they lie.
+    pub fn bring(self: *WorldLight, row: u32, count: u8, skylight: bool, light: *const Read, adopted: *const Pages.Adopted) void {
+        assert(!self.isLit(row) and count != 0 and @as(usize, count) + 2 <= sections_max);
+        @memset(self.refs[refOf(row, 0, 0)..][0..row_refs], .dark);
+        for (0..2) |layer| for (0..@as(usize, count) + 2) |section| {
+            const at = refOf(row, layer, section);
+            if (light.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) {
+                self.refs[at] = .{ .at = light.levels[layer][section], .dense = false };
+                continue;
+            }
+            const place = adopted.of(light.places[layer][section]);
+            self.dense.hold(place, .{ .ref = @intCast(at) });
+            self.refs[at] = .{ .at = @intCast(place), .dense = true };
+        };
+        self.counts[row] = count;
+        self.lit += 1;
+        self.skylight.setValue(row, skylight);
+    }
+
+    /// Light adopted is for nobody.
+    pub fn refuse(self: *WorldLight, light: *const Read, adopted: *const Pages.Adopted) void {
+        for (light.dense, light.places) |dense, places| {
+            var bits = dense;
+            while (bits != 0) : (bits &= bits - 1) self.drop(@intCast(adopted.of(places[@ctz(bits)])));
+        }
     }
 
     /// A column's light goes.
@@ -164,7 +207,7 @@ pub const WorldLight = struct {
         }
         var wanted: usize = spares_first;
         while (true) : (wanted = spares_max) {
-            const before = self.dense.len;
+            const before = self.dense.values.len;
             const offered = self.offer(wanted);
             region.spare = self.spares[0..offered];
             if (self.patcher.apply(&region, edits)) |changes| {
@@ -187,7 +230,7 @@ pub const WorldLight = struct {
 
     /// Sections at the table's end a patch may make dense, as many as there is memory for.
     fn offer(self: *WorldLight, wanted: usize) usize {
-        const first = self.dense.len;
+        const first = self.dense.values.len;
         var count: usize = 0;
         while (count < wanted) : (count += 1) _ = self.add(std.math.maxInt(u32)) catch break;
         for (self.spares[0..count], 0..) |*spare, at| spare.* = self.dense.at(first + count - 1 - at);
@@ -195,9 +238,9 @@ pub const WorldLight = struct {
     }
 
     fn giveBack(self: *WorldLight, len: usize) void {
-        while (self.dense.len > len) {
-            self.dense.pop();
-            self.owners.pop();
+        while (self.dense.values.len > len) {
+            self.dense.values.pop();
+            self.dense.holders.pop();
         }
     }
 
@@ -215,7 +258,7 @@ pub const WorldLight = struct {
                     if (self.dense.at(place) == light.dense) break place;
                 } else unreachable;
                 self.refs[at] = .{ .at = @intCast(place), .dense = true };
-                self.owners.at(place).* = @intCast(at);
+                self.dense.hold(place, .{ .ref = @intCast(at) });
                 left -= 1;
             };
         }
@@ -240,24 +283,14 @@ pub const WorldLight = struct {
     }
 
     fn add(self: *WorldLight, owner: u32) !usize {
-        const place = try self.dense.grow();
-        errdefer self.dense.pop();
-        _ = try self.owners.append(owner);
-        return place;
+        return self.dense.add(.{ .ref = owner });
     }
 
     /// A dense section goes, the last of the table moving into its place.
     fn drop(self: *WorldLight, place: u31) void {
-        const last = self.dense.len - 1;
-        if (place != last) {
-            self.dense.at(place).* = self.dense.at(last).*;
-            const owner = self.owners.at(last).*;
-            self.owners.at(place).* = owner;
-            assert(self.refs[owner] == Ref{ .at = @intCast(last), .dense = true });
-            self.refs[owner].at = place;
-        }
-        self.dense.pop();
-        self.owners.pop();
+        const moved = self.dense.drop(place) orelse return;
+        assert(self.refs[moved.ref].dense);
+        self.refs[moved.ref].at = @intCast(moved.to);
     }
 
     fn refOf(row: u32, layer: usize, section: usize) usize {
@@ -265,7 +298,7 @@ pub const WorldLight = struct {
     }
 };
 
-fn uniformLevel(bytes: *const [section_bytes]u8) ?u4 {
+pub fn uniformLevel(bytes: *const [section_bytes]u8) ?u4 {
     if (bytes[0] >> 4 != bytes[0] & 15) return null;
     return if (std.mem.allEqual(u8, bytes, bytes[0])) @truncate(bytes[0]) else null;
 }
@@ -378,8 +411,8 @@ const TestWorld = struct {
             return error.TestUnexpectedResult;
         };
         // Every dense section is some column's, and one that need not be dense is not.
-        for (0..self.light.dense.len) |place| {
-            try testing.expectEqual(@as(u31, @intCast(place)), self.light.refs[self.light.owners.at(place).*].at);
+        for (0..self.light.dense.values.len) |place| {
+            try testing.expectEqual(@as(u31, @intCast(place)), self.light.refs[self.light.dense.holders.at(place).ref].at);
             try testing.expectEqual(@as(?u4, null), uniformLevel(self.light.dense.at(place)));
         }
     }
@@ -449,25 +482,25 @@ test "a patch with no memory, or past what is in memory, changes nothing" {
         world.blocks[TestWorld.at(column, 2, 8 * 256 + 8 * 16 + 8)] = 7;
     }
     try world.load(allocator);
-    filled = world.light.dense.len;
+    filled = world.light.dense.values.len;
     try testing.expect(filled > 4 and filled < room);
     // Fill what is left but one.
-    while (world.light.dense.len < room - 1) _ = try world.light.add(std.math.maxInt(u32));
+    while (world.light.dense.values.len < room - 1) _ = try world.light.add(std.math.maxInt(u32));
     const lamp: patch.Edit = .{ .section = 1, .local = 8 * 256 + 2 * 16 + 1 };
     try world.set(12, lamp, 7);
     try testing.expectEqual(Outcome.no_memory, world.settle(12, &.{lamp}));
-    try testing.expectEqual(room - 1, world.light.dense.len);
+    try testing.expectEqual(room - 1, world.light.dense.values.len);
     for (inner) |column| for (0..TestWorld.count + 2) |section| try testing.expectEqual(@as(u4, 0), world.light.level(@intCast(column), .block, section, 8 * 256 + 2 * 16 + 1));
     // With room it goes through, if what it reaches is there.
-    while (world.light.dense.len > filled) {
-        world.light.dense.pop();
-        world.light.owners.pop();
+    while (world.light.dense.values.len > filled) {
+        world.light.dense.values.pop();
+        world.light.dense.holders.pop();
     }
     var held: Sections = .{};
     world.light.view(11, &held);
     world.light.unload(11);
     try testing.expectEqual(Outcome.out_of_reach, world.settle(12, &.{lamp}));
-    try testing.expectEqual(filled, world.light.dense.len);
+    try testing.expectEqual(filled, world.light.dense.values.len);
     try world.light.load(11, TestWorld.count, false, &.{ .light = @splat(@splat(.{ .uniform = 0 })) });
     try testing.expect(world.settle(12, &.{lamp}) == .patched);
     try world.expectExact();

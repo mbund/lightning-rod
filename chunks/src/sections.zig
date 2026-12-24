@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 
 pub const Pages = system.Pages(64 * 1024);
 pub const cells = 4096;
+const Holder = Pages.Holder;
 
 const Four = extern struct { palette: [16]u16, words: [cells / 16]u64 };
 const Eight = extern struct { palette: [256]u16, bytes: [cells]u8 };
@@ -75,6 +76,16 @@ pub const Packed = struct {
     /// Room to pack a section in.
     pub const Space = extern union { four: Four, eight: Eight, sixteen: Sixteen };
 
+    /// The marks of every state it holds. One holding a state there is none of went bad.
+    pub fn markedBy(self: *const Packed, marks: []const u8) error{Corrupt}!u8 {
+        var marked: u8 = 0;
+        for (self.states()) |state| {
+            if (state >= marks.len) return error.Corrupt;
+            marked |= marks[state];
+        }
+        return marked;
+    }
+
     /// Every state it holds, some more than once.
     fn states(self: *const Packed) []const u16 {
         return switch (self.blocks) {
@@ -134,6 +145,45 @@ pub const Packer = struct {
     }
 };
 
+/// A section packed into pages the tick is to take over: its state, or its entry among those of its
+/// width in them.
+pub const Filed = struct {
+    ref: Ref,
+    palette: u16,
+    /// What it may hold, as the sections mark it.
+    marked: u8,
+};
+
+/// Sections packed away from the tick, by width, for it to take over whole.
+pub const Filled = struct {
+    four: Pages.Filled(Four),
+    eight: Pages.Filled(Eight),
+    sixteen: Pages.Filled(Sixteen),
+
+    /// For pages of a stock of at most `room`.
+    pub fn init(allocator: std.mem.Allocator, room: usize) !Filled {
+        return .{ .four = try .init(allocator, room), .eight = try .init(allocator, room), .sixteen = try .init(allocator, room) };
+    }
+
+    /// Pages these take more of the stock.
+    pub fn needs(self: *const Filled, sections: []const Packed) usize {
+        var counts: [4]usize = @splat(0);
+        for (sections) |section| counts[@backingInt(@as(Width, section.blocks))] += 1;
+        return self.four.needs(counts[@backingInt(Width.four)]) + self.eight.needs(counts[@backingInt(Width.eight)]) + self.sixteen.needs(counts[@backingInt(Width.sixteen)]);
+    }
+
+    /// One more, which the stock has the pages for.
+    pub fn add(self: *Filled, stock: *Pages.Stock, section: Packed, marked: u8) Filed {
+        const ref: Ref = switch (section.blocks) {
+            .uniform => |state| .of(state),
+            .four => |entry| .{ .at = @intCast(self.four.add(stock, entry)), .width = .four },
+            .eight => |entry| .{ .at = @intCast(self.eight.add(stock, entry)), .width = .eight },
+            .sixteen => |entry| .{ .at = @intCast(self.sixteen.add(stock, entry)), .width = .sixteen },
+        };
+        return .{ .ref = ref, .palette = section.palette, .marked = marked };
+    }
+};
+
 /// A section's blocks where they lie, until the next set.
 pub const View = struct {
     owner: *const Sections,
@@ -170,16 +220,6 @@ pub const View = struct {
 };
 
 pub const Sections = struct {
-    /// An entry's section, by its place among the refs, and how much of its palette is used.
-    const Owner = struct { ref: u32, palette: u16 };
-
-    fn Table(comptime Entry: type) type {
-        return struct {
-            entries: Pages.Array(Entry),
-            owners: Pages.Array(Owner),
-        };
-    }
-
     /// By state, bits whoever reads wants to know a section may hold. By section, those it may: those
     /// of every state in it since it came in, so a bit stays while its column does.
     marks: []const u8,
@@ -191,9 +231,9 @@ pub const Sections = struct {
     stamps: Reserved(u64),
     sections_max: usize,
     refs: Reserved(Ref),
-    four: Table(Four),
-    eight: Table(Eight),
-    sixteen: Table(Sixteen),
+    four: Pages.Held(Four),
+    eight: Pages.Held(Eight),
+    sixteen: Pages.Held(Sixteen),
     /// Rises with every change, so a view kept past one is told from one that may be read.
     stamp: u64 = 1,
 
@@ -208,9 +248,9 @@ pub const Sections = struct {
             .stamps = try .init(allocator, total),
             .sections_max = sections_max,
             .refs = try .init(allocator, total),
-            .four = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
-            .eight = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
-            .sixteen = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
+            .four = try .init(allocator, pool),
+            .eight = try .init(allocator, pool),
+            .sixteen = try .init(allocator, pool),
         };
     }
 
@@ -225,9 +265,9 @@ pub const Sections = struct {
         assert(ref != Ref.unloaded);
         return .{ .owner = self, .stamp = self.stamp, .blocks = switch (ref.width) {
             .uniform => .{ .uniform = @intCast(ref.at) },
-            .four => .{ .four = self.four.entries.at(ref.at) },
-            .eight => .{ .eight = self.eight.entries.at(ref.at) },
-            .sixteen => .{ .sixteen = self.sixteen.entries.at(ref.at) },
+            .four => .{ .four = self.four.at(ref.at) },
+            .eight => .{ .eight = self.eight.at(ref.at) },
+            .sixteen => .{ .sixteen = self.sixteen.at(ref.at) },
         } };
     }
 
@@ -242,42 +282,91 @@ pub const Sections = struct {
         return if (at < self.stamps.high) self.stamps.at(at).* else 0;
     }
 
-    /// Brings a section in. One holding a state there is none of went bad, and is refused whole.
+    /// Brings a section in, its entry copied. One holding a state there is none of went bad, and is
+    /// refused whole.
     pub fn load(self: *Sections, row: u32, section: usize, given: Packed) !void {
-        const at: u32 = @intCast(self.refOf(row, section));
-        // The row's sections are known from now on, unloaded until they come.
+        const at = self.place(row, section);
+        const marked = try given.markedBy(self.marks);
+        const holder = holderOf(at, given.palette);
+        const ref: Ref = switch (given.blocks) {
+            .uniform => |state| .of(state),
+            .four => |entry| ref: {
+                const index = try self.four.add(holder);
+                self.four.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .four };
+            },
+            .eight => |entry| ref: {
+                const index = try self.eight.add(holder);
+                self.eight.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .eight };
+            },
+            .sixteen => |entry| ref: {
+                const index = try self.sixteen.add(holder);
+                self.sixteen.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .sixteen };
+            },
+        };
+        self.came(at, ref, marked);
+    }
+
+    /// Where a section comes in, those of its row known from now on, unloaded until they come.
+    fn place(self: *Sections, row: u32, section: usize) usize {
+        const at = self.refOf(row, section);
         const row_end = self.refOf(row, 0) + self.sections_max;
         self.refs.fillTo(row_end, .unloaded) catch unreachable;
         self.marked.fillTo(row_end, 0) catch unreachable;
         self.stamps.fillTo(row_end, 0) catch unreachable;
         assert(self.refs.at(at).* == Ref.unloaded);
-        var marked: u8 = 0;
-        for (given.states()) |state| {
-            if (state >= self.marks.len) return error.Corrupt;
-            marked |= self.marks[state];
-        }
-        const ref: Ref = switch (given.blocks) {
-            .uniform => |state| .of(state),
-            .four => |entry| ref: {
-                const index = try add(Four, &self.four, at, given.palette);
-                self.four.entries.at(index).* = entry.*;
-                break :ref .{ .at = @intCast(index), .width = .four };
-            },
-            .eight => |entry| ref: {
-                const index = try add(Eight, &self.eight, at, given.palette);
-                self.eight.entries.at(index).* = entry.*;
-                break :ref .{ .at = @intCast(index), .width = .eight };
-            },
-            .sixteen => |entry| ref: {
-                const index = try add(Sixteen, &self.sixteen, at, 0);
-                self.sixteen.entries.at(index).* = entry.*;
-                break :ref .{ .at = @intCast(index), .width = .sixteen };
-            },
-        };
+        return at;
+    }
+
+    fn came(self: *Sections, at: usize, ref: Ref, marked: u8) void {
         self.stamp += 1;
         self.stamps.at(at).* = self.stamp;
         self.refs.at(at).* = ref;
         self.marked.at(at).* = marked;
+    }
+
+    /// Where the entries of sections taken over lie.
+    pub const Adopted = struct {
+        four: Pages.Adopted,
+        eight: Pages.Adopted,
+        sixteen: Pages.Adopted,
+
+        fn of(self: *const Adopted, ref: Ref) Ref {
+            const at: usize = switch (ref.width) {
+                .uniform => return ref,
+                .four => self.four.of(ref.at),
+                .eight => self.eight.of(ref.at),
+                .sixteen => self.sixteen.of(ref.at),
+            };
+            return .{ .at = @intCast(at), .width = ref.width };
+        }
+    };
+
+    /// Takes over the pages sections were packed into. Each of those sections then comes in with
+    /// `bring`, or once all that do have, goes with `refuse`, before anything else here changes.
+    pub fn adopt(self: *Sections, filled: *Filled) !Adopted {
+        return .{ .four = try self.four.adopt(&filled.four), .eight = try self.eight.adopt(&filled.eight), .sixteen = try self.sixteen.adopt(&filled.sixteen) };
+    }
+
+    /// Brings a section taken over in where it lies.
+    pub fn bring(self: *Sections, row: u32, section: usize, filed: Filed, adopted: *const Adopted) void {
+        const at = self.place(row, section);
+        const ref = adopted.of(filed.ref);
+        const holder = holderOf(at, filed.palette);
+        switch (ref.width) {
+            .uniform => {},
+            .four => self.four.hold(ref.at, holder),
+            .eight => self.eight.hold(ref.at, holder),
+            .sixteen => self.sixteen.hold(ref.at, holder),
+        }
+        self.came(at, ref, filed.marked);
+    }
+
+    /// Lets a section taken over go that nobody wants any more.
+    pub fn refuse(self: *Sections, filed: Filed, adopted: *const Adopted) void {
+        self.drop(adopted.of(filed.ref));
     }
 
     /// A column's sections go.
@@ -314,8 +403,8 @@ pub const Sections = struct {
             assert(ref != Ref.unloaded);
             switch (ref.width) {
                 .uniform => {
-                    const entry_at = try add(Four, &self.four, @intCast(at), 2);
-                    const entry = self.four.entries.at(entry_at);
+                    const entry_at = try self.four.add(holderOf(at, 2));
+                    const entry = self.four.at(entry_at);
                     entry.* = .{ .palette = @splat(0), .words = @splat(0) };
                     entry.palette[0] = @intCast(ref.at);
                     entry.palette[1] = state;
@@ -324,10 +413,10 @@ pub const Sections = struct {
                     return;
                 },
                 .four => {
-                    const entry = self.four.entries.at(ref.at);
-                    if (slotOf(&entry.palette, &self.four.owners.at(ref.at).palette, state)) |slot| return setFour(entry, index, @intCast(slot));
-                    const wide_at = try add(Eight, &self.eight, @intCast(at), 16);
-                    const wide = self.eight.entries.at(wide_at);
+                    const entry = self.four.at(ref.at);
+                    if (slotOf(&entry.palette, &self.four.holders.at(ref.at).used, state)) |slot| return setFour(entry, index, @intCast(slot));
+                    const wide_at = try self.eight.add(holderOf(at, 16));
+                    const wide = self.eight.at(wide_at);
                     wide.palette = @splat(0);
                     wide.palette[0..16].* = entry.palette;
                     for (&wide.bytes, 0..) |*byte, cell| byte.* = @as(u4, @truncate(entry.words[cell >> 4] >> @intCast((cell & 15) * 4)));
@@ -335,19 +424,19 @@ pub const Sections = struct {
                     self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .eight };
                 },
                 .eight => {
-                    const entry = self.eight.entries.at(ref.at);
-                    if (slotOf(&entry.palette, &self.eight.owners.at(ref.at).palette, state)) |slot| {
+                    const entry = self.eight.at(ref.at);
+                    if (slotOf(&entry.palette, &self.eight.holders.at(ref.at).used, state)) |slot| {
                         entry.bytes[index] = @intCast(slot);
                         return;
                     }
-                    const wide_at = try add(Sixteen, &self.sixteen, @intCast(at), 0);
-                    const wide = self.sixteen.entries.at(wide_at);
+                    const wide_at = try self.sixteen.add(holderOf(at, 0));
+                    const wide = self.sixteen.at(wide_at);
                     for (&wide.states, entry.bytes) |*into, byte| into.* = entry.palette[byte];
                     self.drop(ref);
                     self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .sixteen };
                 },
                 .sixteen => {
-                    self.sixteen.entries.at(ref.at).states[index] = state;
+                    self.sixteen.at(ref.at).states[index] = state;
                     return;
                 },
             }
@@ -369,34 +458,20 @@ pub const Sections = struct {
         return used.* - 1;
     }
 
-    fn add(comptime Entry: type, table: *Table(Entry), ref: u32, palette: u16) !usize {
-        const index = try table.entries.grow();
-        errdefer table.entries.pop();
-        _ = try table.owners.append(.{ .ref = ref, .palette = palette });
-        return index;
+    fn holderOf(at: usize, palette: u16) Holder {
+        return .{ .ref = @intCast(at), .used = palette };
     }
 
-    /// An entry goes, the last of its table moving into its place.
+    /// An entry goes, the last of its width moving into its place.
     fn drop(self: *Sections, ref: Ref) void {
-        switch (ref.width) {
-            .uniform => {},
-            .four => self.dropFrom(Four, &self.four, ref),
-            .eight => self.dropFrom(Eight, &self.eight, ref),
-            .sixteen => self.dropFrom(Sixteen, &self.sixteen, ref),
-        }
-    }
-
-    fn dropFrom(self: *Sections, comptime Entry: type, table: *Table(Entry), ref: Ref) void {
-        const last = table.entries.len - 1;
-        if (ref.at != last) {
-            table.entries.at(ref.at).* = table.entries.at(last).*;
-            const moved = table.owners.at(last).*;
-            table.owners.at(ref.at).* = moved;
-            assert(self.refs.at(moved.ref).* == Ref{ .at = @intCast(last), .width = ref.width });
-            self.refs.at(moved.ref).* = ref;
-        }
-        table.entries.pop();
-        table.owners.pop();
+        const moved = switch (ref.width) {
+            .uniform => null,
+            .four => self.four.drop(ref.at),
+            .eight => self.eight.drop(ref.at),
+            .sixteen => self.sixteen.drop(ref.at),
+        } orelse return;
+        assert(self.refs.at(moved.ref).width == ref.width);
+        self.refs.at(moved.ref).* = .{ .at = @intCast(moved.to), .width = ref.width };
     }
 
     fn refOf(self: *const Sections, row: u32, section: usize) usize {

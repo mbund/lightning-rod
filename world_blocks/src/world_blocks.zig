@@ -132,7 +132,8 @@ pub const WorldBlocks = struct {
         /// (`formatMemory`). Only what columns use is ever touched. A test passes its own, so runs
         /// are alike on any machine.
         memory: ?usize = null,
-        /// Columns on their way from the terrain thread at once, each with room for its widest sections.
+        /// Columns at their widest whose pages the terrain thread holds at the most, which is what
+        /// comes in a tick. Ordinary land takes a fraction as many, so far more of it comes.
         loads: usize = 64,
         /// Updates one change may set off, as vanilla bounds them. More are not run.
         updates: usize = 1_000_000,
@@ -156,8 +157,10 @@ pub const WorldBlocks = struct {
 
     const sections_max = loader_module.sections_max;
     const biome_cells = chunks.encoding.biome_cells;
-    /// Pages a column may take at the most: its sections at their widest, and a page each begun.
-    const column_pages = sections_max * @sizeOf(chunks.section_tables.Packed.Space) / Pages.page_bytes + 8;
+    /// Pages the tables beside a column's sections may begin as it comes: who holds each entry.
+    const holder_pages = 4;
+    /// Pages a column may take at the most.
+    const column_pages = loader_module.column_pages + holder_pages;
     /// Pages the light of a column takes at its densest, as the light in memory keeps it here: both
     /// layers of every section and of the one past each end.
     pub const light_column_pages = std.math.divCeil(usize, 2 * world_light.sections_max * world_light.section_bytes, Pages.page_bytes) catch unreachable;
@@ -168,14 +171,13 @@ pub const WorldBlocks = struct {
     pub const light_kept_pages = std.math.divCeil(usize, light_asks * 2 * world_light.sections_max * world_light.section_bytes, Pages.page_bytes) catch unreachable;
 
     const Row = struct {
-        state: enum { absent, waiting, loading, there } = .absent,
+        state: enum { absent, waiting, there } = .absent,
         minimum: i32 = 0,
         count: u8 = 0,
         distance: u16 = 0,
+        /// What a replayed tick's record says its blocks hash to.
+        version: u64 = 0,
     };
-
-    /// A column asked for and not taken yet, and whether it changed since.
-    const Asked = struct { column: Column, row: u32, edited: bool = false, gone: bool = false };
 
     deps: Dependencies,
     pool: Pages.Pool,
@@ -183,27 +185,20 @@ pub const WorldBlocks = struct {
     /// By row and section, known up to the end of the last row whose column was kept: those of a row
     /// are read only while it is there.
     biome_refs: system.Reserved(u32),
-    biomes: Pages.Array([biome_cells]u16),
-    biome_free: Pages.Array(u32),
+    biomes: Pages.Held(loader_module.Biomes),
     rows: []Row,
     loader: *Loader,
     /// Reads what is not in memory.
     client: chunks.Chunks.Client,
     /// The section `read` found last, for the reads near it after.
     nearest: Nearest = .{},
-    asked: []Asked,
-    asked_count: usize = 0,
     /// The rows whose blocks came this tick, in order.
     came: []u32,
     came_count: usize = 0,
-    /// Rows to ask for, a list for each distance from whoever wants them, oldest first in each: the
-    /// nearest are asked for first, so each player's nearest columns come before anyone's further
-    /// ones, those that went since among them.
-    wanted_next: []u32,
-    wanted_first: []u32,
-    wanted_last: []u32,
-    wanted_count: usize = 0,
-    wanted_listed: std.DynamicBitSetUnmanaged,
+    /// Columns wanted whose blocks are not here.
+    waiting: usize = 0,
+    /// Columns whose blocks are here and whose light is not, as whoever brings light in says.
+    unlit: usize = 0,
     /// Whether columns wanted wait for room in the pool, and how many times they began to.
     full: bool = false,
     full_count: u64 = 0,
@@ -265,11 +260,11 @@ pub const WorldBlocks = struct {
     };
 
     const no_biomes = std.math.maxInt(u32);
-    /// The end of a list of rows wanted.
-    const none = std.math.maxInt(u32);
     const followers_max = 8;
     const batch_max = 4096;
     const write_max = 4096;
+    /// Rows told of together.
+    const batch_rows = 64;
     const Changed = struct { section: chunks.Section, cell: u12 };
     const Removal = struct { world: u32, position: chunks.Position, state: u16 };
 
@@ -287,16 +282,10 @@ pub const WorldBlocks = struct {
             .sections = undefined,
             .biome_refs = try .init(allocator, capacity * sections_max),
             .biomes = undefined,
-            .biome_free = undefined,
             .rows = try allocator.alloc(Row, capacity),
-            .loader = try .init(allocator, deps.chunks, configuration.loads),
-            .asked = try allocator.alloc(Asked, configuration.loads),
-            .came = try allocator.alloc(u32, configuration.loads),
+            .loader = undefined,
+            .came = try allocator.alloc(u32, capacity),
             .client = try deps.chunks.simulation(1),
-            .wanted_next = try allocator.alloc(u32, capacity),
-            .wanted_first = try allocator.alloc(u32, distances),
-            .wanted_last = try allocator.alloc(u32, distances),
-            .wanted_listed = try .initEmpty(allocator, capacity),
             .changes = undefined,
             .blocks_of = configuration.blocks_of,
             .handlers = try .init(allocator, configuration.blocks_of.len),
@@ -310,23 +299,22 @@ pub const WorldBlocks = struct {
         try self.pool.begin(allocator, .{ .name = "world_blocks", .fixed = configuration.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = guaranteedMemory(configuration.loads), .alone = formatMemory(capacity, configuration.loads) });
         errdefer self.pool.leave();
         if (self.pool.pageCount() < 2 * column_pages) return error.InvalidConfiguration;
-        self.keepFree();
+        // Whatever else draws on the pages leaves room for one more column, and for its light.
+        self.pool.keep(self.keptPages() + (light_asks + 1) * light_column_pages);
         @memset(self.event_handlers, null);
         const marks = try allocator.alloc(u8, configuration.blocks_of.len);
         @memset(marks, 0);
         self.sections = try .init(allocator, &self.pool, marks, capacity, sections_max);
+        self.loader = try .init(allocator, deps.chunks, &self.pool, marks, .{ .rows = capacity, .distances = distances, .room = configuration.loads, .pages = configuration.loads * loader_module.column_pages });
         self.biomes = try .init(allocator, &self.pool);
-        self.biome_free = try .init(allocator, &self.pool);
         self.changes = try .init(allocator, &self.pool);
         self.events = try .init(allocator, &self.pool);
         self.put_back = try .init(allocator, &self.pool);
         @memset(self.rows, .{});
-        @memset(self.wanted_first, none);
-        @memset(self.wanted_last, none);
         deps.domains.waitForBlocks();
         try deps.digests.register(.init(WorldBlocks, self, id, digest));
-        // A tick takes at most every column on its way.
-        deps.inputs.reserve(configuration.loads);
+        // A tick takes a column for each row at the most.
+        deps.inputs.reserve(capacity);
         self.loader.versions = deps.inputs.verify;
         // First of all who hear of edits, so the rest read what is so.
         try deps.chunks.observe(.init(self, changed));
@@ -342,6 +330,7 @@ pub const WorldBlocks = struct {
         assert(marks.len == self.sections.marks.len);
         for (self.rows) |row| assert(row.state != .there);
         self.sections.marks = marks;
+        self.loader.marks = marks;
     }
 
     /// Startup only: whether a section in memory holds a state from `first` to `last`, whose marks
@@ -809,134 +798,134 @@ pub const WorldBlocks = struct {
         self.changes.drop(self.ends[0]);
         self.ends = .{ self.ends[1], self.changes.end };
         const simulation = &self.deps.domains.simulation;
-        for (simulation.stopped(.readable)) |change| self.forget(change.row);
-        for (simulation.started(.readable)) |change| {
-            const world = self.deps.worlds.get(change.column.world) orelse continue;
-            const count = world.dimension.sectionCount();
-            if (count == 0 or count > sections_max) return error.WorldTooTall;
-            self.rows[change.row] = .{ .state = .waiting, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .distance = change.distance };
-            self.want(change.row);
-        }
+        try self.followDomains(simulation);
         try self.arrive();
         if (self.storing_hook) |hook| hook.began(hook.context);
         self.ask();
     }
 
+    /// Lets the columns go that are readable no more, and wants those that began to be.
+    fn followDomains(self: *WorldBlocks, simulation: *const Domains.Simulation) !void {
+        var rows: [batch_rows]u32 = undefined;
+        var stopped = simulation.stopped(.readable);
+        while (stopped.len > 0) {
+            const count = @min(stopped.len, rows.len);
+            for (rows[0..count], stopped[0..count]) |*row, change| {
+                self.forget(change.row);
+                row.* = change.row;
+            }
+            self.loader.forget(rows[0..count]);
+            stopped = stopped[count..];
+        }
+        var wants: [batch_rows]loader_module.Want = undefined;
+        var count: usize = 0;
+        for (simulation.started(.readable)) |change| {
+            const world = self.deps.worlds.get(change.column.world) orelse continue;
+            const sections = world.dimension.sectionCount();
+            if (sections == 0 or sections > sections_max) return error.WorldTooTall;
+            self.rows[change.row] = .{ .state = .waiting, .minimum = world.dimension.minimumSection(), .count = @intCast(sections), .distance = change.distance };
+            self.waiting += 1;
+            wants[count] = .{ .row = change.row, .column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z, .minimum = world.dimension.minimumSection(), .count = @intCast(sections) }, .distance = change.distance };
+            count += 1;
+            if (count < wants.len) continue;
+            self.loader.want(&wants);
+            count = 0;
+        }
+        self.loader.want(wants[0..count]);
+    }
+
     fn forget(self: *WorldBlocks, row: u32) void {
         switch (self.rows[row].state) {
-            .absent, .waiting => {},
-            // What was asked for still comes, for nobody.
-            .loading => for (self.asked[0..self.asked_count]) |*asked| {
-                if (asked.row == row) asked.gone = true;
-            },
+            .absent => {},
+            .waiting => self.waiting -= 1,
             .there => {
                 self.sections.unload(row);
                 for (self.biome_refs.valid()[@as(usize, row) * sections_max ..][0..sections_max]) |*ref| {
                     if (ref.* == no_biomes) continue;
-                    // There was a page for as many when they came.
-                    _ = self.biome_free.append(ref.*) catch unreachable;
+                    const at = ref.*;
                     ref.* = no_biomes;
+                    self.dropBiomes(at);
                 }
             },
         }
         self.rows[row] = .{};
     }
 
-    fn want(self: *WorldBlocks, row: u32) void {
-        if (self.wanted_listed.isSet(row)) return;
-        self.wanted_listed.set(row);
-        const distance = self.rows[row].distance;
-        assert(distance < self.wanted_first.len);
-        self.wanted_next[row] = none;
-        if (self.wanted_last[distance] == none) self.wanted_first[distance] = row else self.wanted_next[self.wanted_last[distance]] = row;
-        self.wanted_last[distance] = row;
-        self.wanted_count += 1;
+    fn dropBiomes(self: *WorldBlocks, at: usize) void {
+        const moved = self.biomes.drop(at) orelse return;
+        self.biome_refs.at(moved.ref).* = @intCast(moved.to);
     }
 
-    /// The distance of the nearest rows wanted.
-    fn nearestWanted(self: *const WorldBlocks) usize {
-        assert(self.wanted_count > 0);
-        for (self.wanted_first, 0..) |first, distance| if (first != none) return distance;
-        unreachable;
-    }
-
-    /// The first row wanted at a distance, off its list.
-    fn unwant(self: *WorldBlocks, distance: usize) void {
-        const row = self.wanted_first[distance];
-        self.wanted_first[distance] = self.wanted_next[row];
-        if (self.wanted_first[distance] == none) self.wanted_last[distance] = none;
-        self.wanted_listed.unset(row);
-        self.wanted_count -= 1;
-    }
-
-    /// Takes the columns that arrived, and records which. A replayed tick takes those its record
-    /// names, as they come.
+    /// Takes the columns that came, and records which. A replayed tick takes those its record names,
+    /// in its order, waiting for them.
     fn arrive(self: *WorldBlocks) !void {
         self.came_count = 0;
         const inputs = self.deps.inputs;
-        if (inputs.replaying()) {
-            while (inputs.take(.blocks)) |named| {
-                const since = inputs.waitStart();
-                const loaded = while (true) {
-                    if (try self.loader.takeOrder(named.sequence)) |found| break found;
-                    self.deps.chunks.ready().set(self.deps.chunks.io);
-                    try inputs.wait(since);
-                };
-                defer self.loader.release(loaded);
-                if (loaded.column.world != named.world or loaded.column.x != named.x or loaded.column.z != named.z) return error.ReplayDiverged;
-                try self.arrived(loaded, named.version);
+        if (!inputs.replaying()) {
+            self.loader.nameNone();
+            return self.keep();
+        }
+        const simulation = &self.deps.domains.simulation;
+        while (inputs.take(.blocks)) |named| {
+            const row = simulation.find(.{ .world = named.world, .x = named.x, .z = named.z });
+            if (row == domains_module.none or self.rows[row].state != .waiting) return error.ReplayDiverged;
+            self.rows[row].version = named.version;
+            self.came[self.came_count] = row;
+            self.came_count += 1;
+        }
+        self.loader.name(self.came[0..self.came_count]);
+        const still = self.waiting - self.came_count;
+        const since = inputs.waitStart();
+        while (true) {
+            try self.keep();
+            if (self.waiting == still) break;
+            self.ask();
+            try inputs.wait(since);
+        }
+        for (self.came[0..self.came_count]) |row| self.deps.domains.blocksCame(row);
+    }
+
+    /// Takes over the pages of what came, and keeps the columns still wanted.
+    fn keep(self: *WorldBlocks) !void {
+        const inputs = self.deps.inputs;
+        const batch = try self.loader.take();
+        if (batch.count == 0) return;
+        const arrivals = batch.arrivals[0..batch.count];
+        const sections = try self.sections.adopt(&batch.sections);
+        const biomes = try self.biomes.adopt(&batch.biomes);
+        var refused = false;
+        for (arrivals) |*arrival| {
+            if (!arrival.wanted) {
+                refused = true;
+                continue;
             }
-            return;
+            const row = arrival.row;
+            assert(self.rows[row].state == .waiting);
+            const count = arrival.column.count;
+            for (arrival.sections[0..count], 0..) |filed, section| self.sections.bring(row, section, filed, &sections);
+            const first = @as(usize, row) * sections_max;
+            self.biome_refs.fillTo(first + sections_max, no_biomes) catch unreachable;
+            for (arrival.biomes[0..count], first..) |place_of, ref| {
+                const at = biomes.of(place_of orelse continue);
+                self.biomes.hold(at, .{ .ref = @intCast(ref) });
+                self.biome_refs.at(ref).* = @intCast(at);
+            }
+            self.rows[row].state = .there;
+            self.waiting -= 1;
+            if (inputs.replaying()) {
+                if (self.rows[row].version != arrival.version) return error.ReplayDiverged;
+                continue;
+            }
+            inputs.note(.{ .kind = .blocks, .world = arrival.column.world, .x = arrival.column.x, .z = arrival.column.z, .version = arrival.version });
+            self.came[self.came_count] = row;
+            self.came_count += 1;
+            self.deps.domains.blocksCame(row);
         }
-        while (try self.loader.take()) |loaded| {
-            defer self.loader.release(loaded);
-            inputs.note(.{ .kind = .blocks, .world = loaded.column.world, .x = loaded.column.x, .z = loaded.column.z, .sequence = loaded.order, .version = loaded.version });
-            try self.arrived(loaded, loaded.version);
-        }
-    }
-
-    /// A column taken, kept if it is still wanted as it was asked for: the version it was recorded
-    /// with, where it was hashed, is the one it is kept at.
-    fn arrived(self: *WorldBlocks, loaded: loader_module.Loaded, version: u64) !void {
-        const at = for (self.asked[0..self.asked_count], 0..) |asked, at| {
-            if (asked.column.world == loaded.column.world and asked.column.x == loaded.column.x and asked.column.z == loaded.column.z) break at;
-        } else unreachable;
-        const asked = self.asked[at];
-        // In order: a column gone and asked for again is taken by the first that arrives for it.
-        std.mem.copyForwards(Asked, self.asked[at .. self.asked_count - 1], self.asked[at + 1 .. self.asked_count]);
-        self.asked_count -= 1;
-        self.keepFree();
-        if (asked.gone) return;
-        const row = &self.rows[asked.row];
-        assert(row.state == .loading);
-        if (asked.edited) {
-            row.state = .waiting;
-            self.want(asked.row);
-            return;
-        }
-        if (version != loaded.version) return error.ReplayDiverged;
-        try self.keep(asked.row, loaded);
-        row.state = .there;
-        self.came[self.came_count] = asked.row;
-        self.came_count += 1;
-        self.deps.domains.blocksCame(asked.row);
-    }
-
-    fn keep(self: *WorldBlocks, row: u32, loaded: loader_module.Loaded) !void {
-        self.biome_refs.fillTo((@as(usize, row) + 1) * sections_max, no_biomes) catch unreachable;
-        for (loaded.sections, loaded.biomes, 0..) |section, biomes, offset| {
-            try self.sections.load(row, offset, section);
-            const cells = biomes orelse continue;
-            // Room for every ref let go of is kept, so letting go never fails.
-            const ref: u32 = if (self.biome_free.len > 0) ref: {
-                const free = self.biome_free.at(self.biome_free.len - 1).*;
-                self.biome_free.shrink(self.biome_free.len - 1);
-                break :ref free;
-            } else @intCast(try self.biomes.grow());
-            self.biomes.at(ref).* = cells;
-            self.biome_refs.at(@as(usize, row) * sections_max + offset).* = ref;
-        }
-        try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
+        // Once every other is held, as one that goes gives its place to the last held.
+        if (refused) for (arrivals) |*arrival| if (!arrival.wanted) {
+            for (arrival.sections[0..arrival.column.count]) |filed| self.sections.refuse(filed, &sections);
+            for (arrival.biomes[0..arrival.column.count]) |place_of| if (place_of) |at| self.dropBiomes(biomes.of(at));
+        };
     }
 
     /// As its world closes: every page it holds of the pages of the process goes back.
@@ -966,20 +955,18 @@ pub const WorldBlocks = struct {
     /// tick sets: the tick that finds the pool empty fails with `MemoryExhausted`, is not committed,
     /// and the server stops at the tick before it.
     pub fn poolPages(held: usize) usize {
-        return held + column_pages;
+        return held + column_pages + light_column_pages;
     }
 
-    /// Pages the blocks keep free to ask for one more column than those on their way, so every
-    /// column asked for fits when it comes. Whatever else takes pages from the pool leaves these,
-    /// as blocks come before all that is made of them.
-    pub fn keptPages(self: *const WorldBlocks) usize {
-        return (self.asked_count + 1) * column_pages;
+    /// Pages the blocks leave free for one more column. Whatever else takes pages from the pool
+    /// leaves these, as blocks come before all that is made of them.
+    pub fn keptPages(_: *const WorldBlocks) usize {
+        return column_pages;
     }
 
-    /// What no other sharer of the pages takes: what the blocks keep, and room for the light of as
-    /// many columns as the light in memory asks for at once and one more, at its densest.
-    fn keepFree(self: *WorldBlocks) void {
-        self.pool.keep(self.keptPages() + (light_asks + 1) * light_column_pages);
+    /// Whether columns wanted are on their way, rather than waiting for room.
+    pub fn coming(self: *const WorldBlocks) bool {
+        return self.waiting != 0 and !self.full;
     }
 
     /// Columns wanted wait for room in the pool: told once as they begin to, and again once
@@ -990,28 +977,27 @@ pub const WorldBlocks = struct {
         self.full_count += 1;
         var players: usize = 0;
         for (self.deps.domains.simulation.sources) |source| players += @intFromBool(source != null);
-        std.log.warn("event=world_blocks_full bytes={d} waiting_columns={d} simulated_columns={d} players={d}", .{ self.pool.memory.len, self.wanted_count, self.deps.domains.simulation.count(), players });
+        std.log.warn("event=world_blocks_full bytes={d} waiting_columns={d} simulated_columns={d} players={d}", .{ self.pool.memory.len, self.waiting, self.deps.domains.simulation.count(), players });
     }
 
-    /// Asks for the columns wanted, as many as there is room for whatever they hold.
+    /// Hands the terrain thread pages for the columns wanted, as many as a tick may bring or as the
+    /// pool has room for. A column takes pages for its light too, so of what is free the blocks take
+    /// only their share, and leave what the light of columns already here may still take. What they
+    /// hold and cannot use goes back, as a tick may need it.
     fn ask(self: *WorldBlocks) void {
         self.pool.refresh();
-        while (self.wanted_count > 0 and self.asked_count < self.asked.len) {
-            if (self.pool.freeCount() < self.keptPages()) return self.tellFull();
-            const distance = self.nearestWanted();
-            const row = self.wanted_first[distance];
-            const held = &self.rows[row];
-            if (held.state == .waiting) {
-                const column = self.deps.domains.simulation.columnOf(row);
-                // Asked for before it went and come back since: that comes first, for nobody.
-                if (self.loader.request(&.{.{ .column = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = held.minimum, .count = held.count }, .distance = held.distance }}) == 0) return;
-                self.asked[self.asked_count] = .{ .column = column, .row = row };
-                self.asked_count += 1;
-                self.keepFree();
-                held.state = .loading;
-            }
-            self.unwant(distance);
+        if (self.waiting == 0) {
+            _ = self.loader.supply(&self.pool, 0);
+            self.full = false;
+            return;
         }
+        const free = self.loader.supplied() + self.pool.freeCount();
+        const room = free -| (holder_pages + (self.unlit + self.came_count) * light_column_pages);
+        const widest = loader_module.column_pages;
+        const share = room / (widest + light_column_pages) * widest;
+        const held = self.loader.supply(&self.pool, @min(share, self.waiting * widest));
+        // The light of those here takes less than it might, which it leaves once it came.
+        if (held < widest and self.unlit + self.came_count == 0) return self.tellFull();
         self.full = false;
     }
 
@@ -1026,9 +1012,8 @@ pub const WorldBlocks = struct {
     fn changedOutside(self: *WorldBlocks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
         // The store takes sections past where blocks have positions. No world has them.
         if (!self.inside(section.world, chunks.sectionOrigin(section) orelse return)) return;
-        for (self.asked[0..self.asked_count]) |*asked| {
-            if (asked.column.world == section.world and asked.column.x == section.x and asked.column.z == section.z) asked.edited = true;
-        }
+        const row = self.deps.domains.simulation.find(.{ .world = section.world, .x = section.x, .z = section.z });
+        if (row != domains_module.none and self.rows[row].state == .waiting) self.loader.edited(row);
         const at = self.place(section.world, section.x, section.y, section.z);
         // The store has these already.
         const all_written = self.written.at == self.changes.end;

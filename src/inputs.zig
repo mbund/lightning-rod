@@ -16,7 +16,7 @@ const assert = std.debug.assert;
 
 pub const Inputs = struct {
     pub const Kind = enum(u8) {
-        /// A column taken from the loader: its column, the loader's order of asking, its blocks' digest.
+        /// A column taken from the loader: its column and its blocks' digest.
         blocks,
         /// A column's light loaded: its column and the light's digest.
         light,

@@ -21,12 +21,16 @@ pub fn Pages(comptime bytes_in_page: usize) type {
         pub const page_bytes = bytes_in_page;
         pub const Page = *align(page_bytes) [page_bytes]u8;
 
+        /// A page of the pool, and whether nothing was ever written to it: whoever writes it first
+        /// poisons it.
+        const Blank = packed struct(u32) { page: u31, unused: bool };
+
         pub const Pool = struct {
             memory: []align(page_bytes) u8,
             /// Pages given back, a stack valid below `freed_count` and taken before any never
             /// used, and of a sharer the pages it holds, below `held`, all given back as it leaves.
             /// Its room is reserved, not written.
-            freed: []u32,
+            freed: []Blank,
             freed_count: usize = 0,
             /// Where each page taken by a sharer is in that sharer's `freed`, reserved too.
             places: []u32 = &.{},
@@ -67,13 +71,13 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
             pub fn init(allocator: std.mem.Allocator, size: usize) !Pool {
                 const count = size / page_bytes;
-                if (count == 0 or count >= std.math.maxInt(u32)) return error.InvalidConfiguration;
+                if (count == 0 or count > std.math.maxInt(u31)) return error.InvalidConfiguration;
                 // Raw, as the poison at a page's first take is the only write: safe builds would
                 // write every byte at start, and again on free.
                 const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
                 errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
-                const freed = try Reserved(u32).places(allocator, count);
-                errdefer Reserved(u32).release(allocator, freed);
+                const freed = try Reserved(Blank).places(allocator, count);
+                errdefer Reserved(Blank).release(allocator, freed);
                 return .{ .memory = memory, .freed = freed, .places = try Reserved(u32).places(allocator, count) };
             }
 
@@ -96,7 +100,7 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     std.log.warn("event=page_budget_short asked={s} left_bytes={d} guaranteed_bytes={d}", .{ owner.name, room * page_bytes, (source.protected + pages) * page_bytes });
                     return error.PageBudgetShort;
                 }
-                self.* = .{ .memory = source.memory, .freed = try Reserved(u32).places(allocator, source.pageCount()), .name = owner.name, .source = source, .guaranteed = pages, .next = source.sharers };
+                self.* = .{ .memory = source.memory, .freed = try Reserved(Blank).places(allocator, source.pageCount()), .name = owner.name, .source = source, .guaranteed = pages, .next = source.sharers };
                 source.sharers = self;
                 source.protected += pages;
             }
@@ -106,8 +110,8 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             pub fn leave(self: *Pool) void {
                 const source = self.source orelse return;
                 source.onItsThread();
-                for (self.freed[0..self.held]) |page| {
-                    source.freed[source.freed_count] = page;
+                for (self.freed[0..self.held]) |blank| {
+                    source.freed[source.freed_count] = blank;
                     source.freed_count += 1;
                 }
                 self.protect(0, 0);
@@ -124,7 +128,7 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
                     Reserved(u32).release(allocator, self.places);
                 } else self.leave();
-                Reserved(u32).release(allocator, self.freed);
+                Reserved(Blank).release(allocator, self.freed);
                 self.* = undefined;
             }
 
@@ -174,44 +178,54 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
             /// The last given back, else the lowest never used.
             pub fn take(self: *Pool) error{MemoryExhausted}!u32 {
+                const blank = try self.takeBlank();
+                if (blank.unused) @memset(self.bytes(blank.page), poison);
+                return blank.page;
+            }
+
+            /// A page for another thread to write, which poisons one never taken before, so the
+            /// thread that takes it pays nothing for its bytes.
+            fn takeBlank(self: *Pool) error{MemoryExhausted}!Blank {
                 const source = self.source orelse self;
                 if (self.source != null) source.onItsThread();
                 source.refresh();
                 if (self.source != null and self.freeCount() == 0) return self.tell();
                 assert(source.freed_count <= source.next_unused and source.next_unused <= source.freed.len);
-                const page: u32 = page: {
+                const blank: Blank = blank: {
                     if (source.freed_count > 0) {
                         source.freed_count -= 1;
-                        break :page source.freed[source.freed_count];
+                        break :blank source.freed[source.freed_count];
                     }
                     if (source.newPages() == 0) return self.tell();
-                    const page: u32 = @intCast(source.next_unused);
                     source.next_unused += 1;
-                    // Never taken before: it holds poison from here on until a table writes it.
-                    @memset(source.bytes(page), poison);
-                    break :page page;
+                    break :blank .{ .page = @intCast(source.next_unused - 1), .unused = true };
                 };
                 if (self.source != null) {
-                    self.freed[self.held] = page;
-                    source.places[page] = @intCast(self.held);
+                    self.freed[self.held] = .{ .page = blank.page, .unused = false };
+                    source.places[blank.page] = @intCast(self.held);
                 }
                 self.protect(self.held + 1, self.kept);
                 self.exhausted = false;
-                return page;
+                return blank;
             }
 
             pub fn give(self: *Pool, page: u32) void {
+                self.giveBlank(.{ .page = @intCast(page), .unused = false });
+            }
+
+            fn giveBlank(self: *Pool, blank: Blank) void {
+                const page = blank.page;
                 const source = self.source orelse self;
                 if (self.source != null) source.onItsThread();
                 assert(page < source.next_unused and source.freed_count < source.next_unused);
-                source.freed[source.freed_count] = page;
+                source.freed[source.freed_count] = blank;
                 source.freed_count += 1;
                 if (self.source != null) {
                     const at = source.places[page];
-                    assert(self.freed[at] == page);
+                    assert(self.freed[at].page == page);
                     const last = self.freed[self.held - 1];
                     self.freed[at] = last;
-                    source.places[last] = at;
+                    source.places[last.page] = at;
                 }
                 self.protect(self.held - 1, self.kept);
             }
@@ -357,6 +371,27 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     while (self.len < count) self.at(try self.grow()).* = value;
                 }
 
+                /// Takes the values another thread wrote into pages of the pool, dense from the first,
+                /// and their pages with them. The last of them fill the page this ends in, so less than
+                /// a page is copied however many come, and a page left empty goes back.
+                pub fn adopt(self: *Self, filled: *Filled(T)) Adopted {
+                    const open = self.page_count * per_page - self.len;
+                    assert(open < per_page);
+                    const moved = @min(open, filled.len);
+                    const kept = filled.len - moved;
+                    const adopted: Adopted = .{ .first = self.len + moved, .kept = kept, .rest = self.len };
+                    self.len += moved;
+                    for (0..moved) |index| self.at(adopted.rest + index).* = filled.at(self.pool.memory, kept + index).*;
+                    const whole = std.math.divCeil(usize, kept, per_page) catch unreachable;
+                    @memcpy(self.pages[self.page_count..][0..whole], filled.pages[0..whole]);
+                    self.page_count += whole;
+                    self.len += kept;
+                    for (filled.pages[whole..filled.page_count]) |page| self.pool.give(page);
+                    filled.page_count = 0;
+                    filled.len = 0;
+                    return adopted;
+                }
+
                 /// The last value goes, and its page with it once empty.
                 pub fn pop(self: *Self) void {
                     assert(self.len > 0);
@@ -385,6 +420,161 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 /// The bytes its pages hold, for measuring.
                 pub fn memoryBytes(self: *const Self) usize {
                     return self.page_count * page_bytes;
+                }
+            };
+        }
+
+        /// Where values an array took over lie in it, by their index as they were written: the
+        /// first `kept` one after another, the rest where the array had room before them.
+        pub const Adopted = struct {
+            first: usize,
+            kept: usize,
+            rest: usize,
+
+            pub fn of(self: Adopted, index: usize) usize {
+                return if (index < self.kept) self.first + index else self.rest + (index - self.kept);
+            }
+        };
+
+        /// Pages a pool gave out for another thread to write values into, which it takes from as it
+        /// writes and the pool's thread fills up again. Whoever shares it guards it.
+        pub const Stock = struct {
+            memory: []align(page_bytes) u8,
+            pages: []Blank,
+            count: usize = 0,
+
+            /// Holds at most `room` pages.
+            pub fn init(allocator: std.mem.Allocator, pool: *const Pool, room: usize) !Stock {
+                return .{ .memory = pool.memory, .pages = try Reserved(Blank).places(allocator, room) };
+            }
+
+            /// The pool's thread. Holds `count` pages from now on, or as many as the pool has.
+            pub fn refill(self: *Stock, pool: *Pool, count: usize) void {
+                assert(count <= self.pages.len);
+                while (self.count > count) {
+                    self.count -= 1;
+                    pool.giveBlank(self.pages[self.count]);
+                }
+                while (self.count < count and pool.freeCount() > 0) {
+                    self.pages[self.count] = pool.takeBlank() catch return;
+                    self.count += 1;
+                }
+            }
+
+            fn take(self: *Stock) u32 {
+                self.count -= 1;
+                const blank = self.pages[self.count];
+                if (blank.unused) @memset(self.memory[@as(usize, blank.page) * page_bytes ..][0..page_bytes], poison);
+                return blank.page;
+            }
+        };
+
+        /// Values written away from the pool's thread into pages of a stock, for an array there to
+        /// take over whole.
+        pub fn Filled(comptime T: type) type {
+            return struct {
+                const Self = @This();
+                const per_page = Array(T).per_page;
+
+                pages: []u32,
+                page_count: usize = 0,
+                len: usize = 0,
+
+                /// For pages of a stock of at most `room`.
+                pub fn init(allocator: std.mem.Allocator, room: usize) !Self {
+                    return .{ .pages = try Reserved(u32).places(allocator, room) };
+                }
+
+                /// Pages `count` values more take of the stock.
+                pub fn needs(self: *const Self, count: usize) usize {
+                    return (std.math.divCeil(usize, self.len + count, per_page) catch unreachable) - self.page_count;
+                }
+
+                /// The index of one more, which the stock has the page for.
+                pub fn add(self: *Self, stock: *Stock, value: *const T) usize {
+                    if (self.len == self.page_count * per_page) {
+                        self.pages[self.page_count] = stock.take();
+                        self.page_count += 1;
+                    }
+                    self.len += 1;
+                    self.at(stock.memory, self.len - 1).* = value.*;
+                    return self.len - 1;
+                }
+
+                /// The pool's thread. Nobody takes it over: its pages go back.
+                pub fn discard(self: *Self, pool: *Pool) void {
+                    for (self.pages[0..self.page_count]) |page| pool.give(page);
+                    self.page_count = 0;
+                    self.len = 0;
+                }
+
+                fn at(self: *const Self, memory: []align(page_bytes) u8, index: usize) *T {
+                    assert(index < self.len);
+                    const page: Page = @alignCast(memory[@as(usize, self.pages[index / per_page]) * page_bytes ..][0..page_bytes]);
+                    return &@as(*[per_page]T, @ptrCast(page))[index % per_page];
+                }
+            };
+        }
+
+        /// The ref a value is held by, and how much of the value is used, if that varies.
+        pub const Holder = struct { ref: u32, used: u16 = 0 };
+
+        /// Values in pool pages, dense, each held by a ref that says where it lies: whoever holds
+        /// one is told where it went when another goes and the last takes its place.
+        pub fn Held(comptime T: type) type {
+            return struct {
+                const Self = @This();
+                pub const Moved = struct { ref: u32, to: usize };
+                const nobody = std.math.maxInt(u32);
+
+                values: Array(T),
+                holders: Array(Holder),
+
+                pub fn init(allocator: std.mem.Allocator, pool: *Pool) !Self {
+                    return .{ .values = try .init(allocator, pool), .holders = try .init(allocator, pool) };
+                }
+
+                pub fn at(self: *const Self, index: usize) *T {
+                    return self.values.at(index);
+                }
+
+                /// One more at the end, for whoever adds it to write.
+                pub fn add(self: *Self, holder: Holder) !usize {
+                    const index = try self.values.grow();
+                    errdefer self.values.pop();
+                    _ = try self.holders.append(holder);
+                    return index;
+                }
+
+                /// Takes over what another thread wrote. Each is held by nobody until `hold`, and
+                /// those left so are let go with `drop`, once all others are held.
+                pub fn adopt(self: *Self, filled: *Filled(T)) !Adopted {
+                    try self.holders.ensureFilled(self.values.len + filled.len, .{ .ref = nobody });
+                    return self.values.adopt(filled);
+                }
+
+                pub fn hold(self: *Self, index: usize, holder: Holder) void {
+                    assert(self.holders.at(index).ref == nobody);
+                    self.holders.at(index).* = holder;
+                }
+
+                /// A value goes, the last one held taking its place: whose that is, and where it
+                /// lies now. Those held by nobody at the end go before it.
+                pub fn drop(self: *Self, index: usize) ?Moved {
+                    if (index < self.values.len) self.holders.at(index).ref = nobody;
+                    while (self.values.len > 0 and self.holders.at(self.values.len - 1).ref == nobody) {
+                        self.values.pop();
+                        self.holders.pop();
+                    }
+                    // Gone with those at the end, now or before.
+                    if (index >= self.values.len) return null;
+                    const last = self.values.len - 1;
+                    self.values.at(index).* = self.values.at(last).*;
+                    const holder = self.holders.at(last).*;
+                    self.holders.at(index).* = holder;
+                    self.values.pop();
+                    self.holders.pop();
+                    return .{ .ref = holder.ref, .to = index };
                 }
             };
         }
@@ -501,4 +691,68 @@ test "sharers of one pool each keep what they are guaranteed whatever the others
     try fourth.begin(std.testing.allocator, .{ .name = "fourth", .fixed = null, .shared = &shared, .guaranteed = 9 * Small.page_bytes });
     defer fourth.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 9), fourth.freeCount());
+}
+
+test "values written away from the pool's thread are taken over with their pages, less than a page copied, and those nobody holds go" {
+    const Small = Pages(4096);
+    const allocator = std.testing.allocator;
+    var pool: Small.Pool = try .init(allocator, 64 * Small.page_bytes);
+    defer pool.deinit(allocator);
+    const Value = [128]u64;
+    const per_page = Small.Array(Value).per_page;
+    var stock: Small.Stock = try .init(allocator, &pool, 32);
+    defer Reserved(Small.Blank).release(allocator, stock.pages);
+    var filled: Small.Filled(Value) = try .init(allocator, 32);
+    defer Reserved(u32).release(allocator, filled.pages);
+    var held: Small.Held(Value) = try .init(allocator, &pool);
+    defer held.values.deinit(allocator);
+    defer held.holders.deinit(allocator);
+    // By ref, where its value lies: each value is its ref all through.
+    var refs: [1024]?usize = @splat(null);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    var count: u32 = 0;
+    while (count + 40 < refs.len) {
+        stock.refill(&pool, 24);
+        const added = random.uintAtMost(usize, 40);
+        try std.testing.expect(filled.needs(added) <= stock.count);
+        for (0..added) |index| try std.testing.expectEqual(index, filled.add(&stock, &@as(Value, @splat(count + index))));
+        const pages = held.values.page_count;
+        const adopted = try held.adopt(&filled);
+        // Those that lay whole in their pages lie where they were written.
+        try std.testing.expect(adopted.kept + per_page > added and held.values.page_count - pages <= added / per_page + 1);
+        const wanted = random.uintAtMost(usize, 4);
+        for (0..added) |index| if (index % 4 < wanted) {
+            const at = adopted.of(index);
+            held.hold(at, .{ .ref = @intCast(count + index) });
+            refs[count + index] = at;
+        };
+        for (0..added) |index| if (index % 4 >= wanted) if (held.drop(adopted.of(index))) |moved| {
+            refs[moved.ref] = moved.to;
+        };
+        count += @intCast(added);
+        // Some go later.
+        for (refs[0..count]) |*ref| if (ref.* != null and random.uintLessThan(u8, 3) == 0) {
+            const at = ref.*.?;
+            ref.* = null;
+            if (held.drop(at)) |moved| refs[moved.ref] = moved.to;
+        };
+        var live: usize = 0;
+        for (refs[0..count], 0..) |ref, value| if (ref) |at| {
+            live += 1;
+            try std.testing.expectEqual(@as(Value, @splat(value)), held.at(at).*);
+        };
+        try std.testing.expectEqual(live, held.values.len);
+    }
+    for (&refs) |*ref| if (ref.*) |at| {
+        ref.* = null;
+        if (held.drop(at)) |moved| refs[moved.ref] = moved.to;
+    };
+    // Every page is the pool's again, one never written still to be poisoned.
+    stock.refill(&pool, 0);
+    try std.testing.expectEqual(pool.pageCount(), pool.freeCount());
+    while (pool.take()) |page| {
+        const bytes = pool.bytes(page);
+        try std.testing.expect(bytes[4095] == poison or bytes[4095] < 4);
+    } else |_| {}
 }

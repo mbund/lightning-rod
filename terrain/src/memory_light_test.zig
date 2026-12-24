@@ -313,7 +313,7 @@ test "light in memory is the blocks' through edits, saves, baked frames and colu
         // Nobody left, no light is kept.
         fixture.domains.simulation.move(0, null);
         for (0..40) |_| try fixture.tick();
-        try testing.expectEqual(@as(usize, 0), fixture.memory().light.dense.len);
+        try testing.expectEqual(@as(usize, 0), fixture.memory().light.dense.values.len);
     }
     try testing.expect(taken_back > 0);
 }
@@ -869,7 +869,7 @@ test "a read that finds no frame for a column edited every tick is handed its li
     // The blocks hold every page but those they keep to ask for a column and those light keeps for
     // columns on their way: none is left that light handed for frames could take.
     const pool = &fixture.blocks.pool;
-    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.arrivals + 1) * memory_light.column_pages + 1) _ = try pool.take();
+    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.asks + 1) * memory_light.column_pages + 1) _ = try pool.take();
     fixture.handed_count = 0;
     var answered: ?usize = null;
     for (0..8) |tick| {

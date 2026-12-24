@@ -291,15 +291,14 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
             }
         }
         try testing.expect(seen > 500 and ran > 20 and unwritten > 500 and listener.batches > 100 and listener.told > listener.batches);
-        // Nobody left, nothing stays but pages the free list keeps for what comes next.
+        // Nobody left, nothing stays.
         for (0..2) |slot| fixture.domains.simulation.move(slot, null);
         try fixture.step();
         for (fixture.blocks.rows) |row| try testing.expectEqual(.absent, row.state);
         // The store has all of it, of columns that went with it unwritten too.
         var kept = edited.iterator();
         while (kept.next()) |entry| try testing.expectEqual(entry.value_ptr.*, try fixture.reader.getBlock(entry.key_ptr.world, .{ .x = entry.key_ptr.x, .y = entry.key_ptr.y, .z = entry.key_ptr.z }));
-        try testing.expectEqual(@as(usize, 0), fixture.blocks.sections.four.entries.len + fixture.blocks.sections.eight.entries.len + fixture.blocks.sections.sixteen.entries.len);
-        try testing.expectEqual(fixture.blocks.biomes.len, fixture.blocks.biome_free.len);
+        try testing.expectEqual(@as(usize, 0), fixture.blocks.sections.four.values.len + fixture.blocks.sections.eight.values.len + fixture.blocks.sections.sixteen.values.len + fixture.blocks.biomes.values.len);
     }
 }
 
@@ -487,7 +486,7 @@ test "every column the simulation has rows for fits the pool the format sizes, e
     for (0..2000) |_| {
         try fixture.step();
         try fixture.terrainTurn();
-        if (fixture.blocks.wanted_count == 0 and fixture.blocks.asked_count == 0) break;
+        if (fixture.blocks.waiting == 0) break;
     }
     var there: usize = 0;
     for (fixture.blocks.rows[0..fixture.domains.simulation.capacity()]) |row| there += @intFromBool(row.state == .there);
@@ -549,4 +548,27 @@ test "blocks read, set and block entity data read where nothing is in memory are
     // The set reads its block once before and twice after, as LevelChunk.setBlockState and
     // Level.setBlock do.
     try testing.expectEqual(module.WorldBlocks.Outside{ .reads = 5, .edits = 1, .data = 1 }, fixture.blocks.outside);
+}
+
+test "all the land wanted comes in one tick once it was read, more columns than are read at once" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var fixture: Fixture = undefined;
+    try fixture.init(io, "land", 32 * 1024 * 1024);
+    defer fixture.deinit();
+    const simulation = &fixture.domains.simulation;
+    // Generated and stored first, then wanted again by both players at once.
+    for (0..2) |round| {
+        for (0..2) |slot| simulation.move(slot, .{ .world = 0, .x = @intCast(slot * 40), .z = 0, .radius = 1 });
+        var ticks: usize = 0;
+        while (ticks == 0 or fixture.blocks.waiting > 0) : (ticks += 1) {
+            if (round == 1) try testing.expect(ticks < 2);
+            try fixture.step();
+            while (try fixture.terrain.generation.processBatch(io) != 0 or try fixture.terrain.pass()) {}
+        }
+        try testing.expect(simulation.count() > (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads);
+        for (0..2) |slot| simulation.move(slot, null);
+        try fixture.step();
+    }
 }
