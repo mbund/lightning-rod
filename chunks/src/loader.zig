@@ -133,35 +133,46 @@ pub const Loader = struct {
     }
 
     fn first(self: *const Loader, state: Slot.State) ?usize {
+        return self.firstAfter(state, 0);
+    }
+
+    /// The slot in `state` asked for first after `order`.
+    fn firstAfter(self: *const Loader, state: Slot.State, order: u64) ?usize {
         var found: ?usize = null;
-        for (self.slots, 0..) |*slot, at| if (slot.state == state) {
+        for (self.slots, 0..) |*slot, at| if (slot.state == state and slot.order > order) {
             if (found == null or slot.order < self.slots[found.?].order) found = at;
         };
         return found;
     }
 
-    /// Terrain thread. Prepares the column asked for first, and says whether it is ready, when there is
-    /// more to look at. One at a time, as what its client may hold is one column's sections, and as
-    /// whatever else the terrain thread does takes its turn between.
+    /// Terrain thread. Prepares every column asked for whose sections are there, in the order they
+    /// were asked for, and says whether any is ready. One whose sections are not there yet, as they
+    /// are generated or read, is passed and looked at again next pass, so it never holds back those
+    /// behind it. One column at a time, as what its client may hold is one column's sections.
     pub fn poll(self: *Loader) bool {
-        const at = next: {
+        var progressed = false;
+        var after: u64 = 0;
+        while (true) {
+            const at = next: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.failure != null) return progressed;
+                break :next self.firstAfter(.asked, after) orelse return progressed;
+            };
+            const slot = &self.slots[at];
+            after = slot.order;
+            const done = self.prepare(slot) catch |err| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.failure = err;
+                return progressed;
+            };
+            if (!done) continue;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.failure != null) return false;
-            break :next self.first(.asked) orelse return false;
-        };
-        const slot = &self.slots[at];
-        const done = self.prepare(slot) catch |err| {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            self.failure = err;
-            return false;
-        };
-        if (!done) return false;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        slot.state = .ready;
-        return true;
+            slot.state = .ready;
+            progressed = true;
+        }
     }
 
     fn prepare(self: *Loader, slot: *Slot) !bool {

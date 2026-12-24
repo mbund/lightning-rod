@@ -454,3 +454,24 @@ test "every column the simulation has rows for fits the pool the format sizes, e
     try testing.expectEqual(@as(u64, 0), fixture.blocks.full_count);
     try testing.expect(fixture.blocks.pool.freeCount() >= fixture.blocks.keptPages());
 }
+
+test "every column whose sections are there comes in one terrain pass, not one a pass" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var fixture: Fixture = undefined;
+    try fixture.init(io, "together", 8 * 1024 * 1024);
+    defer fixture.deinit();
+    fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    // The first pass that finds sections there finds them for every column generated with them.
+    for (0..50) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+        var there: usize = 0;
+        for (fixture.blocks.rows) |row| there += @intFromBool(row.state == .there);
+        if (there == 0) continue;
+        try testing.expect(there > 1);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}

@@ -357,9 +357,11 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         }
     };
 
-    // Deliver the whole horizon to both players before any edit.
+    // Deliver the whole horizon to both players before any edit. Light in memory still comes for
+    // the rest of the land, a tile solved at a time, as the first edits do.
+    const passes_max = 2048;
     var delivered = false;
-    for (0..2048) |_| {
+    for (0..passes_max) |_| {
         service.beginTick();
         domains.tick();
         try loaded.tick();
@@ -502,7 +504,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             }
         }.of;
         var settled = false;
-        for (0..32) |_| {
+        for (0..passes_max) |_| {
             try background.poll();
             while (try terrain.generation.processOne(io)) {}
             try terrain.poll();
