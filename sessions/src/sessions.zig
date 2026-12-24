@@ -25,6 +25,7 @@ pub const Handle = networking.Handle;
 pub const Protocol = engine.Protocol;
 pub const Settings = engine.Settings;
 
+pub const parcel = @import("parcel.zig");
 pub const Staging = @import("staging.zig").Staging;
 pub const shared_headroom = framing.headroom;
 pub const Pieces = framing.Pieces;

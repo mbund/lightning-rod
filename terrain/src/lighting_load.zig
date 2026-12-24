@@ -649,7 +649,7 @@ test "a column larger than a page goes alone with room for it, and its player st
         if (streaming.streams[0].delivered != 0) break;
     } else return error.ColumnNeverSent;
     try std.testing.expect(largest > page_bytes);
-    try std.testing.expectEqual(@as(u64, 0), streaming.deliveries.oversized_columns.value());
+    try std.testing.expectEqual(@as(u64, 0), service.oversized.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), service.disconnects[0].load(.acquire));
 }
 

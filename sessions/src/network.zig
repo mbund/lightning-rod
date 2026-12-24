@@ -103,7 +103,7 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
             errdefer self.staging.deinit(owned);
             // What every endpoint.s output waits in for the clients furthest behind, as
             // `output_log.memoryBytes` derives it from the connections and the longest packet.
-            const output_bytes = output_log.memoryBytes(connections, sessions.packet_bytes_max, config.endpoints.len);
+            const output_bytes = output_log.memoryBytes(connections, sessions.packet_bytes_max, sessions.Service.parcelBytes(maximum_recipients, maximum_packet), config.endpoints.len);
             self.output_memory = try .init(owned, output_bytes);
             errdefer self.output_memory.pool.deinit(owned);
             self.profiles = try sessions.Profiles.init(owned, connections);

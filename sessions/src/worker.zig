@@ -9,6 +9,7 @@ const Service = @import("service.zig").Service;
 const Event = @import("service.zig").Event;
 const framing = @import("framing.zig");
 const output_log = @import("output_log.zig");
+const parcel = @import("parcel.zig");
 const Profiles = @import("profiles.zig").Profiles;
 const SingleSimulation = @import("router.zig").SingleSimulation;
 pub const Route = @import("router.zig").Route;
@@ -18,6 +19,7 @@ const assert = std.debug.assert;
 pub const Instrumentation = struct {
     iteration: metrics.Timer = .{},
     compression: metrics.Timer = .{},
+    stitching: metrics.Timer = .{},
     fanout: metrics.Timer = .{},
     networking: metrics.Timer = .{},
     encoded_packets: metrics.Counter = .{},
@@ -31,6 +33,7 @@ pub const Instrumentation = struct {
         return .{
             .iteration = try owner.timer(.{ .namespace = namespace, .name = "iteration", .description = "Session event loop iteration" }),
             .compression = try owner.timer(.{ .namespace = namespace, .name = "compression", .description = "Frame and compress packets" }),
+            .stitching = try owner.timer(.{ .namespace = namespace, .name = "stitching", .description = "Make chunk packets from frames" }),
             .fanout = try owner.timer(.{ .namespace = namespace, .name = "fanout", .description = "Read a log and deliver its packets to recipients" }),
             .networking = try owner.timer(.{ .namespace = namespace, .name = "networking", .description = "Drive network engine" }),
             .encoded_packets = try owner.counter(.{ .namespace = namespace, .name = "encoded_packets", .description = "Packets framed" }),
@@ -64,8 +67,9 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
         const Engine = engine.Engine(Endpoint, Self);
 
-        /// How much of the packet its cursor stands at a connection behind was given.
-        const Behind = struct { offset: usize = 0 };
+        /// How much a connection behind was given of the packet its cursor stands at, and in a parcel
+        /// the record that packet is, the first at no length.
+        const Behind = struct { offset: usize = 0, record: parcel.Span = .{} };
         const Previous = struct {
             endpoint: *Service,
             handle: network.Handle,
@@ -102,7 +106,11 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         /// Where a packet is framed, and compressed, and the last one framed, for whoever is behind.
         storage: []u8,
         compressed: []u8,
-        framed: ?struct { endpoint: usize, at: output_log.Position, bytes: []const u8 } = null,
+        framed: ?struct { endpoint: usize, at: output_log.Position, record: parcel.Span, bytes: []const u8 } = null,
+        /// The parcel the stitcher was last told of.
+        begun: ?struct { endpoint: usize, at: output_log.Position } = null,
+        /// Which share of the connections it sends to.
+        share: usize = 0,
         output_ready: []std.atomic.Value(usize),
         transfers_ready: []std.atomic.Value(usize),
         inputs_ready: []std.atomic.Value(usize),
@@ -216,6 +224,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
             for (endpoints, 0..) |endpoint, index| {
                 endpoint.owner = &self.owner_token;
+                endpoint.log.hand = output_log.OutputLog.nobody;
                 const ready: Service.Readiness = .{
                     .output = &output_ready[index / @bitSizeOf(usize)],
                     .transfers = &transfers_ready[index / @bitSizeOf(usize)],
@@ -408,24 +417,19 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             var given: usize = 0;
             defer self.instruments.fanout_bytes.add(given);
             while (log.next(&at)) |entry| {
+                if (entry.kind == .parcel) {
+                    var records = log.recordsOf(entry, self.share);
+                    while (records.next()) |record| {
+                        const framed = self.frameRecord(index, entry, record) orelse continue;
+                        for (record.recipients) |slot| if (entry.has(slot)) {
+                            given += self.give(io, endpoint, slot, entry.at, record.at, framed);
+                        };
+                    }
+                    continue;
+                }
                 const framed = self.frame(index, entry) orelse continue;
                 var slots = entry.slots();
-                while (slots.next()) |slot| {
-                    const native = endpoint.routes[slot] orelse continue;
-                    const recipient: output_log.Handle = .{ .index = slot, .generation = log.slots[slot].generation };
-                    // Whoever opened the slot after the packet was written reads from past it.
-                    if (!log.isOpen(recipient) or log.cursor(recipient) > entry.at or self.behind.contains(native.index)) continue;
-                    const room = self.engine.playRoom(native) orelse continue;
-                    if (room < framed.len) {
-                        // It stands here from now on, until its ring took all there is.
-                        log.advance(recipient, entry.at);
-                        self.partial[native.index] = .{};
-                        self.behind.insert(native.index);
-                        continue;
-                    }
-                    self.engine.writePlay(io, native, framed);
-                    given += framed.len;
-                }
+                while (slots.next()) |slot| given += self.give(io, endpoint, slot, entry.at, .{}, framed);
             }
             self.heads[index] = at;
             if (at == start) return;
@@ -439,6 +443,26 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             }
         }
 
+        /// A packet for one connection, unless it is behind or has no room and so falls behind, and
+        /// how many bytes it was given.
+        fn give(self: *Self, io: std.Io, endpoint: *Service, slot: u32, at: output_log.Position, record: parcel.Span, framed: []const u8) usize {
+            const log = &endpoint.log;
+            const native = endpoint.routes[slot] orelse return 0;
+            const recipient: output_log.Handle = .{ .index = slot, .generation = log.slots[slot].generation };
+            // Whoever opened the slot after the packet was written reads from past it.
+            if (!log.isOpen(recipient) or log.cursor(recipient) > at or self.behind.contains(native.index)) return 0;
+            const room = self.engine.playRoom(native) orelse return 0;
+            if (room < framed.len) {
+                // It stands here from now on, until its ring took all there is.
+                log.advance(recipient, at);
+                self.partial[native.index] = .{ .record = record };
+                self.behind.insert(native.index);
+                return 0;
+            }
+            self.engine.writePlay(io, native, framed);
+            return framed.len;
+        }
+
         fn recipientOf(handle: network.Handle) output_log.Handle {
             return .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
         }
@@ -447,19 +471,52 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         /// decoded length, before it, compressed when it reaches the threshold. Where it is framed is
         /// the worker's, good until it frames another.
         fn frame(self: *Self, index: usize, entry: output_log.Entry) ?[]const u8 {
-            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at) return last.bytes;
+            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at and last.record.length == 0) return last.bytes;
             self.framed = null;
+            const number = if (entry.meta.protocol != 0) entry.meta.protocol else self.endpoints[index].config.protocols[0].number;
+            const held = entry.bytes.whole(self.storage[framing.headroom..]);
+            if (held.ptr != self.storage[framing.headroom..].ptr) @memcpy(self.storage[framing.headroom..][0..held.len], held);
+            return self.frameStored(index, entry.at, .{}, held.len, .{ .protocol = number, .decoded = entry.meta.decoded, .pieces = entry.meta.pieces });
+        }
+
+        /// The same of a record of a parcel: a packet ready as it lies, or a chunk stitched here.
+        fn frameRecord(self: *Self, index: usize, entry: output_log.Entry, record: parcel.Records.Record) ?[]const u8 {
+            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at and std.meta.eql(last.record, record.at)) return last.bytes;
+            self.framed = null;
+            const endpoint = self.endpoints[index];
+            const storage = self.storage[framing.headroom..];
+            switch (record.item) {
+                .packet => |span| {
+                    const held = endpoint.log.blocks.whole(span, storage);
+                    if (held.ptr != storage.ptr) @memcpy(storage[0..held.len], held);
+                    return self.frameStored(index, entry.at, record.at, held.len, .{ .protocol = endpoint.config.protocols[0].number });
+                },
+                .chunk => |chunk| {
+                    const stitcher = endpoint.stitchers[self.share].?;
+                    if (self.begun == null or self.begun.?.endpoint != index or self.begun.?.at != entry.at) stitcher.calls.begin(stitcher.context);
+                    self.begun = .{ .endpoint = index, .at = entry.at };
+                    const stitched = stitched: {
+                        const timing = self.instruments.stitching.start();
+                        defer timing.end();
+                        break :stitched stitcher.calls.stitch(stitcher.context, &endpoint.log.blocks, chunk, storage[0..@import("service.zig").packet_bytes_max]);
+                    } catch |err| {
+                        endpoint.refuseChunk(chunk, record.recipients, entry.audience, err);
+                        return null;
+                    };
+                    assert(stitched.bytes.ptr == storage.ptr);
+                    return self.frameStored(index, entry.at, record.at, stitched.bytes.len, .{ .protocol = chunk.protocol, .decoded = stitched.decoded });
+                },
+            }
+        }
+
+        fn frameStored(self: *Self, index: usize, at: output_log.Position, record: parcel.Span, length: usize, meta: output_log.Meta) ?[]const u8 {
+            const number = meta.protocol;
             const compressing = self.instruments.compression.start();
             defer compressing.end();
-            const endpoint = self.endpoints[index];
-            const length = entry.bytes.length;
-            const number = if (entry.meta.protocol != 0) entry.meta.protocol else endpoint.config.protocols[0].number;
             const threshold = self.config.compression_threshold;
-            const held = entry.bytes.whole(self.storage[framing.headroom..]);
-            if (held.ptr != self.storage[framing.headroom..].ptr) @memcpy(self.storage[framing.headroom..][0..length], held);
             const framed = framing: {
-                if (entry.meta.pieces != 0) break :framing self.framePieces(length, entry.meta.pieces, number, threshold);
-                if (entry.meta.decoded != 0) break :framing Endpoint.preparedFrame(number, &self.engine.workspaces, self.storage, length, entry.meta.decoded, threshold, self.compressed);
+                if (meta.pieces != 0) break :framing self.framePieces(length, meta.pieces, number, threshold);
+                if (meta.decoded != 0) break :framing Endpoint.preparedFrame(number, &self.engine.workspaces, self.storage, length, meta.decoded, threshold, self.compressed);
                 break :framing Endpoint.sharedFrame(number, &self.engine.workspaces, self.storage, length, threshold, self.compressed);
             } catch |err| {
                 std.log.warn("event=session_packet_unframed bytes={d} reason={s}", .{ length, @errorName(err) });
@@ -468,7 +525,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             self.instruments.encoded_packets.add(1);
             self.instruments.encoded_bytes.add(length);
             self.instruments.framed_bytes.add(framed.len);
-            self.framed = .{ .endpoint = index, .at = entry.at, .bytes = framed };
+            self.framed = .{ .endpoint = index, .at = at, .record = record, .bytes = framed };
             return framed;
         }
 
@@ -508,35 +565,41 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     if (at != stands) log.advance(recipient, at);
                     return true;
                 };
-                const room = self.engine.playRoom(binding.native) orelse {
-                    partial.* = .{};
-                    log.advance(recipient, at);
-                    continue;
-                };
-                if (room == 0) {
-                    // Framed only once there is room for some of it.
-                    if (entry.at != stands) log.advance(recipient, entry.at);
-                    return false;
-                }
-                const framed = self.frame(source, entry) orelse {
-                    log.advance(recipient, at);
-                    continue;
-                };
-                const count = @min(room, framed.len - partial.offset);
-                if (count > 0) {
-                    self.engine.writePlayPart(io, binding.native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
-                    given += count;
-                    partial.offset += count;
-                }
-                if (partial.offset < framed.len) {
-                    // It stands at the packet, past what it passed over, which `partial` is of.
-                    assert(entry.at == stands or partial.offset == count);
+                if (!self.giveBehind(io, source, entry, binding.native, recipient.index, partial, &given)) {
                     if (entry.at != stands) log.advance(recipient, entry.at);
                     return false;
                 }
                 partial.* = .{};
                 log.advance(recipient, at);
             }
+        }
+
+        /// What an entry holds for a connection behind, from where it was left. False once its ring took
+        /// no more, `partial` saying where it stands.
+        fn giveBehind(self: *Self, io: std.Io, source: usize, entry: output_log.Entry, native: network.Handle, slot: u32, partial: *Behind, given: *usize) bool {
+            if (entry.kind != .parcel) return self.givePart(io, source, entry, null, native, partial, given);
+            const log = &self.endpoints[source].log;
+            var records = if (partial.record.length != 0) log.blocks.records(partial.record) else log.recordsOf(entry, self.share);
+            while (records.next()) |record| {
+                if (std.mem.indexOfScalar(u16, record.recipients, @intCast(slot)) == null) continue;
+                if (!std.meta.eql(partial.record, record.at)) partial.* = .{ .record = record.at };
+                if (!self.givePart(io, source, entry, record, native, partial, given)) return false;
+            }
+            return true;
+        }
+
+        fn givePart(self: *Self, io: std.Io, source: usize, entry: output_log.Entry, record: ?parcel.Records.Record, native: network.Handle, partial: *Behind, given: *usize) bool {
+            const room = self.engine.playRoom(native) orelse return true;
+            // Framed only once there is room for some of it.
+            if (room == 0) return false;
+            const framed = (if (record) |found| self.frameRecord(source, entry, found) else self.frame(source, entry)) orelse return true;
+            const count = @min(room, framed.len - partial.offset);
+            if (count > 0) {
+                self.engine.writePlayPart(io, native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
+                given.* += count;
+                partial.offset += count;
+            }
+            return partial.offset == framed.len;
         }
 
         fn forget(self: *Self, index: usize) void {

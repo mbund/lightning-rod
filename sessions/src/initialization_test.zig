@@ -298,9 +298,15 @@ const Answer = struct {
         self.shown = log.published.load(.acquire) == log.position();
         self.woken = self.ready.load(.acquire) != 0;
         var to: [3][1]network.Handle = @splat(.{handle});
-        const bundle = [_]service_module.Service.Plain{ .{ .bytes = "[", .recipients = &to[0] }, .{ .bytes = "b", .recipients = &to[1] }, .{ .bytes = "]", .recipients = &to[2] } };
+        var packets: [3]service_module.Service.Packet = undefined;
+        try std.testing.expectEqual(3, try service.reserveMany(1, &packets));
+        var bundle: [3]service_module.Service.Publication = undefined;
+        for (&bundle, &packets, &to, "[b]") |*publication, *packet, *recipient, byte| {
+            packet.bytes[0] = byte;
+            publication.* = .{ .packet = packet, .length = 1, .recipients = recipient };
+        }
         var accepted: [3]usize = undefined;
-        service.publishInOrder(&.{.{ .plain = .{ .packets = &bundle, .accepted = &accepted } }});
+        service.publishManyReady(&bundle, &accepted);
         try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &accepted);
         self.bundle_hidden = log.published.load(.acquire) < log.position();
         if (self.fail) return error.TickFailed;

@@ -236,7 +236,7 @@ pub const Wire = struct {
         const Version = protocols.version(game_data.canonical_version);
         const position = scene.grid.position(column * scene.grid.height);
         const chunk: chunk_encoding.Chunk = .{ .x = position[0], .z = position[2], .minimum_section = position[1], .sections = .{ .baked = .{ .view = &self.view } }, .workspace = self.workspace, .biome = game_data.registry.biomeId("minecraft:plains").?, .light = .{ .source = .{ .stored = &self.view }, .count = scene.grid.height + 2, .masks = .{ @intCast(self.view.masks[0]), @intCast(self.view.masks[1]) } }, .disclosure = mask, .concealment = 0 };
-        const delivery = try self.workspace.prepareDelivery(self.cache, chunk);
+        const delivery = try self.workspace.prepareDelivery(chunk);
         const compressed = try sessions.packet_api.encode(Version, chunk_encoding.write_delivery, self.bytes, .{ packets.Registry.forVersion(Version), &delivery, &self.catalog.values[0] });
         // Packet length, decoded length, then the compressed bytes.
         const decoded = self.workspace.fragments.decoded;

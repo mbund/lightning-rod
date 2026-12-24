@@ -8,6 +8,7 @@ pub const chunk_encoding = @import("chunk_encoding.zig");
 pub const delivery_cache = @import("delivery_cache.zig");
 pub const lighting = @import("lighting.zig");
 pub const memory_light = @import("memory_light.zig");
+pub const stitching = @import("stitching.zig");
 pub const streaming = @import("streaming.zig");
 pub const streaming_debug = @import("streaming_debug.zig");
 pub const terrain = @import("terrain.zig");

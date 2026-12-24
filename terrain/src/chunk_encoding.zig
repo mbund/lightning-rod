@@ -137,7 +137,7 @@ pub const Workspace = struct {
     mappings: []Mapping,
     current_mapping: ?*Mapping = null,
     /// What clients are sent of the block entities of the column last prepared.
-    data: BlockEntityData = .{},
+    data: BlockEntityData.Reader = .{},
 
     pub fn init(allocator: std.mem.Allocator, packet_bytes: usize, protocols: []const sessions.Protocol, blocks: *const BlockProperties) !*Workspace {
         assert(packet_bytes > 0 and packet_bytes < 1 << 21);
@@ -167,7 +167,7 @@ pub const Workspace = struct {
     }
 
     /// A column's packet, from its frame, which every protocol writes alike.
-    pub fn prepareDelivery(self: *Workspace, cache: *delivery_cache.Workspace, chunk: Chunk) !Delivery {
+    pub fn prepareDelivery(self: *Workspace, chunk: Chunk) !Delivery {
         assert(chunk.sections == .baked);
         self.baked = chunk.sections.baked.view;
         // Baked frames reach one workspace from more than one place, and no number those
@@ -178,8 +178,8 @@ pub const Workspace = struct {
         self.baked_generation = self.preparation;
         const sections = self.representation(chunk);
         try self.prepareSections(sections);
-        try self.readBlockEntityData(chunk, sections);
-        return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation }, .owner = cache, .generation = cache.generation };
+        self.data = try .init(chunk.entities);
+        return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation } };
     }
 
     /// Stores a baked frame, which every protocol encodes from as it stands. A column whose
@@ -202,21 +202,6 @@ pub const Workspace = struct {
             return entry;
         };
         return error.UnsupportedProtocol;
-    }
-
-    /// Startup only: the store block entity data is read from as columns are prepared. Without one,
-    /// every block entity is sent empty.
-    pub fn readDataFrom(self: *Workspace, allocator: std.mem.Allocator, source: *chunks.Chunks) !void {
-        assert(self.data.source == null);
-        // Sized by what each type sends, which must not grow after.
-        assert(self.blocks.sealed);
-        if (self.blocks.data_max == 0) return;
-        self.data = .{
-            .source = source,
-            // A column whose data a packet cannot hold cannot be sent at all.
-            .bytes = try lightning_rod.system.Reserved(u8).places(allocator, sessions.packet_bytes_max),
-            .spans = try lightning_rod.system.Reserved(BlockEntityData.Span).places(allocator, section_views.maximum_sections * 4096),
-        };
     }
 
     /// The column's block entities the packet lists, in its order, each with its state.
@@ -258,60 +243,7 @@ pub const Workspace = struct {
         }
     };
 
-    /// Reads what clients are sent of the block entities the packet lists, so it writes them as
-    /// they were when the column was prepared and reads nothing more as it is written.
-    fn readBlockEntityData(self: *Workspace, chunk: Chunk, sections: []const section_views.Section) !void {
-        const data = &self.data;
-        data.count = 0;
-        data.used = 0;
-        data.extra = 0;
-        data.overflowed = false;
-        const source = data.source orelse return;
-        var positions: [chunks.Chunks.block_entity_batch_max]chunks.Position = undefined;
-        var pending: usize = 0;
-        var entities: EntityIterator = .init(self, chunk, sections);
-        while (entities.next()) |entity| {
-            if (!self.blocks.carriesData(entity.state)) continue;
-            positions[pending] = .{ .x = chunk.x * 16 + entity.cell % 16, .y = entity.base + entity.cell / 256, .z = chunk.z * 16 + entity.cell / 16 % 16 };
-            pending += 1;
-            if (pending == positions.len) {
-                try self.readData(source, chunk.world, &positions);
-                pending = 0;
-            }
-        }
-        if (pending != 0) try self.readData(source, chunk.world, positions[0..pending]);
-    }
-
-    fn readData(self: *Workspace, source: *chunks.Chunks, world: u32, positions: []const chunks.Position) !void {
-        const data = &self.data;
-        if (data.overflowed) return;
-        var values: [chunks.Chunks.block_entity_batch_max]?[]const u8 = undefined;
-        var complete: [chunks.Chunks.block_entity_batch_max]bool = undefined;
-        var output: records.PackedRead = .{ .bytes = data.bytes[data.used..], .values = values[0..positions.len], .complete = complete[0..positions.len] };
-        source.blockEntities(world, positions, &output) catch |err| switch (err) {
-            error.BufferTooSmall => {
-                data.overflowed = true;
-                return;
-            },
-            else => return err,
-        };
-        for (values[0..positions.len], complete[0..positions.len]) |value, whole| {
-            if (!whole) {
-                data.overflowed = true;
-                return;
-            }
-            const bytes = value orelse &.{};
-            data.spans[data.count] = .{ .offset = @intCast(if (bytes.len == 0) 0 else bytes.ptr - data.bytes.ptr), .length = @intCast(bytes.len) };
-            data.count += 1;
-            // In place of the empty compound written for one without.
-            data.extra += bytes.len -| empty_compound.len;
-        }
-        data.used += output.used;
-    }
-
     fn maximumSize(self: *const Workspace, chunk: Chunk, section_count: usize) usize {
-        // More than a packet holds: too large to send, as such a column is in vanilla.
-        if (self.data.overflowed) return std.math.maxInt(usize);
         var light = chunk.light;
         light.disclosure &= chunk.disclosure;
         var length: usize = 5 + 8 + 2 * (5 + 5 + chunks.Prepared.Heightmap.wordCount(section_count) * 8) + 3 + 5 + light.encodedSize();
@@ -981,6 +913,8 @@ pub const Chunk = struct {
     biome_neighbors: ?*const BiomeNeighborhood = null,
     concealment: u16 = 0,
     frontier: u32 = 0,
+    /// What its block entities are sent with, as `BlockEntityData` gathers it. All empty without it.
+    entities: []const u8 = &.{},
 };
 
 pub const Prepared = struct {
@@ -990,24 +924,19 @@ pub const Prepared = struct {
     preparation: u64,
 };
 
-/// Source frames and encoding workspaces remain borrowed until this packet is encoded.
+/// The frame and the workspace remain borrowed until this packet is encoded.
 pub const Delivery = struct {
     packet: Prepared,
-    owner: *delivery_cache.Workspace,
-    generation: u64,
 
     pub fn maximumSize(self: *const Delivery) usize {
         return self.packet.maximum_size;
     }
 
-    pub fn writePacket(self: *const Delivery, frontend: *packets.Packets, protocol: i32, packet: *sessions.Service.Packet, definition: *const sessions.Protocol) ![]u8 {
+    pub fn writePacket(self: *const Delivery, frontend: *packets.Packets, protocol: i32, output: []u8, definition: *const sessions.Protocol) !sessions.parcel.Stitched {
         const workspace = self.packet.chunk.workspace;
-        assert(workspace.preparation == self.packet.preparation and self.owner.active and self.owner.generation == self.generation);
-        const compressed = try frontend.writePacket(write_delivery, protocol, packet.bytes, .{ self, definition });
-        // Its whole length is charged against the reservation, which must hold it.
-        if (workspace.fragments.decoded > packet.bytes.len) return error.PacketTooLarge;
-        packet.prepare(workspace.fragments.decoded);
-        return compressed;
+        assert(workspace.preparation == self.packet.preparation);
+        const compressed = try frontend.writePacket(write_delivery, protocol, output, .{ self, definition });
+        return .{ .bytes = compressed, .decoded = @intCast(workspace.fragments.decoded) };
     }
 };
 
@@ -1047,7 +976,6 @@ fn writeByteMaskDelivery(packet: wire_26_3.play.toClient.packet_level_chunk_with
 }
 
 fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Registry, delivery: *const Delivery, protocol: *const sessions.Protocol, comptime fluids: bool, comptime masks: lighting.Masks) ![]u8 {
-    assert(delivery.owner.active and delivery.owner.generation == delivery.generation);
     const prepared = &delivery.packet;
     const chunk = prepared.chunk;
     const workspace = chunk.workspace;
@@ -1139,15 +1067,13 @@ fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, proto
     var counting: Workspace.EntityIterator = .init(workspace, chunk, prepared.sections);
     while (counting.next()) |entity| count += @intFromBool(try mapping.blockEntity(protocol, workspace.blocks, entity.state) != null);
     try varint(writer, count);
-    const data = &workspace.data;
-    var read: usize = 0;
+    var data = workspace.data;
     var entities: Workspace.EntityIterator = .init(workspace, chunk, prepared.sections);
     while (entities.next()) |entity| {
         var tag: []const u8 = &empty_compound;
-        if (data.source != null and workspace.blocks.carriesData(entity.state)) {
-            const span = data.spans[read];
-            read += 1;
-            if (span.length != 0) tag = data.bytes[span.offset..][0..span.length];
+        if (data.count != 0 and workspace.blocks.carriesData(entity.state)) {
+            const bytes = data.next();
+            if (bytes.len != 0) tag = bytes;
         }
         const kind = try mapping.blockEntity(protocol, workspace.blocks, entity.state) orelse continue;
         try writer.writeByte(@intCast(((entity.cell % 16) << 4) | ((entity.cell / 16) % 16)));
@@ -1155,7 +1081,7 @@ fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, proto
         try varint(writer, kind);
         try writer.writeAll(tag);
     }
-    assert(read == data.count);
+    assert(data.read == data.count);
 }
 
 const empty_compound = [_]u8{ 10, 0 };
@@ -1165,21 +1091,120 @@ pub fn blockEntityType(protocol: *const sessions.Protocol, name: []const u8) ?i3
     return protocol.registryId("minecraft:block_entity_type", name) catch null;
 }
 
-/// What clients are sent of the block entities of the column last prepared, read from the store as
-/// it was prepared: for each that carries data, in the order the packet lists them, where its bytes
-/// are, none for one without.
-const BlockEntityData = struct {
-    const Span = struct { offset: u32, length: u32 };
-
-    source: ?*chunks.Chunks = null,
-    bytes: []u8 = &.{},
+/// What clients are sent of the block entities of a column, read from the store as it is chosen, so
+/// whoever writes the packet reads nothing: how many carry data, how long that of each is in the
+/// order the packet lists them, and then all of it, none for one without.
+pub const BlockEntityData = struct {
+    source: *chunks.Chunks,
+    blocks: *const BlockProperties,
+    /// How many, then their lengths.
+    lengths: []u32,
+    bytes: []u8,
     used: usize = 0,
-    spans: []Span = &.{},
-    count: usize = 0,
-    /// Bytes past the empty compounds they are in place of.
-    extra: usize = 0,
-    /// More than a packet holds: the column cannot be sent.
-    overflowed: bool = false,
+    /// Where a batch is read, in what order the store likes.
+    batch: []u8,
+
+    const entities_max = section_views.maximum_sections * 4096;
+
+    /// The most a column has.
+    pub const bytes_max = 4 * (1 + entities_max) + sessions.packet_bytes_max;
+
+    pub const Found = struct { lengths: []const u8, bytes: []const u8 };
+
+    /// Sized by what each type sends, which must not grow after. A column with more data than a
+    /// packet holds cannot be sent at all.
+    pub fn init(allocator: std.mem.Allocator, source: *chunks.Chunks, blocks: *const BlockProperties) !BlockEntityData {
+        assert(blocks.sealed);
+        const none = blocks.data_max == 0;
+        return .{
+            .source = source,
+            .blocks = blocks,
+            .lengths = try lightning_rod.system.Reserved(u32).places(allocator, if (none) 1 else 1 + entities_max),
+            .bytes = try lightning_rod.system.Reserved(u8).places(allocator, if (none) 1 else sessions.packet_bytes_max),
+            .batch = try lightning_rod.system.Reserved(u8).places(allocator, if (none) 1 else sessions.packet_bytes_max),
+        };
+    }
+
+    /// Of the sections of a frame that are shown. Good until the next.
+    pub fn read(self: *BlockEntityData, column: chunks.Light.Column, view: *const chunks.Light.View, shown: u32) !Found {
+        self.lengths[0] = 0;
+        self.used = 0;
+        if (self.blocks.data_max == 0) return .{ .lengths = &.{}, .bytes = &.{} };
+        var positions: [chunks.Chunks.block_entity_batch_max]chunks.Position = undefined;
+        var pending: usize = 0;
+        var remaining = shown & ((@as(u64, 1) << @intCast(view.header.count)) - 1);
+        while (remaining != 0) : (remaining &= remaining - 1) {
+            const index: u5 = @intCast(@ctz(remaining));
+            const base = (view.header.minimum + index) * 16;
+            const uniform: ?u16 = if (view.header.uniform >> index & 1 != 0) view.header.states[index] else null;
+            if (uniform) |state| if (!self.blocks.carriesData(state)) continue;
+            const listed: []const u8 = if (uniform == null) view.terrain[index].?.view().entities else &.{};
+            for (0..if (uniform != null) 4096 else listed.len / 4) |at| {
+                const cell: u16 = if (uniform != null) @intCast(at) else std.mem.readInt(u16, listed[at * 4 ..][0..2], .little);
+                if (uniform == null and !self.blocks.carriesData(std.mem.readInt(u16, listed[at * 4 + 2 ..][0..2], .little))) continue;
+                positions[pending] = .{ .x = column.x * 16 + cell % 16, .y = base + cell / 256, .z = column.z * 16 + cell / 16 % 16 };
+                pending += 1;
+                if (pending < positions.len) continue;
+                try self.readBatch(column.world, &positions);
+                pending = 0;
+            }
+        }
+        if (pending != 0) try self.readBatch(column.world, positions[0..pending]);
+        const count = self.lengths[0];
+        if (count == 0) return .{ .lengths = &.{}, .bytes = &.{} };
+        return .{ .lengths = std.mem.sliceAsBytes(self.lengths[0 .. 1 + count]), .bytes = self.bytes[0..self.used] };
+    }
+
+    fn readBatch(self: *BlockEntityData, world: u32, positions: []const chunks.Position) !void {
+        var values: [chunks.Chunks.block_entity_batch_max]?[]const u8 = undefined;
+        var complete: [chunks.Chunks.block_entity_batch_max]bool = undefined;
+        var output: records.PackedRead = .{ .bytes = self.batch, .values = values[0..positions.len], .complete = complete[0..positions.len] };
+        self.source.blockEntities(world, positions, &output) catch |err| return if (err == error.BufferTooSmall) error.ColumnExceedsPacket else err;
+        for (values[0..positions.len], complete[0..positions.len]) |value, whole| {
+            if (!whole) return error.ColumnExceedsPacket;
+            const bytes = value orelse &.{};
+            if (bytes.len > self.bytes.len - self.used) return error.ColumnExceedsPacket;
+            @memcpy(self.bytes[self.used..][0..bytes.len], bytes);
+            self.used += bytes.len;
+            self.lengths[0] += 1;
+            self.lengths[self.lengths[0]] = @intCast(bytes.len);
+        }
+    }
+
+    /// Reads it back, in order.
+    const Reader = struct {
+        lengths: []const u8 = &.{},
+        rest: []const u8 = &.{},
+        count: usize = 0,
+        read: usize = 0,
+        /// Bytes past the empty compounds they are in place of.
+        extra: usize = 0,
+
+        fn init(all: []const u8) !Reader {
+            if (all.len == 0) return .{};
+            const count = std.mem.readInt(u32, all[0..4], .little);
+            var self: Reader = .{ .lengths = all[4..][0 .. count * 4], .rest = all[4 + count * 4 ..], .count = count };
+            var total: usize = 0;
+            for (0..count) |at| {
+                const length = self.lengthAt(at);
+                total += length;
+                self.extra += length -| empty_compound.len;
+            }
+            if (total != self.rest.len) return error.Corrupt;
+            return self;
+        }
+
+        fn lengthAt(self: *const Reader, at: usize) usize {
+            return std.mem.readInt(u32, self.lengths[at * 4 ..][0..4], .little);
+        }
+
+        fn next(self: *Reader) []const u8 {
+            const length = self.lengthAt(self.read);
+            defer self.rest = self.rest[length..];
+            self.read += 1;
+            return self.rest[0..length];
+        }
+    };
 };
 
 /// A baked section as every protocol sends it: the header coded as it is written, then the
@@ -1697,13 +1722,7 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     blocks.seal();
     const plain = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     const carrying = try Workspace.init(allocator, 1 << 20, &selected.values, blocks);
-    try carrying.readDataFrom(allocator, terrain);
-    var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
-    const cache = try delivery_cache.Workspace.init(allocator);
-    var requests: [protocol_set.implementations.len]delivery_cache.Request = undefined;
-    for (selected.values, &requests) |definition, *request| request.* = .{ .column = .{ .world = 2, .x = -2, .z = 3 }, .protocol = definition.number };
-    _ = try cache.begin(&catalog, &requests);
-    defer cache.cancel();
+    var data: BlockEntityData = try .init(allocator, terrain, blocks);
     const baker = try chunks.Prepared.Baker.init(allocator);
     const chest: u16 = @intCast(game_data.registry.block_chest_default_state);
     const materials = [_]u16{ @intCast(game_data.registry.block_stone_default_state), @intCast(game_data.registry.block_water_default_state), chest };
@@ -1742,10 +1761,13 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     const definition = &selected.values[0];
     const registry = packets.Registry.forVersion(Version);
     var chunk: Chunk = .{ .world = 2, .x = -2, .z = 3, .minimum_section = -4, .sections = .{ .baked = .{ .view = &view } }, .biome = plains, .workspace = plain, .light = .{ .source = .{ .stored = &view }, .count = 4, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 3 } };
-    const without = try plain.prepareDelivery(cache, chunk);
+    const without = try plain.prepareDelivery(chunk);
     const reference = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, reference_bytes, .{ registry, &without, definition }), expected);
     chunk.workspace = carrying;
-    const prepared = try carrying.prepareDelivery(cache, chunk);
+    const at: chunks.Light.Column = .{ .world = 2, .x = -2, .z = 3 };
+    const found = try data.read(at, &view, 3);
+    chunk.entities = try std.mem.concat(allocator, u8, &.{ found.lengths, found.bytes });
+    const prepared = try carrying.prepareDelivery(chunk);
     try std.testing.expectEqual(@as(usize, 4096 / 3), carrying.data.count);
     try std.testing.expectEqual(without.maximumSize() + tags[0].len - 2 + tags[1].len - 2, prepared.maximumSize());
     const packet = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition }), inflated);
@@ -1758,10 +1780,9 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     // A column whose data no packet holds cannot be sent at all.
     var huge: [64]u8 = @splat(1);
     huge[0] = 10;
-    carrying.data.bytes = carrying.data.bytes[0..70];
+    data.bytes = data.bytes[0..70];
     try terrain.setBlockEntities(2, &.{.{ .position = .{ .x = -2 * 16 + 5, .y = -4 * 16, .z = 3 * 16 }, .state = chest, .bytes = &huge }});
-    const refused = try carrying.prepareDelivery(cache, chunk);
-    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), refused.maximumSize());
+    try std.testing.expectError(error.ColumnExceedsPacket, data.read(at, &view, 3));
 }
 
 test "a block entity type a client's release lacks is left out, as 26.2 has none for beds" {

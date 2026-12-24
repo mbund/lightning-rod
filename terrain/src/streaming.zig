@@ -16,6 +16,7 @@ const Floods = floods.Floods;
 const floods = @import("floods.zig");
 const chunks = @import("chunks");
 const chunk_encoding = @import("chunk_encoding.zig");
+const stitching = @import("stitching.zig");
 const delivery_cache = @import("delivery_cache.zig");
 const game_data = @import("game_data");
 const sessions = @import("sessions");
@@ -791,16 +792,16 @@ pub const Streaming = struct {
     pub const Earlier = struct {
         pending: []const Pending = &.{},
         indices: []const usize = &.{},
-        publications: []const sessions.Service.Publication = &.{},
+        recipients: []const []const sessions.Handle = &.{},
 
         /// The biome sections an earlier column in the batch discloses to a player, if it goes to them.
         fn biomeDisclosure(self: Earlier, player: usize, at: Position) ?u32 {
-            assert(self.indices.len == self.publications.len);
+            assert(self.indices.len == self.recipients.len);
             var found: ?u32 = null;
-            for (self.indices, self.publications) |index, publication| {
+            for (self.indices, self.recipients) |index, recipients| {
                 const item = self.pending[index];
                 if (!std.meta.eql(item.at, at)) continue;
-                for (publication.recipients) |handle| if (handle.index == player) {
+                for (recipients) |handle| if (handle.index == player) {
                     found = item.biome_disclosure;
                 };
             }
@@ -822,7 +823,7 @@ pub const Streaming = struct {
     truthful: []u32,
     /// Bakes the true sections within reach into a copy of the column's frame.
     truth_baker: *chunks.Prepared.Baker,
-    truth_bytes: *[reach_sections_max][chunks.Prepared.maximum_bytes]u8,
+    truth_bytes: []u8,
     truth_frame: chunks.Light.View,
     /// By player, a count that rises whenever anything block sync reads of its near columns may
     /// have changed: what was sent, delivered, stale or occluded, and where its stream is. Never
@@ -846,9 +847,7 @@ pub const Streaming = struct {
     refresh_bits: []u64,
     pending_scratch: []u64,
     acquired_chunks: metrics.Counter,
-    packet_summaries: metrics.Counter,
     concealed_sections: metrics.Counter,
-    encoded_bytes: metrics.Counter,
     encoded_packets: metrics.Counter = .{},
     /// How block edits turned into light updates.
     light_edit_counts: struct {
@@ -876,7 +875,7 @@ pub const Streaming = struct {
         new_sections: metrics.Counter = .{},
         repeated_sections: metrics.Counter = .{},
         refresh_scans: metrics.Counter = .{},
-        oversized_columns: metrics.Counter = .{},
+
         refresh_columns: metrics.Counter = .{},
     } = .{},
     encoding_duration: metrics.Timer,
@@ -934,8 +933,6 @@ pub const Streaming = struct {
     batch_handles: []sessions.Handle,
     /// A start and an end a player, of `batch_end_bytes` each.
     batch_ends: [][2][batch_end_bytes]u8,
-    batch_framing: []sessions.Service.Plain,
-    batch_accepted: []usize,
     /// The tick the senders last took their turn at.
     ticks_seen: u64 = 0,
     /// Columns wait for a tick's batch: the tick wakes the thread for it.
@@ -959,7 +956,13 @@ pub const Streaming = struct {
     misses: Misses = .{},
     /// Tiles reads have missed so far, so a pass knows its send missed one.
     misses_counted: u64 = 0,
-    encoding: *chunk_encoding.Workspace,
+    /// What makes the packets of the chunks sent here, one for each share of the connections, which
+    /// alone calls it.
+    stitchers: []stitching.Stitcher,
+    /// Read as a column is chosen, for whoever stitches it.
+    entity_data: chunk_encoding.BlockEntityData,
+    /// The slots of a chunk's players.
+    slots: []u16,
     delivery: *delivery_cache.Workspace,
     delivery_catalog: delivery_cache.Catalog,
     /// By protocol implementation, the families it falls in, found when first asked, as the
@@ -997,12 +1000,12 @@ pub const Streaming = struct {
         const streams = try allocator.alloc(Stream, deps.players.records.len);
         const senders = try allocator.alloc(Sender, deps.players.records.len);
         @memset(senders, .{});
+        const stitchers = try allocator.alloc(stitching.Stitcher, deps.sessions.shares.count);
+        for (stitchers) |*stitcher| stitcher.* = try .init(allocator, deps.packets, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks);
         const batch_sizes = try allocator.alloc(u32, deps.players.records.len);
         @memset(batch_sizes, 0);
         const batch_handles = try allocator.alloc(sessions.Handle, deps.players.records.len);
         const batch_bytes_buffer = try allocator.alloc([2][batch_end_bytes]u8, deps.players.records.len);
-        const batch_framing = try allocator.alloc(sessions.Service.Plain, 2 * deps.players.records.len);
-        const batch_accepted = try allocator.alloc(usize, 2 * deps.players.records.len);
 
         for (streams) |*stream| stream.* = .{};
 
@@ -1065,7 +1068,7 @@ pub const Streaming = struct {
             .provisional = provisional,
             .truthful = truthful,
             .truth_baker = try chunks.Prepared.Baker.init(allocator),
-            .truth_bytes = try allocator.create([reach_sections_max][chunks.Prepared.maximum_bytes]u8),
+            .truth_bytes = try allocator.alloc(u8, stitching.truthBytes(reach_sections_max)),
             .truth_frame = .{ .header = undefined },
             .near_revisions = near_revisions,
             .delivered_at = delivered_at,
@@ -1083,11 +1086,9 @@ pub const Streaming = struct {
             .published = published,
             .tracked_views = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .views = try allocator.dupe(View, published.views),
-            .packet_summaries = try deps.metrics.counter(.{ .name = "streaming.encoding.summaries", .description = "Section packet summaries prepared" }),
             .concealed_sections = try deps.metrics.counter(.{ .name = "streaming.concealed_sections", .description = "Sections encoded as uniform placeholders" }),
             .acquired_chunks = try deps.metrics.counter(.{ .name = "streaming.acquired_chunks", .description = "Chunks acquired for streaming" }),
-            .encoded_bytes = try deps.metrics.counter(.{ .name = "streaming.encoded_bytes", .description = "Encoded chunk packet bytes", .unit = .bytes }),
-            .encoded_packets = try deps.metrics.counter(.{ .name = "streaming.encoded_packets", .description = "Chunk packets written into reserved output storage" }),
+            .encoded_packets = try deps.metrics.counter(.{ .name = "streaming.encoded_packets", .description = "Chunks sent, each for every player it is alike for" }),
             .light_edit_counts = .{
                 .patched = try deps.metrics.counter(.{ .name = "streaming.light_edits.patched", .description = "Columns whose patched light sections were sent as they were patched" }),
                 .waited = try deps.metrics.counter(.{ .name = "streaming.light_edits.waited", .description = "Patched columns the hand-off had no room for, offered again next tick" }),
@@ -1106,7 +1107,6 @@ pub const Streaming = struct {
                 .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
                 .trailing = try deps.metrics.counter(.{ .name = "streaming.delivery.trailing", .description = "Columns sent from frames whose light trails their blocks" }),
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
-                .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
                 .repeated_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.repeated_sections", .description = "Unchanged known sections repeated in column replacements" }),
                 .refresh_scans = try deps.metrics.counter(.{ .name = "streaming.delivery.refresh_scans", .description = "Horizon scans after disclosure changes" }),
@@ -1114,7 +1114,7 @@ pub const Streaming = struct {
             },
             .lighting_duration = try deps.metrics.timer(.{ .name = "streaming.lighting", .description = "Acquire and light chunk neighborhoods" }),
             .lighting_cpu = try deps.metrics.timer(.{ .name = "streaming.lighting.cpu", .description = "CPU work acquiring and lighting chunk neighborhoods", .clock = .thread_cpu, .detailed = true }),
-            .encoding_duration = try deps.metrics.timer(.{ .name = "streaming.encoding", .description = "Encode chunk packets" }),
+            .encoding_duration = try deps.metrics.timer(.{ .name = "streaming.encoding", .description = "Put chunks in a parcel" }),
             .publication = try deps.metrics.timer(.{ .name = "streaming.publication", .description = "Publish chunk packet batches" }),
             .cpu = .{
                 .poll = try deps.metrics.timer(.{ .name = "streaming.poll.cpu", .description = "Complete chunk streaming poll", .clock = .thread_cpu }),
@@ -1122,13 +1122,15 @@ pub const Streaming = struct {
                 .planning = try deps.metrics.timer(.{ .name = "streaming.planning.cpu", .description = "Plan chunk delivery and unloads", .clock = .thread_cpu, .detailed = true }),
                 .recipients = try deps.metrics.timer(.{ .name = "streaming.recipients.cpu", .description = "Group recipients for chunk delivery", .clock = .thread_cpu, .detailed = true }),
                 .geometry = try deps.metrics.timer(.{ .name = "streaming.geometry.cpu", .description = "Learn occlusion geometry from chunk snapshots", .clock = .thread_cpu, .detailed = true }),
-                .encoding = try deps.metrics.timer(.{ .name = "streaming.encoding.cpu", .description = "Encode chunk packets", .clock = .thread_cpu, .detailed = true }),
+                .encoding = try deps.metrics.timer(.{ .name = "streaming.encoding.cpu", .description = "Put chunks in a parcel", .clock = .thread_cpu, .detailed = true }),
                 .publication = try deps.metrics.timer(.{ .name = "streaming.publication.cpu", .description = "Publish chunk packet batches", .clock = .thread_cpu, .detailed = true }),
                 .completion = try deps.metrics.timer(.{ .name = "streaming.completion.cpu", .description = "Record delivery and advance streaming cursors", .clock = .thread_cpu, .detailed = true }),
                 .visibility_publication = try deps.metrics.timer(.{ .name = "streaming.visibility_publication.cpu", .description = "Publish visibility to the simulation", .clock = .thread_cpu, .detailed = true }),
                 .light_updates = try deps.metrics.timer(.{ .name = "streaming.light_updates.cpu", .description = "Deliver incremental light changes", .clock = .thread_cpu, .detailed = true }),
             },
-            .encoding = try chunk_encoding.Workspace.init(allocator, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks),
+            .stitchers = stitchers,
+            .entity_data = undefined,
+            .slots = try allocator.alloc(u16, deps.players.records.len),
             .delivery = config.delivery_workspace orelse try delivery_cache.Workspace.init(allocator),
             .delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, deps.sessions.config.protocols),
             .light_pending = try LightChanges.init(allocator, sent.len),
@@ -1152,8 +1154,6 @@ pub const Streaming = struct {
             .batch_sizes = batch_sizes,
             .batch_handles = batch_handles,
             .batch_ends = batch_bytes_buffer,
-            .batch_framing = batch_framing,
-            .batch_accepted = batch_accepted,
             .order = try chunk_horizon.Order.init(allocator, @intCast((side - 1) / 2), deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side),
             .biomes = try allocator.alloc(?u16, streams.len),
             .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
@@ -1181,7 +1181,11 @@ pub const Streaming = struct {
         @memset(self.visibility.sent, 0);
         // What each block entity type sends is fixed from here: the reads are sized by it.
         deps.blocks.seal();
-        try self.encoding.readDataFrom(allocator, deps.chunks);
+        self.entity_data = try .init(allocator, deps.chunks, deps.blocks);
+        // A batch at its bounds has to fit the room sessions keep for one parcel.
+        const largest = @max(2 * chunks.Light.maximum_bytes + chunks.Delivery.Column.bound, @max(batchBytes(), if (deps.blocks.data_max == 0) @as(usize, 0) else chunk_encoding.BlockEntityData.bytes_max));
+        if (sessions.parcel.Writer.bytesFor(batch_max, 2 * batch_max, deps.sessions.config.connections, self.stitchers.len, largest) > deps.sessions.parcelRoom()) return error.InvalidConfiguration;
+        for (self.stitchers, deps.sessions.stitchers[0..self.stitchers.len]) |*stitcher, *place| place.* = stitcher.interface();
         try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
         @memset(self.light_fresh, false);
         @memset(self.urgent_waits, null);
@@ -1374,11 +1378,7 @@ pub const Streaming = struct {
         const began = std.Io.Clock.now(.awake, io);
         const cpu = self.cpu.poll.start();
         defer cpu.end();
-        const summaries = self.encoding.summary_builds;
-        defer {
-            self.floods.report();
-            self.packet_summaries.add(self.encoding.summary_builds - summaries);
-        }
+        defer self.floods.report();
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
@@ -1683,7 +1683,6 @@ pub const Streaming = struct {
         const batch_limit = maximum_items;
         var pending: [batch_max]Pending = undefined;
         var count: usize = 0;
-        var reservations: [batch_max]sessions.Service.Packet = undefined;
         var progressed = false;
         var setup_progress = false;
         self.passes += 1;
@@ -2065,16 +2064,27 @@ pub const Streaming = struct {
         assert(self.background_players.contains(last_owner));
         self.next_player = (self.background_players.placeOf(last_owner) + 1) % self.background_players.count;
 
-        var publications: [batch_max]sessions.Service.Publication = undefined;
-        var accepted: [batch_max]usize = undefined;
+        // With no room nothing is chosen: the columns are chosen again once a tick has ended.
+        const frames = service.reserveFrames(self.deps.lighting.deliveryBytes() + chunks.Light.maximum_bytes) orelse return progressed;
+        var names: [1 + batch_max]*sessions.parcel.Block = undefined;
+        names[0] = frames;
+        var named: usize = 1;
+        defer service.letGoOf(names[0..named]);
+        var writer = service.reserveParcel(count, 2 * count, batchBytes()) orelse return progressed;
+        var kept: [batch_max]KeptFrame = undefined;
+        var kept_count: usize = 0;
+        var frame_room = self.deps.lighting.deliveryBytes() + chunks.Light.maximum_bytes;
+        var opened: usize = 0;
+        var sent_to: [batch_max][]const sessions.Handle = undefined;
         var encoded_count: usize = 0;
         var published = false;
-        defer if (!published) for (publications[0..encoded_count]) |publication| publication.packet.cancel();
+        defer if (!published) {
+            self.forgetBatches(opened);
+            service.letGoOf(&.{writer.block});
+        };
         var encoded_indices: [batch_max]usize = undefined;
         var light_updates: [batch_max]lighting.Receipt.Update = undefined;
         var recipient_counts: [batch_max]usize = undefined;
-        // A lane holds a page a column and one packet past that.
-        var large = false;
         {
             const cpu = self.cpu.recipients.start();
             defer cpu.end();
@@ -2179,7 +2189,7 @@ pub const Streaming = struct {
             }
             const biome_source = self.deps.lighting.deliveryBiomes();
             const available = biome_source.available(dimension.sectionCount());
-            const earlier: Earlier = .{ .pending = &pending, .indices = encoded_indices[0..encoded_count], .publications = publications[0..encoded_count] };
+            const earlier: Earlier = .{ .pending = &pending, .indices = encoded_indices[0..encoded_count], .recipients = sent_to[0..encoded_count] };
             item.biome = disclosedBiome(biome_source, dimension.sectionCount(), item.biome_disclosure & available[4]);
             const neighbors: chunk_encoding.BiomeNeighborhood = .{
                 .source = biome_source,
@@ -2213,53 +2223,76 @@ pub const Streaming = struct {
             }
             recipients = matching;
             // Sections the store is still loading or writing back are tried again next pass.
-            const terrain_sections = if (item.truth == 0) self.deps.lighting.deliveryTerrain(item.disclosure) else try self.bakeTruth(item, dimension.minimumSection()) orelse continue;
+            const truths = if (item.truth == 0) &.{} else try self.bakeTruth(item, dimension.minimumSection()) orelse continue;
+            const shown_frame = if (item.truth == 0) frame else &self.truth_frame;
+            const entities = self.entity_data.read(.{ .world = item.world, .x = item.at.x, .z = item.at.z }, shown_frame, shown) catch |err| switch (err) {
+                error.ColumnExceedsPacket => {
+                    // Its block entities alone are more than a client takes: it cannot play here.
+                    std.log.warn("event=column_exceeds_packet world={d} x={d} z={d} maximum={d}", .{ item.world, item.at.x, item.at.z, sessions.packet_bytes_max });
+                    service.disconnect(self.views[item.owner].handle.?);
+                    continue;
+                },
+                else => return err,
+            };
+            const parcels = writer.blocks;
+            var entity_span: sessions.parcel.Span = .{};
+            if (entities.lengths.len != 0) {
+                const block = service.reserveFrames(entities.lengths.len + entities.bytes.len) orelse break;
+                names[named] = block;
+                named += 1;
+                entity_span = parcels.put(block, entities.lengths);
+                if (entities.bytes.len != 0) entity_span.length += parcels.put(block, entities.bytes).length;
+            }
+            const revisions = &frame.header.revisions;
+            const frame_span = for (kept[0..kept_count]) |entry| {
+                if (entry.world == item.world and std.meta.eql(entry.at, item.at) and entry.trailing == frame.header.trailing and std.mem.eql(u64, &entry.revisions, revisions)) break entry.span;
+            } else span: {
+                // One read again as its blocks changed is not among those room was taken for. A second
+                // waits for the next pass.
+                if (frame.bytes.len > frame_room) continue;
+                frame_room -= frame.bytes.len;
+                const span = parcels.put(frames, frame.bytes);
+                kept[kept_count] = .{ .world = item.world, .at = item.at, .trailing = frame.header.trailing, .revisions = revisions.*, .span = span };
+                kept_count += 1;
+                break :span span;
+            };
             light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
-            const chunk: chunk_encoding.Chunk = .{
+            for (targets[0..recipients], self.slots[0..recipients]) |handle, *place| {
+                place.* = @intCast(handle.index);
+                if (self.batch_sizes[handle.index] == 0) {
+                    self.batch_handles[opened] = handle;
+                    opened += 1;
+                    const begun = self.deps.packets.writePacket(writeBatchStart, self.views[handle.index].protocol, &self.batch_ends[handle.index][0], .{}) catch unreachable;
+                    writer.packet(begun, &.{@intCast(handle.index)});
+                }
+                self.batch_sizes[handle.index] += 1;
+            }
+            writer.chunk(&.{
                 .world = item.world,
                 .x = item.at.x,
                 .z = item.at.z,
-                .sections = terrain_sections,
-                .biome = biome,
-                .minimum_section = dimension.minimumSection(),
-                .workspace = self.encoding,
-                .light = light,
+                .protocol = item.protocol,
+                .biome = @intCast(biome),
+                .whole_biomes = !self.config.occlusion,
                 .disclosure = item.disclosure,
                 .biome_disclosure = item.biome_disclosure,
-                .biome_neighbors = if (self.config.occlusion) &neighbors else null,
                 .frontier = item.frontier,
-            };
-            const definition = try self.deps.packets.definition(item.protocol);
-            const prepared = try self.encoding.prepareDelivery(self.delivery, chunk);
-            // The packet's size is known before it is written, so exactly that is reserved.
-            const size = prepared.maximumSize();
-            if (size > sessions.packet_bytes_max) {
-                // Not even the most a client takes holds it: the client cannot be sent this column,
-                // so it cannot play here.
-                self.deliveries.oversized_columns.add(1);
-                std.log.warn("event=column_exceeds_packet world={d} x={d} z={d} bound={d} maximum={d}", .{ item.world, item.at.x, item.at.z, size, sessions.packet_bytes_max });
-                service.disconnect(self.views[item.owner].handle.?);
-                continue;
-            }
-            if (size > service.config.page_bytes) {
-                if (large) break;
-                large = true;
-            }
-            const packet = &reservations[i];
-            _ = service.reserveBatch(&.{size}, reservations[i..][0..1]) catch |err| switch (err) {
-                error.Closed => break,
-                else => return err,
-            };
-            packet.epoch = self.epoch;
-            const encoded = prepared.writePacket(self.deps.packets, item.protocol, packet, definition) catch |err| {
-                packet.cancel();
-                return err;
-            };
+                .biome_neighbors = neighbors.disclosed,
+                .light = .{
+                    .disclosure = light.disclosure,
+                    .selection = light.selection orelse (@as(u32, 1) << @intCast(light.count)) - 1,
+                    .retained = light.retained,
+                    .implied = light.implied,
+                },
+                .truth = item.truth,
+                .frame = frame_span,
+                .truths = if (truths.len == 0) .{} else parcels.put(writer.block, truths),
+                .entities = entity_span,
+            }, self.slots[0..recipients]);
             self.concealed_sections.add(@popCount(~item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1)));
-            self.encoded_bytes.add(encoded.len);
             self.encoded_packets.add(1);
             encoded_indices[encoded_count] = i;
-            publications[encoded_count] = .{ .packet = packet, .length = encoded.len, .recipients = targets[0..recipients] };
+            sent_to[encoded_count] = targets[0..recipients];
             encoded_count += 1;
             if (service.backgroundEpoch() != self.epoch) {
                 self.next_player = self.background_players.placeOf(item.owner);
@@ -2271,31 +2304,30 @@ pub const Streaming = struct {
             defer publication.end();
             const cpu = self.cpu.publication.start();
             defer cpu.end();
-            const opened = self.frameBatches(publications[0..encoded_count]);
-            const framing = self.batch_framing;
-            const framed = self.batch_accepted;
-            service.publishInOrder(&.{
-                .{ .plain = .{ .packets = framing[0..opened], .accepted = framed[0..opened] } },
-                .{ .reserved = .{ .publications = publications[0..encoded_count], .accepted = accepted[0..encoded_count] } },
-                .{ .plain = .{ .packets = framing[opened..][0..opened], .accepted = framed[opened..][0..opened] } },
-            });
-            self.closeBatches(opened);
+            if (encoded_count != 0) {
+                self.endBatches(&writer, opened);
+                published = service.publishParcel(&writer, names[0..named], self.batch_handles[0..opened], self.epoch);
+                self.closeBatches(opened, published);
+            }
         }
-        published = true;
+        if (encoded_count != 0 and !published) {
+            // A tick ended since: the parcel is given back already, and nothing of it was sent.
+            published = true;
+            self.stalls.epoch.add(1);
+            return progressed;
+        }
         const completion = self.cpu.completion.start();
         defer completion.end();
-        for (encoded_indices[0..encoded_count], publications[0..encoded_count], accepted[0..encoded_count]) |item_index, publication, admitted| {
+        for (encoded_indices[0..encoded_count], sent_to[0..encoded_count]) |item_index, recipients| {
             const item = &pending[item_index];
-            if (admitted != 0 and self.occupied_players.contains(item.owner)) {
+            if (self.occupied_players.contains(item.owner)) {
                 const position = self.occupied_players.placeOf(item.owner);
                 assert(position < self.occupied_players.count and self.occupied_players.indices[position] == item.owner);
                 self.next_occupied_player = (position + 1) % self.occupied_players.count;
             }
-            if (admitted != 0) {
-                assert(self.background_players.contains(item.owner));
-                self.next_player = (self.background_players.placeOf(item.owner) + 1) % self.background_players.count;
-            }
-            for (publication.recipients[0..admitted]) |handle| {
+            assert(self.background_players.contains(item.owner));
+            self.next_player = (self.background_players.placeOf(item.owner) + 1) % self.background_players.count;
+            for (recipients) |handle| {
                 assert(self.streams[handle.index].delivered != 0 or std.meta.eql(item.at, self.streams[handle.index].center));
                 if (self.biomes[handle.index] == null) self.biomes[handle.index] = item.biome;
                 const was_sent = self.hasSent(handle.index, item.at);
@@ -2344,7 +2376,7 @@ pub const Streaming = struct {
                 self.advanceCursor(handle.index);
             }
 
-            progressed = progressed or admitted != 0;
+            progressed = true;
         }
 
         assert(encoded_count <= count);
@@ -2404,30 +2436,23 @@ pub const Streaming = struct {
         return progressed;
     }
 
-    /// Each player's columns of a pass go out in one batch, opened before them and closed after
-    /// with their count, as vanilla's sendNextChunks sends them. Both ends are reserved here for
-    /// every player, or none is and nothing goes.
-    fn frameBatches(self: *Streaming, publications: []const sessions.Service.Publication) usize {
-        var opened: usize = 0;
-        for (publications) |publication| for (publication.recipients) |handle| {
-            if (self.batch_sizes[handle.index] == 0) {
-                self.batch_handles[opened] = handle;
-                opened += 1;
-            }
-            self.batch_sizes[handle.index] += 1;
-        };
-        for (self.batch_handles[0..opened], 0..) |*handle, i| {
-            const protocol = self.views[handle.index].protocol;
+    const KeptFrame = struct { world: u32, at: Position, trailing: bool, revisions: [9]u64, span: sessions.parcel.Span };
+
+    /// The most a pass writes in its parcel beside records: its true sections, and each column's
+    /// batch start and end.
+    fn batchBytes() usize {
+        return batch_max * (stitching.truthBytes(reach_sections_max) + 2 * batch_end_bytes);
+    }
+
+    /// Each player's columns of a pass go out in one batch, opened before the first of them and
+    /// closed after the last with their count, as vanilla's sendNextChunks sends them.
+    fn endBatches(self: *Streaming, writer: *sessions.parcel.Writer, opened: usize) void {
+        for (self.batch_handles[0..opened]) |handle| {
             const size = self.batch_sizes[handle.index];
-            assert(size <= self.senders[handle.index].grant);
-            const bytes = &self.batch_ends[handle.index];
-            const begun = self.deps.packets.writePacket(writeBatchStart, protocol, &bytes[0], .{}) catch unreachable;
-            const closed = self.deps.packets.writePacket(writeBatchFinished, protocol, &bytes[1], .{size}) catch unreachable;
-            const recipient: *[1]sessions.Handle = handle;
-            self.batch_framing[i] = .{ .bytes = begun, .recipients = recipient };
-            self.batch_framing[opened + i] = .{ .bytes = closed, .recipients = recipient };
+            assert(size > 0 and size <= self.senders[handle.index].grant);
+            const closed = self.deps.packets.writePacket(writeBatchFinished, self.views[handle.index].protocol, &self.batch_ends[handle.index][1], .{size}) catch unreachable;
+            writer.packet(closed, &.{@intCast(handle.index)});
         }
-        return opened;
     }
 
     /// What a client in a test or a bench does with a packet it takes: acknowledges each batch
@@ -2456,13 +2481,14 @@ pub const Streaming = struct {
         }
     }
 
-    /// A batch whose end went out counts against its client's sender.
-    fn closeBatches(self: *Streaming, opened: usize) void {
-        for (self.batch_handles[0..opened], self.batch_accepted[opened..][0..opened]) |handle, closed| {
-            const size = self.batch_sizes[handle.index];
-            self.batch_sizes[handle.index] = 0;
-            if (closed != 0) self.senders[handle.index].sent(size);
-        }
+    /// A batch that went out counts against its client's sender.
+    fn closeBatches(self: *Streaming, opened: usize, went: bool) void {
+        if (went) for (self.batch_handles[0..opened]) |handle| self.senders[handle.index].sent(self.batch_sizes[handle.index]);
+        self.forgetBatches(opened);
+    }
+
+    fn forgetBatches(self: *Streaming, opened: usize) void {
+        for (self.batch_handles[0..opened]) |handle| self.batch_sizes[handle.index] = 0;
     }
 
     fn writeBatchStart(packet: wire_1_21_5.play.toClient.packet_chunk_batch_start.Writer) ![]u8 {
@@ -3356,8 +3382,9 @@ pub const Streaming = struct {
     }
 
     /// The column's frame with the sections of `item.truth` baked from their true states rather
-    /// than with hull filler, or null while one of them cannot be read yet.
-    fn bakeTruth(self: *Streaming, item: *const Pending, minimum: i32) !?chunk_encoding.Sections {
+    /// than with hull filler, in `truth_frame`, and those sections as a parcel holds them. Null while
+    /// one of them cannot be read yet.
+    fn bakeTruth(self: *Streaming, item: *const Pending, minimum: i32) !?[]const u8 {
         const frame = self.deps.lighting.deliveryTerrain(item.disclosure).baked.view;
         assert(item.truth != 0 and @popCount(item.truth) <= reach_sections_max);
         var positions: [reach_sections_max]chunks.Section = undefined;
@@ -3374,28 +3401,18 @@ pub const Streaming = struct {
         try self.chunk_client.prepareMany(&.{.{ .sections = positions[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = item.owner } }}, &ready);
         if (!ready[0]) return null;
         defer self.deps.chunks.releaseMany(leases[0..count]);
-        self.truth_frame = frame.*;
-        const header = &self.truth_frame.header;
-        for (offsets[0..count], leases[0..count], self.truth_bytes[0..count]) |offset, lease, *bytes| {
-            const bit = @as(u32, 1) << @intCast(offset);
+        var used: usize = 0;
+        for (leases[0..count]) |lease| {
             const view = lease.view();
-            const result: chunks.Prepared.Baker.Result = if (view == .uniform) .{ .uniform = view.uniform } else baked: {
+            const output = self.truth_bytes[used..];
+            used += stitching.writeTruth(output, if (view == .uniform) .{ .uniform = view.uniform } else baked: {
                 for (0..256) |row| self.truth_baker.states[row * 16 ..][0..16].* = view.row(@intCast(row));
-                break :baked try self.truth_baker.encode(self.deps.lighting.terrain_properties, bytes);
-            };
-            switch (result) {
-                .uniform => |state| {
-                    header.uniform |= bit;
-                    header.states[offset] = state;
-                    self.truth_frame.terrain[offset] = null;
-                },
-                .section => |encoded| {
-                    header.uniform &= ~bit;
-                    self.truth_frame.terrain[offset] = try chunks.Prepared.Section.validate(encoded);
-                },
-            }
+                break :baked try self.truth_baker.encode(self.deps.lighting.terrain_properties, output[4..]);
+            });
         }
-        return .{ .baked = .{ .view = &self.truth_frame } };
+        self.truth_frame = frame.*;
+        try stitching.applyTruths(&self.truth_frame, item.truth, self.truth_bytes[0..used]);
+        return self.truth_bytes[0..used];
     }
 
     fn sentIndex(self: *const Streaming, index: usize, at: Position) chunk_horizon.Index.Bit {

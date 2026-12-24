@@ -765,6 +765,17 @@ pub const Lighting = struct {
         return if (self.delivery_prepared) self.stored_view else null;
     }
 
+    /// Bytes of the frames the batch read found.
+    pub fn deliveryBytes(self: *const Lighting) usize {
+        var total: usize = 0;
+        for (&self.prepared) |*entry| {
+            if (entry.region != null) if (entry.view) |view| {
+                total += view.bytes.len;
+            };
+        }
+        return total;
+    }
+
     fn validStored(self: *const Lighting, view: *const chunks.Light.View, clean: bool, watch: *const chunks.Watch, region: Workspace.Region) bool {
         return clean and watch.unchanged() and self.validFrame(view, region);
     }
