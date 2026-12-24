@@ -1737,7 +1737,7 @@ pub const World = struct {
     }
 
     pub fn copyView(self: *World, destination: usize, source_index: usize) void {
-        assert(self.active == null and destination != source_index and self.views[source_index].ready);
+        assert(self.active != destination and destination != source_index and self.views[source_index].ready);
         self.forgetSource(destination);
         const target = &self.views[destination];
         const input = &self.views[source_index];
@@ -1760,7 +1760,7 @@ pub const World = struct {
     /// A view from another head is shared only at the same precision, so a slow head never
     /// inherits the wide disclosure of a fast one and a fast head never inherits a short reuse.
     pub fn reuse(self: *World, index: usize, world: u32, point: [3]i32, minimum: i32, count: usize, radius: i32, precision: Source.Precision) bool {
-        assert(self.active == null and index < self.views.len);
+        assert(self.active != index and index < self.views.len);
         const section_: chunks.Section = .{ .world = world, .x = @divFloor(point[0], 16), .y = @divFloor(point[1], 16), .z = @divFloor(point[2], 16) };
         const candidates = [_]usize{ index, self.source_views.get(section_) orelse index };
         for (candidates, 0..) |other, attempt| {
@@ -1782,7 +1782,7 @@ pub const World = struct {
     /// the masks were decided on. The masks stand, as the flood would decide them again, and
     /// the view is ready as after that flood. False when the view must flood.
     pub fn restoreSource(self: *World, index: usize, origin: *const Source, minimum: i32, count: usize, radius: i32) bool {
-        assert(self.active == null and index < self.views.len);
+        assert(self.active != index and index < self.views.len);
         const view = &self.views[index];
         if (!view.masks_valid) return false;
         const key = view.key.?;
@@ -2117,6 +2117,13 @@ pub const World = struct {
         self.active = null;
         if (self.views[index].ready) self.rememberSource(index);
         assert(self.started == self.completed);
+    }
+
+    /// Ends the flood under way undecided, for another view's to go first.
+    pub fn setAside(self: *World) void {
+        assert(self.active != null);
+        self.outdated = true;
+        self.finish();
     }
 
     pub fn invalidateView(self: *World, index: usize) void {

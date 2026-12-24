@@ -167,6 +167,10 @@ pub const Streaming = struct {
         batches_received: u32 = 0,
         chunks_per_tick: f32 = 9,
 
+        pub fn eyePoint(self: View) [3]i32 {
+            return .{ self.eye_min[0], self.eye_max, self.eye_min[2] };
+        }
+
         /// The section the player's eyes are in, the middle of the sections it always holds whole.
         pub fn eyeSection(self: View) chunks.Section {
             return .{ .world = self.world, .x = @divFloor(self.eye_min[0], 16), .y = @divFloor(self.eye_max, 16), .z = @divFloor(self.eye_min[2], 16) };
@@ -732,6 +736,12 @@ pub const Streaming = struct {
         origin: ?*const section_visibility_world.Source = null,
         known: bool = false,
         pace: section_visibility_world.Pace = .{},
+        /// When the player began waiting for a view, by the count of those who had.
+        since: u64 = 0,
+        /// Generation's completions as the sections around the head were last found not ready.
+        unready: ?u64 = null,
+        /// What the flood waited on as it made way for another's.
+        stalled: ?struct { kept: u64, generated: u64 } = null,
     };
 
     const DisclosureMasks = struct { visibility: u32, disclosure: u32 };
@@ -1007,7 +1017,11 @@ pub const Streaming = struct {
     passes: u64 = 0,
     setup_players: lightning_rod.system.IndexSet,
     publication_players: lightning_rod.system.IndexSet,
+    /// Players waiting for a view, and of them those to look over: all but whose start waits for its flood.
     source_players: lightning_rod.system.IndexSet,
+    due_players: lightning_rod.system.IndexSet,
+    /// Players that began waiting for a view so far, which orders them.
+    views_awaited: u64 = 0,
     observers_index: SpatialIndex,
     generation_updates: []chunks.Generation.Update,
     epoch: u64 = 0,
@@ -1038,7 +1052,8 @@ pub const Streaming = struct {
     grid: chunk_horizon.Index,
     visibility: Visibility,
     sources: []Source,
-    origin_scratch: section_visibility_world.Source = undefined,
+    /// Where each waiting player's flood begins, until it does.
+    starts: []section_visibility_world.Source,
     dirty_words: std.DynamicBitSetUnmanaged,
     next_player: usize = 0,
     next_occupied_player: usize = 0,
@@ -1054,7 +1069,6 @@ pub const Streaming = struct {
     /// tile it named: it reads them again once their blocks change, which makes it outdated, a frame
     /// is kept anywhere, a section finishes generating, or the tile leaves the producer.
     flood_stalled: ?Stall = null,
-    next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
     delivery_catalog: delivery_cache.Catalog,
@@ -1275,6 +1289,7 @@ pub const Streaming = struct {
             .setup_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .publication_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .source_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
+            .due_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .observers_index = try SpatialIndex.init(allocator, streams.len),
             .generation_updates = try allocator.alloc(chunks.Generation.Update, streams.len),
             .config = config,
@@ -1287,6 +1302,7 @@ pub const Streaming = struct {
             .batch_accepted = batch_accepted,
             .order = try chunk_horizon.Order.init(allocator, @intCast((side - 1) / 2), deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side),
             .sources = try allocator.alloc(Source, streams.len),
+            .starts = try allocator.alloc(section_visibility_world.Source, streams.len),
             .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
             .tile_observers = try allocator.alloc(usize, streams.len),
             .group_window = group_window,
@@ -1926,7 +1942,7 @@ pub const Streaming = struct {
                         }
                     };
                     if (source_changed) self.refresh(index, true);
-                    if (self.needsSource(index)) self.source_players.insert(index);
+                    if (self.needsSource(index)) self.awaitView(index);
                 }
             }
             const updates = self.generation_updates;
@@ -2099,6 +2115,7 @@ pub const Streaming = struct {
                 self.setup_players.remove(index);
                 setup_cursor -= 1;
             }
+            if (self.config.occlusion) progressed = try self.takeViews(batch_limit) or progressed;
             self.pending = self.pending or self.setup_players.count != 0 or self.source_players.count != 0;
             var selected: ?Pending = null;
             var occupied_remaining = self.occupied_players.count;
@@ -2120,7 +2137,7 @@ pub const Streaming = struct {
                 break;
             }
             if (self.tile != null and !self.tile_watch.unchanged()) self.releaseTile();
-            if (selected == null and !setup_progress) progressed = try self.prepareSources(batch_limit) or progressed;
+            if (selected == null and !setup_progress) progressed = try self.flood(batch_limit) or progressed;
             if (selected == null) selected = self.nextTileColumn();
             if (self.tile == null and !setup_progress) {
                 for (0..self.background_players.count) |offset| {
@@ -3314,7 +3331,7 @@ pub const Streaming = struct {
                 self.background_players.remove(index);
                 self.occupied_players.remove(index);
                 self.setup_players.remove(index);
-                self.source_players.remove(index);
+                self.stopAwaitingView(index);
             }
             const view = self.views[index];
             const current = &self.streams[index];
@@ -3784,20 +3801,21 @@ pub const Streaming = struct {
         const source = &self.sources[index];
         if (!same) source.biome = null;
         if (!same) source.pace = .{};
-        source.pace.observe(.{ current.eye_min[0], current.eye_max, current.eye_min[2] });
+        source.pace.observe(current.eyePoint());
         if (!self.config.occlusion) return;
         if (same and !previous.frontier_debug and current.frontier_debug) {
             self.refresh(index, true);
             return;
         }
         if (!current.occlusion) {
-            self.source_players.remove(index);
+            self.stopAwaitingView(index);
             if (previous.occlusion) self.refresh(index, false);
             return;
         }
-        const point: [3]i32 = .{ current.eye_min[0], current.eye_max, current.eye_min[2] };
+        const point = current.eyePoint();
         const reusable = same and if (source.origin) |origin| origin.supports(current.world, point) and self.geometry.covers(index, current.world, current.center, self.coverage(index)) else false;
         if (!reusable or previous.occlusion != current.occlusion) self.refresh(index, !reusable);
+        if (self.needsSource(index)) self.awaitView(index);
     }
 
     fn constantMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
@@ -4271,74 +4289,194 @@ pub const Streaming = struct {
         return learned;
     }
 
-    /// Answers whether a player's flood went on, so a pass that only did that is not idle.
-    fn prepareSources(self: *Streaming, maximum_batches: usize) !bool {
-        assert(maximum_batches > 0 and maximum_batches <= batch_max);
+    /// Has the player's view looked over at the next pass. Who waits already keeps their place.
+    fn awaitView(self: *Streaming, index: usize) void {
+        if (!self.source_players.contains(index)) {
+            self.views_awaited += 1;
+            self.sources[index].since = self.views_awaited;
+            self.source_players.insert(index);
+        }
+        self.due_players.insert(index);
+    }
+
+    fn stopAwaitingView(self: *Streaming, index: usize) void {
+        self.source_players.remove(index);
+        self.due_players.remove(index);
+        self.sources[index].stalled = null;
+        self.sources[index].unready = null;
+    }
+
+    /// Everyone whose view changed is looked over in the pass, whoever's flood is under way: a view
+    /// that is ready, shared or kept is theirs at once, and the others' starts are found, for
+    /// `flood` to take. Only starts whose sections must be read take turns, `maximum_reads` a pass,
+    /// and one not ready is read again once a section finished generating. Answers whether anyone
+    /// got a view or more is left to read.
+    fn takeViews(self: *Streaming, maximum_reads: usize) !bool {
+        assert(maximum_reads > 0);
+        if (self.due_players.count == 0) return false;
         const cpu = self.cpu.sources.start();
         defer cpu.end();
-        if (!self.config.occlusion) return false;
-        var owner = self.geometry.active;
-        if (owner == null) {
-            while (self.source_players.count != 0) {
-                const slot = self.next_visibility_player % self.source_players.count;
-                const index = self.source_players.indices[slot];
-                const view = self.views[index];
-                if (view.handle == null or !view.ready or !view.occlusion or (self.sources[index].known and self.geometry.ready(index))) {
-                    self.source_players.remove(index);
-                    continue;
-                }
-                owner = index;
-                self.next_visibility_player = (slot + 1) % self.source_players.count;
-                break;
-            }
-        }
-        const index = owner orelse return false;
-        const source = &self.sources[index];
-        if (self.floodWaits()) {
-            assert(self.geometry.active == index);
-            self.pending = true;
-            return false;
-        }
-        self.flood_stalled = null;
-        if (self.geometry.active == null) {
+        const generated = self.chunk_client.chunks.generation.version();
+        var progressed = false;
+        var reads: usize = 0;
+        var cursor: usize = 0;
+        while (cursor < self.due_players.count) {
+            const index = self.due_players.indices[cursor];
             const view = self.views[index];
-            const dimension = self.deps.worlds.get(view.world).?.dimension;
-            const point: [3]i32 = .{ view.eye_min[0], view.eye_max, view.eye_min[2] };
-            if (self.geometry.reuse(index, view.world, point, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index), source.pace.precision())) {
-                source.origin = self.geometry.sourceSnapshot(index);
-                source.known = true;
-                self.source_players.remove(index);
-                self.refreshVisibility(index);
-                self.changed.set(self.io);
-                return true;
+            const source = &self.sources[index];
+            if (view.handle == null or !view.ready or !view.occlusion or (source.known and self.geometry.ready(index))) {
+                self.stopAwaitingView(index);
+                continue;
             }
+            // Its flood is under way, and decides what comes next as it ends.
+            if (self.geometry.active == index) {
+                self.due_players.remove(index);
+                continue;
+            }
+            if (self.shareView(index)) {
+                progressed = true;
+                continue;
+            }
+            const dimension = self.deps.worlds.get(view.world).?.dimension;
             if (source.origin == null or self.geometry.sourceInvalidated(index)) {
+                const point = view.eyePoint();
                 var required: [27]chunks.Section = undefined;
                 const requirements = section_visibility_world.World.sourceRequirements(view.world, dimension.minimumSection(), dimension.sectionCount(), point, &required);
+                const known = for (requirements) |section| {
+                    if (!self.geometry.known(section, dimension.minimumSection(), dimension.sectionCount())) break false;
+                } else true;
+                if (!known) {
+                    if (source.unready == generated) {
+                        cursor += 1;
+                        continue;
+                    }
+                    if (reads == maximum_reads) {
+                        progressed = true;
+                        cursor += 1;
+                        continue;
+                    }
+                    reads += 1;
+                }
+                const turned_away = self.chunk_client.turnedAway();
                 _ = try self.learnSources(requirements, index);
                 // Slow heads get rays from their head cell. Fast heads keep section-wide reuse.
-                source.origin = self.geometry.narrowSource(view.world, dimension.minimumSection(), dimension.sectionCount(), point, source.pace.precision(), &self.origin_scratch);
-                if (source.origin == null) return false;
+                source.origin = self.geometry.narrowSource(view.world, dimension.minimumSection(), dimension.sectionCount(), point, source.pace.precision(), &self.starts[index]);
+                if (source.origin == null) {
+                    // A batch the cache had no room for is read again whatever finishes.
+                    source.unready = if (self.chunk_client.turnedAway() == turned_away) generated else null;
+                    cursor += 1;
+                    continue;
+                }
+                source.unready = null;
+                source.stalled = null;
             }
             // A view edits left flooding as before keeps its masks, as a flood would decide them again.
             if (self.geometry.restoreSource(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index))) {
-                source.origin = self.geometry.sourceSnapshot(index);
-                source.known = source.origin.?.supports(view.world, point);
-                if (source.known) {
-                    self.source_players.remove(index);
-                    self.refreshVisibility(index);
-                } else source.origin = null;
-                self.pending = true;
-                self.changed.set(self.io);
-                return true;
+                assert(self.giveView(index));
+                progressed = true;
+                continue;
             }
-            {
-                const timing = self.cpu.visibility.start();
-                defer timing.end();
-                self.geometry.begin(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index));
-            }
-            source.origin = self.geometry.sourceSnapshot(index);
+            self.due_players.remove(index);
         }
+        if (progressed) {
+            self.pending = true;
+            self.changed.set(self.io);
+        }
+        return progressed;
+    }
+
+    /// Gives a waiting player a finished view from where their head is, their own or another's.
+    fn shareView(self: *Streaming, index: usize) bool {
+        const view = self.views[index];
+        const dimension = self.deps.worlds.get(view.world).?.dimension;
+        if (!self.geometry.reuse(index, view.world, view.eyePoint(), dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index), self.sources[index].pace.precision())) return false;
+        assert(self.giveView(index));
+        return true;
+    }
+
+    /// Hands a player their view as it now stands. False when their head has left where it is from,
+    /// and they wait on.
+    fn giveView(self: *Streaming, index: usize) bool {
+        const view = self.views[index];
+        const source = &self.sources[index];
+        source.known = self.geometry.ready(index) and self.geometry.sourceSnapshot(index).supports(view.world, view.eyePoint());
+        if (!source.known) {
+            source.origin = null;
+            self.awaitView(index);
+            return false;
+        }
+        source.origin = self.geometry.sourceSnapshot(index);
+        self.stopAwaitingView(index);
+        self.refreshVisibility(index);
+        return true;
+    }
+
+    /// Whose flood goes next: one that can go on before one still waiting on what it named, a player
+    /// without any view before one whose view is behind, then whoever waited longest.
+    fn nextFlood(self: *Streaming) ?struct { index: usize, waits: bool } {
+        const kept = self.deps.lighting.tiles_kept.load(.acquire);
+        const generated = self.chunk_client.chunks.generation.version();
+        const Turn = struct {
+            waits: bool,
+            seen: bool,
+            since: u64,
+
+            fn before(a: @This(), b: @This()) bool {
+                if (a.waits != b.waits) return b.waits;
+                if (a.seen != b.seen) return b.seen;
+                return a.since < b.since;
+            }
+        };
+        var best: ?usize = null;
+        var first: Turn = undefined;
+        for (self.source_players.values()) |index| {
+            const source = &self.sources[index];
+            if (index == self.geometry.active or self.due_players.contains(index)) continue;
+            assert(source.origin != null);
+            const turn: Turn = .{
+                .waits = if (source.stalled) |stalled| stalled.kept == kept and stalled.generated == generated else false,
+                .seen = self.streams[index].visibility_revision != 0,
+                .since = source.since,
+            };
+            if (best != null and !turn.before(first)) continue;
+            best = index;
+            first = turn;
+        }
+        return .{ .index = best orelse return null, .waits = first.waits };
+    }
+
+    /// Goes on with one flood, or begins the next, so sends take their turn between floods. One that
+    /// waits on what it named makes way for one that does not, and starts again after: what it
+    /// learned stays. Answers whether a flood went on, so a pass that only did that is not idle.
+    fn flood(self: *Streaming, maximum_batches: usize) !bool {
+        assert(maximum_batches > 0 and maximum_batches <= batch_max);
+        if (!self.config.occlusion) return false;
+        const cpu = self.cpu.sources.start();
+        defer cpu.end();
+        // Nobody waits for it any more.
+        if (self.geometry.active) |index| if (!self.source_players.contains(index)) self.geometry.setAside();
+        if (self.floodWaits()) {
+            self.pending = true;
+            const next = self.nextFlood() orelse return false;
+            if (next.waits) return false;
+            const stalled = self.flood_stalled.?;
+            const index = self.geometry.active.?;
+            self.sources[index].stalled = .{ .kept = stalled.kept, .generated = stalled.generated };
+            self.geometry.setAside();
+            self.awaitView(index);
+        }
+        self.flood_stalled = null;
+        if (self.geometry.active == null) {
+            const index = (self.nextFlood() orelse return false).index;
+            const source = &self.sources[index];
+            const dimension = self.deps.worlds.get(self.views[index].world).?.dimension;
+            const timing = self.cpu.visibility.start();
+            defer timing.end();
+            self.geometry.begin(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index));
+            source.origin = self.geometry.sourceSnapshot(index);
+            source.stalled = null;
+        }
+        const index = self.geometry.active.?;
         // What the flood learns is read, so the advances of a call bound it.
         for (0..maximum_batches) |batch| {
             if (self.geometry.active == null) break;
@@ -4381,14 +4519,15 @@ pub const Streaming = struct {
             self.changed.set(self.io);
             return true;
         }
-        const current = self.views[index];
-        const point: [3]i32 = .{ current.eye_min[0], current.eye_max, current.eye_min[2] };
-        source.known = self.geometry.ready(index) and self.geometry.sourceSnapshot(index).supports(current.world, point);
-        if (source.known) {
-            self.source_players.remove(index);
-            source.origin = self.geometry.sourceSnapshot(index);
-            self.refreshVisibility(index);
-        } else source.origin = null;
+        if (self.giveView(index)) {
+            // Everyone waiting from the same start has the same view.
+            var cursor: usize = 0;
+            while (cursor < self.source_players.count) {
+                const waiting = self.source_players.indices[cursor];
+                const view = self.views[waiting];
+                if (view.handle == null or !view.ready or !self.shareView(waiting)) cursor += 1;
+            }
+        }
         self.pending = true;
         self.changed.set(self.io);
         return true;
@@ -4448,7 +4587,7 @@ pub const Streaming = struct {
 
     fn refresh(self: *Streaming, index: usize, source_changed: bool) void {
         if (source_changed) {
-            if (self.config.occlusion) self.source_players.insert(index);
+            if (self.config.occlusion) self.awaitView(index);
             self.sources[index].known = false;
             self.sources[index].origin = null;
             self.pending = true;

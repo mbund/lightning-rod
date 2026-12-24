@@ -772,6 +772,146 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     try std.testing.expect(before[0] != after[0]);
 }
 
+/// The terrain passes until every player has the view from where their head is, each time once every
+/// one is due at the same tick: arriving, then together in one place, then each in a place of their
+/// own, then with a block changed that no view goes through.
+const ViewWait = struct { passes: usize, floods: u64 };
+const ViewWaits = struct { arriving: ViewWait, together: ViewWait, apart: ViewWait, kept: ViewWait };
+
+fn viewWaits(comptime count: usize) !ViewWaits {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+    defer registry.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "view-waits", .io_mode = .standard });
+    defer store.deinit();
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true };
+    const world = try dimensions.create(.{ .name = "test:views", .dimension = dimension });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    defer {
+        if (service.tick_active) service.endTick(false);
+        var remaining = service.outputBatch();
+        while (remaining.next()) |_| {}
+        service.deinit();
+    }
+    var player_records: [count]Players.Player = undefined;
+    for (&player_records, 0..) |*player, index| {
+        player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 71, .z = 8.5 }, .protocol = catalog.values[0].number };
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    }
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    var source: Scene = .{};
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const block_properties = try test_blocks.vanilla(allocator);
+    const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = lighting });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    terrain.attach();
+    defer terrain.stop();
+    const Run = struct {
+        server: *sessions.Service,
+        streams: *Streaming,
+        store: *chunks.Chunks,
+
+        /// Every terrain step once.
+        fn pass(self: @This()) !void {
+            while (try self.store.generation.processOne(std.testing.io)) {}
+            try self.store.poll();
+            for (std.enums.values(Streaming.Produce)) |stage| _ = try self.streams.produce(stage);
+            _ = try self.streams.send(std.testing.io);
+            self.take();
+        }
+
+        /// Ticks, with a pass in each gap, until each player's stream sent its whole view.
+        fn settle(self: @This()) !void {
+            for (0..4096) |_| {
+                self.tick();
+                try self.pass();
+                if (!self.streams.pending and self.seeing()) return;
+            }
+            return error.NeverSettled;
+        }
+
+        fn tick(self: @This()) void {
+            self.server.beginTick();
+            self.streams.endTick(true);
+            self.server.endTick(true);
+        }
+
+        fn take(self: @This()) void {
+            var taken = self.server.outputBatch();
+            while (taken.next()) |packet| self.streams.clientsTook(packet);
+        }
+
+        fn seeing(self: @This()) bool {
+            for (self.streams.sources[0..count], 0..) |source_, index| if (!source_.known or !self.streams.geometry.ready(index)) return false;
+            return true;
+        }
+
+        /// The passes after a tick until everyone sees.
+        fn passes(self: @This()) !ViewWait {
+            const before = self.streams.geometry.completed;
+            self.tick();
+            for (0..count + 256) |sent| {
+                if (sent != 0 and self.seeing()) return .{ .passes = sent, .floods = self.streams.geometry.completed - before };
+                try self.pass();
+            }
+            return error.NeverSeen;
+        }
+    };
+    const run: Run = .{ .server = service, .streams = streaming, .store = terrain };
+    var waits: ViewWaits = undefined;
+    try run.settle();
+    // Beside a block a flood begins where the head is, and not from the whole section.
+    try terrain.setBlock(world, .{ .x = 8, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
+    try run.settle();
+    // The frames around it are made again first, so nothing below waits for one.
+    for (&player_records) |*player| player.position.y = 67;
+    _ = try run.passes();
+    try run.settle();
+    // Everyone's client comes anew where the terrain is known.
+    for (&player_records) |*player| player.life += 1;
+    waits.arriving = try run.passes();
+    try run.settle();
+    for (&player_records) |*player| player.position.y = 75;
+    waits.together = try run.passes();
+    try run.settle();
+    // Each head in a cell of its own, 4 blocks from the next, in the one section so none is fast.
+    for (&player_records, 0..) |*player, index| player.position = .{ .x = 2.5 + 4 * @as(f64, @floatFromInt(index % 4)), .y = 64 + 4 * @as(f64, @floatFromInt(index / 16)), .z = 2.5 + 4 * @as(f64, @floatFromInt(index / 4 % 4)) };
+    waits.apart = try run.passes();
+    try run.settle();
+    try terrain.setBlock(world, .{ .x = 9, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
+    waits.kept = try run.passes();
+    return waits;
+}
+
+test "players due a view at once each have it in a pass where it can be shared or kept, and in the passes of their own floods where not" {
+    const few = try viewWaits(4);
+    const many = try viewWaits(32);
+    try std.testing.expectEqual(few.arriving, many.arriving);
+    try std.testing.expectEqual(few.together, many.together);
+    try std.testing.expectEqual(few.kept, many.kept);
+    inline for (.{ few, many }, .{ 4, 32 }) |waits, count| {
+        try std.testing.expectEqual(1, waits.together.floods);
+        try std.testing.expectEqual(count, waits.apart.floods);
+        try std.testing.expectEqual(0, waits.kept.floods);
+        try std.testing.expect(waits.apart.passes <= count * few.together.passes);
+    }
+}
+
 const join_radius = 2;
 
 /// What the joining player's client holds of the light of its view, as the packets it is sent set
