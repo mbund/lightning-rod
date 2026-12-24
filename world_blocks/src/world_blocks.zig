@@ -245,6 +245,12 @@ pub const WorldBlocks = struct {
     edits_hash: u64 = 0,
     /// Hears of sets before the store has them.
     storing_hook: ?StoringHook = null,
+    /// Blocks read, set and block entity data read where their column is not in memory, so the
+    /// tick reads or writes the store for them. Vanilla loads the chunk there. Counted to learn
+    /// whether anything does, and each kind told of once with where.
+    outside: Outside = .{},
+
+    pub const Outside = struct { reads: u64 = 0, edits: u64 = 0, data: u64 = 0 };
 
     /// What hears of sets before the store has them, for whoever must know of an edit before its
     /// blocks can be read there.
@@ -380,8 +386,17 @@ pub const WorldBlocks = struct {
     /// generate them first.
     pub fn read(self: *WorldBlocks, comptime count: usize, world: u32, positions: [count]chunks.Position) ![count]u16 {
         var states: [count]u16 = undefined;
-        for (positions, &states) |position, *state| state.* = self.nearest.get(self, world, position) orelse try self.client.getBlock(world, position);
+        for (positions, &states) |position, *state| state.* = self.nearest.get(self, world, position) orelse outside: {
+            if (self.inside(world, position)) self.countOutside(.reads, world, position);
+            break :outside try self.client.getBlock(world, position);
+        };
         return states;
+    }
+
+    fn countOutside(self: *WorldBlocks, comptime kind: std.meta.FieldEnum(Outside), world: u32, position: chunks.Position) void {
+        const count = &@field(self.outside, @tagName(kind));
+        if (count.* == 0) std.log.warn("event=blocks_outside kind={t} world={d} x={d} y={d} z={d}", .{ kind, world, position.x, position.y, position.z });
+        count.* += 1;
     }
 
     /// A biome by quart coordinates, a block in four on each axis, none where nothing is in memory
@@ -547,6 +562,9 @@ pub const WorldBlocks = struct {
     /// `chunks.Chunks.blockEntities` does: null where a block holds none.
     pub fn data(self: *WorldBlocks, world: u32, positions: []const chunks.Position, output: *chunks.Chunks.DataRead) !void {
         try self.flushRemovals();
+        for (positions) |position| {
+            if (self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) == null) self.countOutside(.data, world, position);
+        }
         try self.deps.chunks.blockEntities(world, positions, output);
     }
 
@@ -687,6 +705,7 @@ pub const WorldBlocks = struct {
     fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16, clients: bool) !void {
         self.hashEdit(world, position, state);
         const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse {
+            self.countOutside(.edits, world, position);
             if (self.storing_hook) |hook| hook.direct(hook.context, world, position);
             return self.deps.chunks.setBlock(world, position, state);
         };
@@ -922,6 +941,8 @@ pub const WorldBlocks = struct {
 
     /// As its world closes: every page it holds of the pages of the process goes back.
     pub fn close(self: *WorldBlocks, _: *lightning_rod.Closing) void {
+        const outside = self.outside;
+        if (outside.reads + outside.edits + outside.data != 0) std.log.warn("event=blocks_outside_total reads={d} edits={d} data={d}", .{ outside.reads, outside.edits, outside.data });
         self.pool.leave();
     }
 

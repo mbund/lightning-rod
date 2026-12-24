@@ -516,3 +516,37 @@ test "every column whose sections are there comes in one terrain pass, not one a
     }
     return error.TestUnexpectedResult;
 }
+
+test "blocks read, set and block entity data read where nothing is in memory are counted, and nothing in memory is" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var fixture: Fixture = undefined;
+    try fixture.init(io, "outside", 8 * 1024 * 1024);
+    defer fixture.deinit();
+    fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    for (0..64) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    const near: chunks.Position = .{ .x = 3, .y = 5, .z = 7 };
+    const far: chunks.Position = .{ .x = 1000, .y = 5, .z = 7 };
+    try testing.expect(fixture.blocks.place(0, near.x >> 4, near.y >> 4, near.z >> 4) != null);
+    try testing.expect(fixture.blocks.place(0, far.x >> 4, far.y >> 4, far.z >> 4) == null);
+    _ = try fixture.blocks.read(2, 0, .{ near, near });
+    try fixture.blocks.set(0, &.{.{ .position = near, .state = 9 }}, .quiet);
+    try testing.expectEqual(module.WorldBlocks.Outside{}, fixture.blocks.outside);
+    // Above the world is no block at all, and reads nothing.
+    _ = try fixture.blocks.read(1, 0, .{.{ .x = far.x, .y = 4000, .z = far.z }});
+    try testing.expectEqual(module.WorldBlocks.Outside{}, fixture.blocks.outside);
+    _ = try fixture.blocks.read(2, 0, .{ far, far });
+    try fixture.blocks.set(0, &.{.{ .position = far, .state = 9 }}, .quiet);
+    var stored: [4096]u8 = undefined;
+    var values: [2]?[]const u8 = undefined;
+    var complete: [2]bool = undefined;
+    var found: chunks.Chunks.DataRead = .{ .bytes = &stored, .values = &values, .complete = &complete };
+    try fixture.blocks.data(0, &.{ near, far }, &found);
+    // The set reads its block once before and twice after, as LevelChunk.setBlockState and
+    // Level.setBlock do.
+    try testing.expectEqual(module.WorldBlocks.Outside{ .reads = 5, .edits = 1, .data = 1 }, fixture.blocks.outside);
+}
