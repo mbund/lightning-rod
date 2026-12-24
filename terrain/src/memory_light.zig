@@ -203,7 +203,9 @@ pub const Handed = struct {
     /// The frame kept is of other blocks, so one is made from this light.
     dirty: bool,
     /// None of the columns around it is in memory: the terrain thread makes its frame.
+    /// `turn` is its place in `Handover.ready` then.
     ready: bool = false,
+    turn: u32 = undefined,
     /// Handed for a column in memory: if an edit near changes its light before its frame is made,
     /// the frame is kept with its light trailing (`chunks.Light.Header.trailing`), and made again
     /// once the column is quiet.
@@ -261,6 +263,11 @@ const HandedLight = struct {
 const Handover = struct {
     entries: []Handed,
     light: []HandedLight,
+    /// A ring of where the light ready for its frame is, in the order it became so. Only the first is
+    /// let go, so what comes next is found without a look at the rest.
+    ready: []u32,
+    first: usize = 0,
+    ready_count: usize = 0,
     count: usize = 0,
     pool: *Pages.Pool,
     /// By page of the pool, the sections free of a page held here, a bit each.
@@ -295,6 +302,7 @@ const Handover = struct {
         var self: Handover = .{
             .entries = try system.Reserved(Handed).places(allocator, slot_count),
             .light = try system.Reserved(HandedLight).places(allocator, slot_count),
+            .ready = try system.Reserved(u32).places(allocator, slot_count),
             .pool = pool,
             .free = try system.Reserved(u32).places(allocator, pool.pageCount()),
             .held = try system.Reserved(u32).places(allocator, pool.pageCount()),
@@ -348,7 +356,25 @@ const Handover = struct {
         };
         assert(light.dense_count == dense);
         self.entries[self.count] = entry;
+        self.entries[self.count].ready = false;
         self.count += 1;
+        if (entry.ready) self.makeReady(self.count - 1);
+    }
+
+    /// The terrain thread makes the frame of the light at `at`, after those before it. Under `mutex`.
+    fn makeReady(self: *Handover, at: usize) void {
+        const entry = &self.entries[at];
+        assert(at < self.count and entry.dirty);
+        if (entry.ready) return;
+        entry.ready = true;
+        entry.turn = @intCast((self.first + self.ready_count) % self.ready.len);
+        self.ready[entry.turn] = @intCast(at);
+        self.ready_count += 1;
+    }
+
+    /// The light that became ready `after` others, or null if no more did.
+    fn nextReady(self: *const Handover, after: usize) ?usize {
+        return if (after < self.ready_count) self.ready[(self.first + after) % self.ready.len] else null;
     }
 
     fn makeRoom(self: *Handover, dense: usize, spare_pages: usize, evict: bool, asked: bool) Full!void {
@@ -412,6 +438,11 @@ const Handover = struct {
     /// Lets the light at `at` go, the last taking its place. Under `mutex`, any thread.
     fn remove(self: *Handover, at: usize) void {
         assert(at < self.count);
+        if (self.entries[at].ready) {
+            assert(self.nextReady(0) == at);
+            self.first = (self.first + 1) % self.ready.len;
+            self.ready_count -= 1;
+        }
         const light = &self.light[at];
         for (light.sections[0..light.dense_count]) |place| {
             const page = place / per_page;
@@ -422,6 +453,7 @@ const Handover = struct {
         }
         self.count -= 1;
         self.entries[at] = self.entries[self.count];
+        if (at < self.count and self.entries[at].ready) self.ready[self.entries[at].turn] = @intCast(at);
         self.light[at] = self.light[self.count];
     }
 
@@ -843,7 +875,7 @@ pub const MemoryLight = struct {
         // for it beside what the blocks keep. Light not taken back is made into its frame if no frame
         // is of it, and the column's light is read from frames once there is room.
         if (if (self.inputs.replaying()) self.namedAt(key) == null else !self.room()) {
-            if (entry.dirty) handover.entries[at].ready = true else handover.remove(at);
+            if (entry.dirty) handover.makeReady(at) else handover.remove(at);
             return false;
         }
         var sections: Sections = .{};
@@ -929,7 +961,7 @@ pub const MemoryLight = struct {
                     self.handover.remove(at);
                     continue;
                 }
-                entry.ready = true;
+                self.handover.makeReady(at);
                 waits = true;
             }
             at += 1;
@@ -1602,7 +1634,7 @@ pub const MemoryLight = struct {
                     handover.remove(at);
                     continue;
                 }
-                entry.ready = true;
+                handover.makeReady(at);
             }
             at += 1;
         }
@@ -1719,8 +1751,8 @@ pub const MemoryLight = struct {
         if (self.handover.find(key, false)) |at| {
             const entry = &self.handover.entries[at];
             if (entry.stale) return .declined;
-            entry.ready = true;
             entry.dirty = true;
+            self.handover.makeReady(at);
             return .handed;
         }
         const row = self.rowOf(key) orelse return .declined;
@@ -1852,33 +1884,17 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         var count: usize = 0;
-        var after: u64 = 0;
-        while (count < output.len) {
-            var oldest: ?Handed = null;
-            for (self.handover.live()) |entry| {
-                if (!entry.ready or entry.stamp < after or (oldest != null and entry.stamp >= oldest.?.stamp)) continue;
-                oldest = entry;
-            }
-            const next = oldest orelse break;
-            output[count] = next.key;
-            count += 1;
-            after = next.stamp + 1;
-        }
+        while (count < output.len) : (count += 1) output[count] = self.handover.entries[self.handover.nextReady(count) orelse break].key;
         return output[0..count];
     }
 
-    /// Terrain thread. The light handed longest ago, borrowed until `release`.
+    /// Terrain thread. The light longest ready for its frame, borrowed until `releaseHanded`.
     pub fn nextHanded(self: *MemoryLight, output: *Sections) ?Handed {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        const handover = &self.handover;
-        var oldest: ?usize = null;
-        for (handover.live(), 0..) |entry, at| {
-            if (entry.ready and (oldest == null or entry.stamp < handover.entries[oldest.?].stamp)) oldest = at;
-        }
-        const at = oldest orelse return null;
-        handover.view(at, output);
-        return handover.entries[at];
+        const at = self.handover.nextReady(0) orelse return null;
+        self.handover.view(at, output);
+        return self.handover.entries[at];
     }
 
     /// What handed light is to its blocks as it is let go: still theirs, trailing them (an edit near
@@ -1889,18 +1905,16 @@ pub const MemoryLight = struct {
     pub fn releaseHanded(self: *MemoryLight, stamp: u64) Released {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.live(), 0..) |entry, at| {
-            if (entry.stamp != stamp) continue;
-            assert(entry.ready);
-            self.handover.remove(at);
-            // As the server stops, no tick wakes the terrain thread for the next.
-            if (self.left) {
-                const io = self.owner.deps.chunks.io;
-                if (self.handover.count == 0) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
-            }
-            return if (!entry.stale) .current else if (entry.trails) .trailing else .stale;
+        const at = self.handover.nextReady(0).?;
+        const entry = self.handover.entries[at];
+        assert(entry.stamp == stamp);
+        self.handover.remove(at);
+        // As the server stops, no tick wakes the terrain thread for the next.
+        if (self.left) {
+            const io = self.owner.deps.chunks.io;
+            if (self.handover.count == 0) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
         }
-        unreachable;
+        return if (!entry.stale) .current else if (entry.trails) .trailing else .stale;
     }
 
     /// Terrain thread. Whether light handed for a column of the tile at this first column is ready,
@@ -2153,6 +2167,46 @@ test "handed light keeps its dense sections in pages of the pool, each given bac
     handover.trim();
     try std.testing.expectEqual(pool.pageCount(), pool.freeCount());
     try std.testing.expectEqual(@as(usize, 0), handover.free_sections);
+}
+
+test "handed light is made into frames in the order it became ready, whatever comes and goes around it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var pool = try Pages.Pool.init(arena.allocator(), 4 * Pages.page_bytes);
+    var handover = try Handover.init(arena.allocator(), &pool, 16, 0);
+    var bytes: [capacity][section_bytes]u8 = undefined;
+    const uniform = testLight(&bytes, 0, 0);
+    var generator = std.Random.DefaultPrng.init(0x5eed);
+    const random = generator.random();
+    var expected: [16]i32 = undefined;
+    var ready: usize = 0;
+    for (0..4096) |turn| {
+        const x: i32 = @intCast(turn);
+        switch (random.uintLessThan(u8, 4)) {
+            0 => if (handover.count < handover.entries.len) try handover.put(testEntry(x, turn, true), &uniform, 0, false),
+            // The first ready is let go.
+            1 => if (handover.nextReady(0)) |at| {
+                try std.testing.expectEqual(expected[0], handover.entries[at].key.x);
+                handover.remove(at);
+                ready -= 1;
+                std.mem.copyForwards(i32, expected[0..ready], expected[1 .. ready + 1]);
+            },
+            // Any not ready becomes so, or goes back to its column.
+            else => |choice| if (handover.count > 0) {
+                const at = random.uintLessThan(usize, handover.count);
+                if (handover.entries[at].ready) continue;
+                if (choice == 3) {
+                    handover.remove(at);
+                    continue;
+                }
+                expected[ready] = handover.entries[at].key.x;
+                ready += 1;
+                handover.makeReady(at);
+            },
+        }
+        try std.testing.expectEqual(ready, handover.ready_count);
+        for (expected[0..ready], 0..) |key, after| try std.testing.expectEqual(key, handover.entries[handover.nextReady(after).?].key.x);
+    }
 }
 
 test "handed light past its slots or pages is refused, and light whose frame is stale takes the room of light handed in case" {
