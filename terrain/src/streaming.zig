@@ -359,6 +359,8 @@ pub const Streaming = struct {
     /// from a frame instead.
     const LightMail = struct {
         deltas: []LightDelta,
+        /// Indices of `deltas` by column, so a column patched again finds its delta.
+        order: []u32,
         count: usize = 0,
         /// Deltas before this one were dealt with.
         next: usize = 0,
@@ -382,6 +384,7 @@ pub const Streaming = struct {
             // not fit waits for the next tick.
             self.* = .{
                 .deltas = try allocator.alloc(LightDelta, 64 + 8 * slots),
+                .order = try allocator.alloc(u32, 64 + 8 * slots),
                 .bytes = try allocator.alloc([memory_light.section_bytes]u8, 2 * 2 * memory_light.sections_max + 8 * slots),
                 .lost = try allocator.alloc(LightColumn, 1024 + 64 * slots),
             };
@@ -390,7 +393,7 @@ pub const Streaming = struct {
         }
 
         fn memory(self: *const LightMail) usize {
-            return @sizeOf(LightMail) + self.deltas.len * @sizeOf(LightDelta) + self.bytes.len * memory_light.section_bytes + self.lost.len * @sizeOf(LightColumn);
+            return @sizeOf(LightMail) + self.deltas.len * (@sizeOf(LightDelta) + @sizeOf(u32)) + self.bytes.len * memory_light.section_bytes + self.lost.len * @sizeOf(LightColumn);
         }
 
         /// Notes a column whose changed light the mail does not carry.
@@ -419,38 +422,86 @@ pub const Streaming = struct {
         }
 
         /// Copies these sections of one column in, of which a patch changed `changed`, all of them
-        /// if whole. False without room.
+        /// if whole. A column patched again before its delta went out keeps one delta, of the
+        /// sections of both as they are now: deltas of one column go out one a pass, so a column
+        /// patched every tick would otherwise fall behind by a delta a pass for good. False
+        /// without room.
         fn put(self: *LightMail, world: u32, at: Position, sections: [2]u32, changed: [2]u32, whole: bool, tick: u64, light: *const memory_light.Sections, feeds: Feeds) bool {
             assert(sections[0] | sections[1] != 0);
             assert(changed[0] & ~sections[0] == 0 and changed[1] & ~sections[1] == 0);
             assert(whole or std.mem.eql(u32, &sections, &changed));
-            if (self.count == self.deltas.len) return false;
+            // Only the mail a tick fills takes patches, before any of it went out.
+            assert(self.next == 0);
+            const key = (LightColumn{ .world = world, .at = at }).key();
+            const ordered = self.order[0..self.count];
+            const place = std.sort.lowerBound(u32, ordered, LightOrder{ .mail = self, .key = key }, LightOrder.compare);
+            const earlier: ?*LightDelta = if (place < ordered.len and self.columnKey(ordered[place]) == key) &self.deltas[ordered[place]] else null;
+            if (earlier == null and self.count == self.deltas.len) return false;
+            var held = sections;
+            // Dense sections the earlier delta copied in, whose bytes the light now is written over,
+            // so a column patched every tick takes no more room than once.
+            var kept: [2]u32 = .{ 0, 0 };
+            var kept_slots: @FieldType(LightDelta, "slots") = undefined;
+            if (earlier) |delta| {
+                held = .{ held[0] | delta.sections[0], held[1] | delta.sections[1] };
+                kept = delta.dense;
+                kept_slots = delta.slots;
+            }
             var needed: usize = 0;
             for (0..2) |layer| {
-                var bits = sections[layer];
+                var bits = held[layer] & ~kept[layer];
                 while (bits != 0) : (bits &= bits - 1) needed += @intFromBool(light.light[layer][@ctz(bits)] == .dense);
             }
             if (self.bytes.len - self.used < needed) return false;
-            const delta = &self.deltas[self.count];
-            delta.* = .{ .world = world, .at = at, .sections = sections, .changed = changed, .whole = whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
+            const delta = earlier orelse new: {
+                std.mem.copyBackwards(u32, self.order[place + 1 .. self.count + 1], self.order[place..self.count]);
+                self.order[place] = @intCast(self.count);
+                self.count += 1;
+                break :new &self.deltas[self.count - 1];
+            };
+            if (earlier) |merged| {
+                var joined = feeds;
+                joined.up |= merged.feeds.up;
+                joined.down |= merged.feeds.down;
+                for (&joined.sides, merged.feeds.sides) |*side, other| side.* |= other;
+                delta.* = .{ .world = world, .at = at, .sections = held, .changed = .{ changed[0] | merged.changed[0], changed[1] | merged.changed[1] }, .whole = whole or merged.whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = joined };
+            } else delta.* = .{ .world = world, .at = at, .sections = sections, .changed = changed, .whole = whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
+            assert(delta.whole or std.mem.eql(u32, &delta.sections, &delta.changed));
             for (0..2) |layer| {
-                var bits = sections[layer];
+                var bits = held[layer];
                 while (bits != 0) : (bits &= bits - 1) {
                     const section = @ctz(bits);
                     switch (light.light[layer][section]) {
                         .uniform => |level| delta.slots[layer][section] = level,
                         .dense => |levels| {
-                            @memcpy(&self.bytes[self.used], levels);
-                            delta.slots[layer][section] = @intCast(self.used);
-                            delta.dense[layer] |= @as(u32, 1) << @intCast(section);
-                            self.used += 1;
+                            const bit = @as(u32, 1) << @intCast(section);
+                            const slot: u16 = if (kept[layer] & bit != 0) kept_slots[layer][section] else fresh: {
+                                self.used += 1;
+                                break :fresh @intCast(self.used - 1);
+                            };
+                            @memcpy(&self.bytes[slot], levels);
+                            delta.slots[layer][section] = slot;
+                            delta.dense[layer] |= bit;
                         },
                     }
                 }
             }
-            self.count += 1;
             return true;
         }
+
+        fn columnKey(self: *const LightMail, index: u32) u96 {
+            const delta = self.deltas[index];
+            return (LightColumn{ .world = delta.world, .at = delta.at }).key();
+        }
+
+        const LightOrder = struct {
+            mail: *const LightMail,
+            key: u96,
+
+            fn compare(context: LightOrder, index: u32) std.math.Order {
+                return std.math.order(context.key, context.mail.columnKey(index));
+            }
+        };
 
         /// The changed sections of a delta as light packet data reads them. Sections the
         /// delta does not hold are left undefined.
@@ -2808,7 +2859,11 @@ pub const Streaming = struct {
     /// No patched light waits to be sent, no light update waits for its frame, and
     /// gameplay waits for no column.
     pub fn lightSettled(self: *const Streaming) bool {
-        return self.light_mail.empty() and self.light_pending.words.count == 0 and self.deps.lighting.memoryIdle();
+        if (!self.light_mail.empty() or self.light_pending.words.count != 0 or !self.deps.lighting.memoryIdle()) return false;
+        // Nor does any in the mail the tick fills, which this thread takes once it sent the last.
+        self.published.mutex.lockUncancelable(self.native_io);
+        defer self.published.mutex.unlock(self.native_io);
+        return self.published.light_mail.empty();
     }
 
     /// Sends the light sections that patches changed, as they were when each patch
@@ -4822,20 +4877,26 @@ test "light mail carries each patched section as it was and refuses what it has 
     try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b100 }, &light, .{}));
     // The mail holds its own copy. What the store does next cannot change it.
     @memset(&dense[0], 0xee);
+    var view: memory_light.Sections = undefined;
+    mail.view(&mail.deltas[0], &view);
+    try std.testing.expectEqual(@as(u8, 1), view.light[0][2].dense[100]);
+    // The column patched again before its delta went out keeps one delta, of the sections of
+    // both, as they are now, written over the bytes it held: only the section new to it takes room.
     light.light[1][0] = .{ .dense = &dense[2] };
     try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0, 0b1 }, &light, .{}));
     try std.testing.expect(!mail.empty());
+    try std.testing.expectEqual(@as(usize, 1), mail.count);
     try std.testing.expectEqual(@as(usize, 3), mail.used);
-
-    var view: memory_light.Sections = undefined;
     const first = &mail.deltas[0];
     mail.view(first, &view);
-    try std.testing.expectEqual([2]u32{ 0b100100, 0b100 }, first.sections);
-    try std.testing.expectEqual(@as(u8, 1), view.light[0][2].dense[100]);
+    try std.testing.expectEqual([2]u32{ 0b100100, 0b101 }, first.sections);
+    try std.testing.expectEqual(@as(u8, 0xee), view.light[0][2].dense[100]);
     try std.testing.expectEqual(@as(u4, 7), view.light[0][5].uniform);
     try std.testing.expectEqual(@as(u8, 2), view.light[1][2].dense[0]);
-    mail.view(&mail.deltas[1], &view);
     try std.testing.expectEqual(@as(u8, 3), view.light[1][0].dense[2047]);
+    for (0..8) |_| try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b101 }, &light, .{}));
+    try std.testing.expectEqual(@as(usize, 1), mail.count);
+    try std.testing.expectEqual(@as(usize, 3), mail.used);
 
     // Without room for every dense section of a column nothing of it is taken.
     var everything: memory_light.Sections = undefined;
@@ -4846,12 +4907,14 @@ test "light mail carries each patched section as it was and refuses what it has 
     var taken: usize = 0;
     while (mail.add(0, .{ .x = @intCast(taken), .z = 0 }, .{ all, all }, &everything, .{})) taken += 1;
     try std.testing.expect(taken >= 1);
-    try std.testing.expectEqual(@as(usize, 2 + taken), mail.count);
+    try std.testing.expectEqual(@as(usize, 1 + taken), mail.count);
     try std.testing.expectEqual(@as(usize, 3 + taken * 2 * memory_light.sections_max), mail.used);
     // Uniform sections need none, so they still fit until the list of columns is full.
-    try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light, .{}));
-    while (mail.add(0, .{ .x = 0, .z = 2 }, .{ 0b100000, 0 }, &light, .{})) {}
+    var z: i32 = 1;
+    while (mail.add(0, .{ .x = 0, .z = z }, .{ 0b100000, 0 }, &light, .{})) z += 1;
     try std.testing.expectEqual(mail.deltas.len, mail.count);
+    // A column it holds still takes its patches.
+    try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light, .{}));
 
     mail.next = mail.count;
     try std.testing.expect(mail.empty());

@@ -784,6 +784,10 @@ const JoinClient = struct {
     chunk_id: i32,
     light_id: i32,
     sections: usize,
+    /// The player whose client this is.
+    player: usize = 1,
+    /// Light packets sent either player.
+    light_packets: u32 = 0,
 
     fn slot(x: i32, z: i32) ?usize {
         if (@abs(x) > join_radius or @abs(z) > join_radius) return null;
@@ -792,11 +796,11 @@ const JoinClient = struct {
 
     fn took(self: *JoinClient, packet: sessions.Service.Taken) !void {
         var recipients = packet.recipients.iterator();
-        const ours = while (recipients.next()) |handle| {
-            if (handle.index == 1) break true;
-        } else false;
-        if (!ours) return;
+        var ours = false;
+        while (recipients.next()) |handle| ours = ours or handle.index == self.player;
         const header = try wire.play.toClient.readHeader(try self.body(packet));
+        if (header.id == self.light_id) self.light_packets += 1;
+        if (!ours) return;
         var reader = std.Io.Reader.fixed(header.body);
         if (header.id == self.light_id) {
             const x: i32 = @bitCast(try reader.takeLeb128(u32));
@@ -861,6 +865,9 @@ const JoinOptions = struct {
     /// The block starts changing before the first player was sent the light of its columns, so the
     /// patches of the edits queue behind those of the light still coming in.
     cold: bool = false,
+    /// With quiet, the block goes on changing this many ticks after the joining player has its
+    /// view, before it stops.
+    lasting: u32 = 0,
 };
 
 /// The ticks the joining player's view took, the passes that sent some of it, and the columns
@@ -882,7 +889,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     const flags = [_]bool{ options.edits, options.quiet, options.cold, options.reveal, options.frames, options.leave };
     var named: [flags.len]u8 = undefined;
     for (flags, &named) |flag, *letter| letter.* = if (flag) '1' else '0';
-    const path = try std.fmt.bufPrint(&path_buffer, "edited-{d}-{t}-{s}", .{ options.period, options.place, &named });
+    const path = try std.fmt.bufPrint(&path_buffer, "edited-{d}-{t}-{s}-{d}", .{ options.period, options.place, &named, options.lasting });
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
@@ -927,6 +934,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         client.chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
         client.light_id = Version.Protocol.play.toClient.packetId(.light_update);
     };
+    const first = try allocator.create(JoinClient);
+    first.* = client;
+    first.player = 0;
+    first.inflated = try allocator.alloc(u8, sessions.packet_bytes_max);
     const Run = struct {
         server: *sessions.Service,
         domains: *Domains,
@@ -936,6 +947,8 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         terrain: *chunks.Chunks,
         background: *Terrain,
         client: *JoinClient,
+        /// The client of the player who stood there first.
+        first: *JoinClient,
         space: storage.Space,
         world: u32,
         period: u32,
@@ -978,6 +991,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             while (output.next()) |taken| {
                 self.streams.clientsTook(taken);
                 try self.client.took(taken);
+                try self.first.took(taken);
             }
         }
 
@@ -986,7 +1000,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             return stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
         }
     };
-    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .first = first, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
         .under => 8,
         .beside, .cellar => 40,
         .border => 16,
@@ -1015,7 +1029,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         const cursor = streaming.streams[1].cursor;
         try run.step(io);
         batches += @intFromBool(streaming.streams[1].cursor != cursor);
-        if (options.quiet and streaming.deliveries.trailing.value() != trailing_before) run.editing = false;
+        if (options.quiet and options.lasting == 0 and streaming.deliveries.trailing.value() != trailing_before) run.editing = false;
     } else return error.NeverViewed;
     const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .trailing = streaming.deliveries.trailing.value() - trailing_before };
     if (options.reveal) {
@@ -1050,8 +1064,14 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     if (!options.quiet) return result;
     // It was sent light that trails its blocks, and is owed the light of them.
     try std.testing.expect(streaming.deliveries.trailing.value() != trailing_before);
+    // Building goes on a while, as players who never stop do, in the columns it was sent.
+    if (options.lasting != 0) {
+        run.editing = true;
+        for (0..options.lasting) |_| try run.step(io);
+    }
     run.editing = false;
     run.period = 1;
+    const quiet_from = run.ticks;
     if (options.leave) {
         for (&player_records) |*record| record.position.x += 16 * 64;
         try players.rebuildIndexes();
@@ -1063,6 +1083,17 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         if (settled) break;
     }
     try std.testing.expect(settled);
+    // With a pass each tick, light settles a few ticks after the last patch: the delta of its
+    // column the pass before sent, the mail taken, the last delta sent, and light that trails
+    // asked of memory, answered as the tick ends and sent. Deltas that queued one a tick behind
+    // each other would go out one a pass for as long as the building went on.
+    if (!options.cold and !options.leave) try std.testing.expect(run.ticks - quiet_from <= 4);
+    // Once quiet, nobody is sent light again: a column with nothing changing owes none.
+    if (!options.leave) {
+        const sent = client.light_packets;
+        for (0..100) |_| try run.step(io);
+        try std.testing.expectEqual(sent, client.light_packets);
+    }
     if (options.leave) try std.testing.expectEqual(@import("domains").domains.none, domains.simulation.find(.{ .world = world, .x = 0, .z = 0 }));
     const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
     const truth = try allocator.create(ClientLight);
@@ -1089,17 +1120,28 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     for (0..JoinClient.side * JoinClient.side) |index| {
         const x = @as(i32, @intCast(index % JoinClient.side)) - radius;
         const z = @as(i32, @intCast(index / JoinClient.side)) - radius;
-        try std.testing.expect(client.held[index]);
         try solveColumn(reference, terrain, io, world, x, z, dimension, truth);
-        // Light section i lies over world section i - 1. One hidden from the player the client holds
-        // as air lit 0, which nothing shows it.
-        const hidden = streaming.occludedMask(1, .{ .x = x, .z = z }) << 1;
-        for (0..2) |layer| for (0..client.sections) |section| {
-            if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
-            if (std.mem.eql(u8, &truth.layers[layer][section], &client.light[index].layers[layer][section])) continue;
-            std.debug.print("stale light period={d} place={t} column={d},{d} layer={d} section={d}\n", .{ options.period, options.place, x, z, layer, section });
-            return error.StaleClientLight;
-        };
+        // The player there first was sent the deltas before the other joined, the other the light
+        // of the frames it was sent and what came after.
+        for ([_]*JoinClient{ first, &client }) |model| {
+            try std.testing.expect(model.held[index]);
+            // Inside the view a client relights from the block changes it is sent, from the light
+            // it held: exact if that was, which light owed, all of it sent once settled, makes sure
+            // of. Here nothing hidden feeds what it sees: the stone floor shuts off the dark section
+            // under it, so no column inside is owed light for an edit, and the client relights
+            // them all. The joining player's is held to all of it unless the building went on.
+            const inside = @abs(x) < radius and @abs(z) < radius;
+            if (inside and (model.player == 0 or options.lasting != 0)) model.light[index] = truth.*;
+            // Light section i lies over world section i - 1. One hidden from the player the client
+            // holds as air lit 0, which nothing shows it.
+            const hidden = streaming.occludedMask(model.player, .{ .x = x, .z = z }) << 1;
+            for (0..2) |layer| for (0..model.sections) |section| {
+                if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
+                if (std.mem.eql(u8, &truth.layers[layer][section], &model.light[index].layers[layer][section])) continue;
+                std.debug.print("stale light period={d} place={t} player={d} column={d},{d} layer={d} section={d}\n", .{ options.period, options.place, model.player, x, z, layer, section });
+                return error.StaleClientLight;
+            };
+        }
     }
     return result;
 }
@@ -1164,4 +1206,12 @@ test "a block changed on a column border leaves every client and kept frame equa
 
 test "columns that leave memory while their frames are behind keep frames of light solved fresh" {
     for ([_]u32{ 2, 3 }) |period| _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .border, .leave = true });
+}
+
+test "a player who joins while a block changes and the building goes on holds light solved fresh once quiet, then is sent none" {
+    for ([_]u32{ 1, 2, 3 }) |period| {
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .lasting = 200 });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .lasting = 200, .place = .beside });
+        _ = try joinWhereEdited(.{ .period = period, .quiet = true, .lasting = 200, .place = .border, .frames = true });
+    }
 }
