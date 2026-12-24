@@ -302,6 +302,7 @@ pub const Containers = struct {
         @memset(self.views, .{});
         @memset(self.watches, .{});
         try self.ticking_pool.begin(allocator, .{ .name = "containers", .fixed = config.ticking_memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
+        errdefer self.ticking_pool.leave();
         if (self.ticking_pool.pageCount() < 2) return error.InvalidConfiguration;
         self.active = try .init(allocator, &self.ticking_pool);
         self.active_index = try .init(allocator, &self.ticking_pool);
@@ -346,6 +347,11 @@ pub const Containers = struct {
     pub fn slot(world: u32, position: chunks.Position, index: u16) inventories.Slot {
         assert(index < chest_slots);
         return .{ .owner = (Key{ .world = world, .position = position }).owner(), .index = index };
+    }
+
+    /// As its world closes: every page it holds of the pages of the process goes back.
+    pub fn close(self: *Containers, _: *lightning_rod.Closing) void {
+        self.ticking_pool.leave();
     }
 
     /// Whether memory holds one more ticking block entity, its place and its entry in the index.
@@ -582,7 +588,7 @@ pub const Containers = struct {
     pub fn open(self: *Containers, index: usize, opening: Opening) !void {
         const kind = self.kinds.items[opening.kind];
         assert(opening.owners.len <= 2 and (opening.owners.len == 0 or opening.container_slots <= opening.owners.len * chest_slots));
-        if (self.opened.contains(index) and !try self.close(index, true)) return;
+        if (self.opened.contains(index) and !try self.closeView(index, true)) return;
         try self.deps.inventory.closeMenu(index);
         if (self.deps.inventory.states[index].close) return;
         const player = self.deps.players.records[index];
@@ -632,12 +638,12 @@ pub const Containers = struct {
             const index = self.opened.values()[offset];
             const view = self.views[index];
             if ((view.entity == null and std.meta.eql(view.key, key)) or view.owners[0] == key.owner() or view.owners[1] == key.owner()) {
-                if (!try self.close(index, true)) offset += 1;
+                if (!try self.closeView(index, true)) offset += 1;
             } else offset += 1;
         }
     }
 
-    fn close(self: *Containers, index: usize, notify: bool) !bool {
+    fn closeView(self: *Containers, index: usize, notify: bool) !bool {
         const view = &self.views[index];
         if (notify and self.deps.players.records[index].handle != null and self.deps.players.records[index].handle.?.generation == view.generation) if (self.deps.players.records[index].handle) |handle| {
             self.deps.packets.sendPacket(writeClose, self.deps.players.records[index].protocol, handle, .{view.window}, 16) catch |err| switch (err) {
@@ -703,7 +709,7 @@ pub const Containers = struct {
     }
 
     pub fn closeWindow(self: *Containers, handle: sessions.Handle, window: i32) !void {
-        if (self.opened.contains(handle.index) and self.views[handle.index].generation == handle.generation and self.views[handle.index].window == window) _ = try self.close(handle.index, false);
+        if (self.opened.contains(handle.index) and self.views[handle.index].generation == handle.generation and self.views[handle.index].window == window) _ = try self.closeView(handle.index, false);
     }
 
     pub fn click(self: *Containers, handle: sessions.Handle, action: minecraft.InventoryClick) !void {
@@ -806,7 +812,7 @@ pub const Containers = struct {
         while (offset < self.opened.values().len) {
             const index = self.opened.values()[offset];
             if (!try self.valid(index)) {
-                if (!try self.close(index, true)) offset += 1;
+                if (!try self.closeView(index, true)) offset += 1;
                 continue;
             }
             try self.synchronize(index);
@@ -950,6 +956,7 @@ test "ticking block entities share the pages of the process past what they once 
         memory.budget = budget;
         var containers: Containers = undefined;
         try containers.ticking_pool.begin(std.testing.allocator, .{ .name = "containers", .fixed = null, .shared = try memory.pages(), .guaranteed = Containers.Configuration.guaranteed });
+        defer containers.ticking_pool.deinit(std.testing.allocator);
         var taken: usize = 0;
         while (containers.room()) : (taken += 1) _ = try containers.ticking_pool.take();
         // Room for one more is two pages: what is left past the last is less.

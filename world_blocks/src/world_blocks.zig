@@ -296,6 +296,7 @@ pub const WorldBlocks = struct {
             .event_handlers = try allocator.alloc(?block_events.Handler, blocks),
         };
         try self.pool.begin(allocator, .{ .name = "world_blocks", .fixed = configuration.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = guaranteedMemory(configuration.loads), .alone = formatMemory(capacity, configuration.loads) });
+        errdefer self.pool.leave();
         if (self.pool.pageCount() < 2 * column_pages) return error.InvalidConfiguration;
         self.keepFree();
         @memset(self.event_handlers, null);
@@ -902,6 +903,11 @@ pub const WorldBlocks = struct {
             self.biome_refs.at(@as(usize, row) * sections_max + offset).* = ref;
         }
         try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
+    }
+
+    /// As its world closes: every page it holds of the pages of the process goes back.
+    pub fn close(self: *WorldBlocks, _: *lightning_rod.Closing) void {
+        self.pool.leave();
     }
 
     /// What every column the simulation has rows for takes at the most: its sections at their

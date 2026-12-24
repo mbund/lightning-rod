@@ -419,6 +419,7 @@ pub const Entities = struct {
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Entities {
         const self = try allocate(allocator, io, configuration, deps);
+        errdefer self.pool.leave();
         var sequence: [8]u8 = undefined;
         const length = try records.Table.init(deps.storage, deps.record_workspaces.resources).get(&.{0}, &sequence);
         if (length != null and length.? != sequence.len) return error.Corrupt;
@@ -428,6 +429,11 @@ pub const Entities = struct {
         self.checkpointed_id = next_id;
         self.store_runs = try .open(records.Table.init(deps.storage, deps.record_workspaces.resources), deps.inputs.tick);
         return self;
+    }
+
+    /// As its world closes: every page it holds of the pages of the process goes back.
+    pub fn close(self: *Entities, _: *lightning_rod.Closing) void {
+        self.pool.leave();
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Entities {
@@ -443,6 +449,7 @@ pub const Entities = struct {
             .places = undefined,
         };
         try self.pool.begin(allocator, .{ .name = "entities", .fixed = configuration.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = configuration.guaranteed() });
+        errdefer self.pool.leave();
         const memory = self.pool.pageCount() * pool.page_bytes;
         if (configuration.player_memory >= memory) return error.InvalidConfiguration;
         // The most entities memory could hold, each at least its directory entry, its row and its

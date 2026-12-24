@@ -23,9 +23,12 @@ pub fn Pages(comptime bytes_in_page: usize) type {
         pub const Pool = struct {
             memory: []align(page_bytes) u8,
             /// Pages given back, a stack valid below `freed_count` and taken before any never
-            /// used. Its room is reserved, not written.
+            /// used, and of a sharer the pages it holds, below `held`, all given back as it leaves.
+            /// Its room is reserved, not written.
             freed: []u32,
             freed_count: usize = 0,
+            /// Where each page taken by a sharer is in that sharer's `freed`, reserved too.
+            places: []u32 = &.{},
             /// Pages below it were taken at some time and poisoned then. Those from it on never were,
             /// and are never read.
             next_unused: usize = 0,
@@ -45,14 +48,15 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             kept: usize = 0,
             /// A take failed: told once, until one succeeds again.
             exhausted: bool = false,
-            /// Of a pool others share: them, the pages they keep from each other, and the one
-            /// thread they take and give on, checked in safe builds.
-            sharers: [sharers_max]*Pool = undefined,
-            sharer_count: usize = 0,
+            /// Of a pool others share: the last to join, each joined before it after it in `next`,
+            /// the pages promised them, the pages they keep from each other, and the one thread they
+            /// take and give on, checked in safe builds. However many there are, none is counted.
+            sharers: ?*Pool = null,
+            next: ?*Pool = null,
+            promised: usize = 0,
             protected: usize = 0,
             thread: usize = 0,
 
-            const sharers_max = 8;
             threadlocal var thread_marker: u8 = 0;
 
             pub fn init(allocator: std.mem.Allocator, size: usize) !Pool {
@@ -62,7 +66,9 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 // write every byte at start, and again on free.
                 const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
                 errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
-                return .{ .memory = memory, .freed = try Reserved(u32).places(allocator, count) };
+                const freed = try Reserved(u32).places(allocator, count);
+                errdefer Reserved(u32).release(allocator, freed);
+                return .{ .memory = memory, .freed = freed, .places = try Reserved(u32).places(allocator, count) };
             }
 
             /// The pages of one owner: `fixed` bytes of its own when given, as tests and embedders
@@ -77,25 +83,43 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     return;
                 };
                 assert(source.source == null);
-                if (source.sharer_count == sharers_max) return error.InvalidConfiguration;
                 const pages = std.math.divCeil(usize, owner.guaranteed, page_bytes) catch unreachable;
-                var promised = pages;
-                for (source.sharers[0..source.sharer_count]) |sharer| promised += sharer.guaranteed;
+                const promised = source.promised + pages;
                 if (promised > source.pageCount()) {
                     std.log.warn("event=page_budget_short asked={s} budget_bytes={d} guaranteed_bytes={d}", .{ owner.name, source.memory.len, promised * page_bytes });
                     return error.PageBudgetShort;
                 }
-                self.* = .{ .memory = source.memory, .freed = &.{}, .name = owner.name, .source = source, .guaranteed = pages };
-                source.sharers[source.sharer_count] = self;
-                source.sharer_count += 1;
+                self.* = .{ .memory = source.memory, .freed = try Reserved(u32).places(allocator, source.pageCount()), .name = owner.name, .source = source, .guaranteed = pages, .next = source.sharers };
+                source.sharers = self;
+                source.promised = promised;
                 source.protected += pages;
             }
 
-            pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
-                if (self.source == null) {
-                    allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
-                    Reserved(u32).release(allocator, self.freed);
+            /// A sharer whose owner goes, as a world that closes: every page it holds goes back,
+            /// and what it was promised is anyone's to be promised. It is not used after.
+            pub fn leave(self: *Pool) void {
+                const source = self.source orelse return;
+                source.onItsThread();
+                for (self.freed[0..self.held]) |page| {
+                    source.freed[source.freed_count] = page;
+                    source.freed_count += 1;
                 }
+                self.protect(0, 0);
+                source.protected -= self.guaranteed;
+                source.promised -= self.guaranteed;
+                var link = &source.sharers;
+                while (link.* != self) link = &link.*.?.next;
+                link.* = self.next;
+                self.source = null;
+            }
+
+            pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
+                // Only a pool that is no sharer has places of its own.
+                if (self.places.len > 0) {
+                    allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
+                    Reserved(u32).release(allocator, self.places);
+                } else self.leave();
+                Reserved(u32).release(allocator, self.freed);
                 self.* = undefined;
             }
 
@@ -131,6 +155,10 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     @memset(source.bytes(page), poison);
                     break :page page;
                 };
+                if (self.source != null) {
+                    self.freed[self.held] = page;
+                    source.places[page] = @intCast(self.held);
+                }
                 self.protect(self.held + 1, self.kept);
                 self.exhausted = false;
                 return page;
@@ -142,6 +170,13 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 assert(page < source.next_unused and source.freed_count < source.next_unused);
                 source.freed[source.freed_count] = page;
                 source.freed_count += 1;
+                if (self.source != null) {
+                    const at = source.places[page];
+                    assert(self.freed[at] == page);
+                    const last = self.freed[self.held - 1];
+                    self.freed[at] = last;
+                    source.places[last] = at;
+                }
                 self.protect(self.held - 1, self.kept);
             }
 
@@ -176,8 +211,9 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 self.exhausted = true;
                 const source = self.source orelse self;
                 var most = self;
-                for (source.sharers[0..source.sharer_count]) |sharer| {
-                    if (sharer.held > most.held) most = sharer;
+                var sharer = source.sharers;
+                while (sharer) |each| : (sharer = each.next) {
+                    if (each.held > most.held) most = each;
                 }
                 std.log.warn("event=pages_exhausted asked={s} asked_bytes={d} held_bytes={d} guaranteed_bytes={d} held_most={s} held_most_bytes={d} budget_bytes={d}", .{ self.name, page_bytes, self.held * page_bytes, self.guaranteed * page_bytes, most.name, most.held * page_bytes, self.memory.len });
                 return error.MemoryExhausted;
@@ -393,6 +429,8 @@ test "sharers of one pool each keep what they are guaranteed whatever the others
     var cannot: Small.Pool = undefined;
     try waits.begin(std.testing.allocator, .{ .name = "waits", .fixed = null, .shared = &shared, .guaranteed = 4 * Small.page_bytes });
     try cannot.begin(std.testing.allocator, .{ .name = "cannot", .fixed = null, .shared = &shared, .guaranteed = 4 * Small.page_bytes });
+    defer waits.deinit(std.testing.allocator);
+    defer cannot.deinit(std.testing.allocator);
     // One that takes all it can leaves what the other was promised.
     try std.testing.expectEqual(@as(usize, 12), waits.freeCount());
     var taken: usize = 0;
@@ -418,4 +456,13 @@ test "sharers of one pool each keep what they are guaranteed whatever the others
     try third.begin(std.testing.allocator, .{ .name = "third", .fixed = 2 * Small.page_bytes, .shared = &shared, .guaranteed = 9 * Small.page_bytes });
     defer third.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), third.freeCount());
+    // One that goes, as its world closes, gives back all it holds and what it was promised.
+    const free = shared.freeCount();
+    const held = waits.held;
+    waits.leave();
+    try std.testing.expectEqual(free + held, shared.freeCount());
+    var fourth: Small.Pool = undefined;
+    try fourth.begin(std.testing.allocator, .{ .name = "fourth", .fixed = null, .shared = &shared, .guaranteed = 9 * Small.page_bytes });
+    defer fourth.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 9), fourth.freeCount());
 }

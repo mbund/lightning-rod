@@ -376,6 +376,7 @@ test "columns that fill the pages of the process leave entities what they are gu
     defer fixture.deinit();
     var entities: chunks.section_tables.Pages.Pool = undefined;
     try entities.begin(testing.allocator, .{ .name = "entities", .fixed = null, .shared = try memory.pages(), .guaranteed = guaranteed });
+    defer entities.deinit(testing.allocator);
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     for (0..100) |_| {
         try fixture.step();

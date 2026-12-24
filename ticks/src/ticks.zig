@@ -123,6 +123,7 @@ pub const Ticks = struct {
             .begun = deps.inputs.tick,
         };
         try self.pool.begin(allocator, .{ .name = "ticks", .fixed = config.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
+        errdefer self.pool.leave();
         // A column saves or reads at most what the memory holds, all of it its own. Each is written
         // before it is read, below the length read or the count taken, so its room is reserved.
         const most = queue.Queue.most(&self.pool);
@@ -132,6 +133,11 @@ pub const Ticks = struct {
         self.queue.resumeAt(deps.inputs.tick);
         self.away = try .init(allocator, &self.pool);
         return self;
+    }
+
+    /// As its world closes: every page it holds of the pages of the process goes back.
+    pub fn close(self: *Ticks, _: *lightning_rod.Closing) void {
+        self.pool.leave();
     }
 
     /// Storage is read only as columns load, so allocating is initializing.
