@@ -102,12 +102,16 @@ pub const Players = struct {
     pub const Player = player_state.Player;
 
     deps: Dependencies,
+    /// Each player's row, here as it joins.
+    rows: persistent_records.Arriving = undefined,
     config: Configuration,
     /// The configured world new players appear in, before game rules are asked.
     spawn_world: ?u32,
     records: []Player,
     rules: ?Rules = null,
     presence_observers: [presence_observers_max]PresenceObserver = undefined,
+    /// Who the presence observers were told is in each slot.
+    announced: []?sessions.Handle = &.{},
     presence_observer_count: usize = 0,
     ticks: u64 = 0,
     connected: IndexSet = .empty,
@@ -183,6 +187,8 @@ pub const Players = struct {
         self.entity_slots = try allocator.alloc(u32, self.records.len);
         @memset(self.entity_slots, entities.directory.none);
         self.entity_ids = try allocator.alloc(entities.Id, self.records.len);
+        self.announced = try allocator.alloc(?sessions.Handle, self.records.len);
+        @memset(self.announced, null);
         self.joined_at = try allocator.alloc(u64, self.records.len);
         @memset(self.joined_at, 0);
         const owned = self.entities orelse owned: {
@@ -349,7 +355,9 @@ pub const Players = struct {
 
         for (records) |*player| player.* = .{};
 
-        self.* = .{ .deps = deps, .config = config, .spawn_world = config.world, .records = records, .dig_handlers = try allocator.alloc(DigHandler, config.dig_observers), .entities = deps.entities };
+        const rows = try deps.record_workspaces.players.bring(.init(deps.storage, deps.record_workspaces.resources), .uuid_little, &.{null});
+        deps.sessions.arrivals = &deps.record_workspaces.players;
+        self.* = .{ .deps = deps, .rows = rows, .config = config, .spawn_world = config.world, .records = records, .dig_handlers = try allocator.alloc(DigHandler, config.dig_observers), .entities = deps.entities };
         self.chat_sessions = try allocator.alloc(?ChatSession, records.len);
         @memset(self.chat_sessions, null);
         try self.initIndexes(allocator);
@@ -419,9 +427,7 @@ pub const Players = struct {
         const table = persistent_records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
         var keys: [64][16]u8 = undefined;
         var values: [64][saved_size]u8 = undefined;
-        var reads: [64]persistent_records.Get = undefined;
         var writes: [64]persistent_records.Write = undefined;
-        var lengths: [64]?usize = undefined;
         var begin: usize = 0;
         while (begin < events.len) {
             const kind = std.meta.activeTag(events[begin]);
@@ -429,15 +435,6 @@ pub const Players = struct {
             var end = begin;
             while (end < events.len and end - begin < keys.len and std.meta.activeTag(events[end]) == kind) end += 1;
             const batch = events[begin..end];
-            if (kind == .joined) {
-                for (batch, 0..) |event, index| {
-                    const joined = event.joined;
-                    std.debug.assert(joined.handle.index < self.records.len and self.records[joined.handle.index].handle == null);
-                    std.mem.writeInt(u128, &keys[index], joined.uuid, .little);
-                    reads[index] = .{ .key = &keys[index], .destination = &values[index] };
-                }
-                try table.getBatch(reads[0..batch.len], lengths[0..batch.len]);
-            }
             if (kind == .left) {
                 var count: usize = 0;
                 for (batch) |event| {
@@ -453,20 +450,28 @@ pub const Players = struct {
                 }
                 try table.putBatch(writes[0..count]);
             }
-            for (batch, 0..) |event, index| {
-                var saved: ?[]const u8 = null;
-                if (kind == .joined) {
-                    if (lengths[index]) |length| saved = values[index][0..length];
-                    if (saved) |bytes| if (bytes.len != saved_size or bytes[0] != saved_version) return error.CorruptPlayer;
-                }
-                try self.applyLifecycle(event, saved);
-            }
-            for (self.presence_observers[0..self.presence_observer_count]) |observer| try observer.call(observer.context, batch);
+            for (batch) |event| try self.applyLifecycle(event);
+            try self.announce(batch);
             begin = end;
         }
     }
 
-    fn applyLifecycle(self: *Players, event: sessions.Event, saved: ?[]const u8) !void {
+    /// Tells the presence observers of joins or departures the records have, while the rows of those
+    /// who join are here. Whoever puts a player in a slot by hand calls it too.
+    pub fn announce(self: *Players, events: []const sessions.Event) !void {
+        for (events) |event| switch (event) {
+            .joined => |joined| self.announced[joined.handle.index] = joined.handle,
+            .left => |handle| self.announced[handle.index] = null,
+            .ready, .input => {},
+        };
+        for (self.presence_observers[0..self.presence_observer_count]) |observer| try observer.call(observer.context, events);
+    }
+
+    fn wasAnnounced(self: *const Players, slot: usize) bool {
+        return std.meta.eql(self.announced[slot], self.records[slot].handle);
+    }
+
+    fn applyLifecycle(self: *Players, event: sessions.Event) !void {
         switch (event) {
             .joined => |joined| {
                 std.debug.assert(joined.handle.index < self.records.len);
@@ -483,7 +488,7 @@ pub const Players = struct {
                 // What the client's settings said while it configured.
                 self.takeSettings(player, self.deps.sessions.profile(joined.handle));
                 self.forgetChat(joined.handle.index);
-                if (saved) |bytes| {
+                if (self.rows.row(joined.uuid, 0)) |bytes| {
                     if (bytes.len != player.saved.len) return error.CorruptPlayer;
                     @memcpy(&player.saved, bytes);
 
@@ -963,6 +968,7 @@ pub const Players = struct {
         for (self.activeSlots()) |index| {
             const player = &self.records[index];
             const handle = player.handle orelse continue;
+            if (std.debug.runtime_safety and self.presence_observer_count != 0 and !self.wasAnnounced(index)) std.debug.panic("the player in slot {d} was never announced: Players.announce tells those who keep state for it", .{index});
             if (player.configuring) continue;
             // ServerPlayer.tick: a client that takes this long to load counts as loaded. It never
             // says so then: clients before 1.21.11 give up on the same count.
@@ -1356,11 +1362,6 @@ fn normalizeRotation(rotation: minecraft.Rotation) error{InvalidRotation}!minecr
 const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
 
 test "disconnect stages player state until the next complete checkpoint" {
-    const record_workspaces = try persistent_records.Workspaces.init(std.testing.allocator, std.testing.io, .{});
-    defer {
-        record_workspaces.resources.deinit();
-        std.testing.allocator.destroy(record_workspaces);
-    }
     const InitialSpawn = struct {
         fn select(player: *const Players.Player) minecraft.Position {
             return .{ .x = @floatFromInt(player.uuid), .y = 65, .z = -32 };
@@ -1377,6 +1378,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         defer if (open) store.deinit();
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
+        const record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), std.testing.io, .{});
         const first = store.transaction();
         const space = try first.openSpace(Players.id);
         const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try first.openSpace("worlds"), .record_workspaces = record_workspaces });
@@ -1386,6 +1388,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         var no_sessions: sessions.Service = undefined;
         no_sessions.profiles = &.{};
         var players: Players = .{
+            .rows = try record_workspaces.players.bring(.init(space, record_workspaces.resources), .uuid_little, &.{null}),
             .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined, .digests = undefined },
             .config = .{ .spawn_for_player = if (previous_save) InitialSpawn.select else null },
             .spawn_world = world,
@@ -1396,6 +1399,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         try players.rebuildIndexes();
         const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
         const joined: sessions.Event = .{ .joined = .{ .handle = handle, .uuid = 1, .protocol = 0, .name = @splat(0), .name_len = 1 } };
+        try record_workspaces.players.now(1);
         try players.onLifecycle(&.{joined});
         try std.testing.expectEqualDeep(if (previous_save) InitialSpawn.select(&records[0]) else players.config.spawn orelse default_spawn, records[0].position);
         records[0].stage = .ready;
@@ -1413,6 +1417,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         try std.testing.expect(records[0].handle == null);
         try std.testing.expectEqual(@as(u64, 1), store.lastTick());
         try std.testing.expectEqual(@as(u64, 1), store.durableTick());
+        try record_workspaces.players.now(1);
         try players.onLifecycle(&.{joined});
         try std.testing.expectEqualDeep(position, records[0].position);
         try std.testing.expectEqualDeep(rotation, records[0].rotation);
@@ -1430,6 +1435,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         const reading = store.transaction();
         defer reading.fail();
         players.deps.storage = try reading.openSpace(Players.id);
+        try record_workspaces.players.now(1);
         try players.onLifecycle(&.{joined});
         try std.testing.expectEqualDeep(position, records[0].position);
         try std.testing.expectEqualDeep(rotation, records[0].rotation);
@@ -1438,9 +1444,10 @@ test "disconnect stages player state until the next complete checkpoint" {
 }
 
 test "rotation validation precedes movement and normalizes movement teleports and saved players" {
-    const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
+    var resources_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer resources_arena.deinit();
+    const record_workspaces = try persistent_records.Workspaces.init(resources_arena.allocator(), std.testing.io, .{});
+    const table_resources = record_workspaces.resources;
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
     const io = deterministic.io();
@@ -1452,7 +1459,7 @@ test "rotation validation precedes movement and normalizes movement teleports an
     const transaction = store.transaction();
     defer transaction.fail();
     const space = try transaction.openSpace(Players.id);
-    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = record_workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
     var records: [1]Players.Player = .{.{ .handle = handle, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready }};
@@ -1460,7 +1467,8 @@ test "rotation validation precedes movement and normalizes movement teleports an
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
+        .rows = try record_workspaces.players.bring(.init(space, record_workspaces.resources), .uuid_little, &.{null}),
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &records,
@@ -1503,6 +1511,7 @@ test "rotation validation precedes movement and normalizes movement teleports an
     try players.checkpoint(space);
     try players.onLifecycle(&.{.{ .left = handle }});
     const joined: sessions.Event = .{ .joined = .{ .handle = handle, .uuid = 1, .protocol = 0, .name = @splat(0), .name_len = 1 } };
+    try record_workspaces.players.now(1);
     try players.onLifecycle(&.{joined});
     try std.testing.expectEqualDeep(normalized, records[0].rotation);
 
@@ -1512,6 +1521,7 @@ test "rotation validation precedes movement and normalizes movement teleports an
     std.mem.writeInt(u128, &key, 1, .little);
     try persistent_records.Table.init(space, table_resources).put(&key, &saved);
     records[0] = .{};
+    try record_workspaces.players.now(1);
     try players.onLifecycle(&.{joined});
     try std.testing.expectEqualDeep(normalized, records[0].rotation);
 
@@ -1520,14 +1530,14 @@ test "rotation validation precedes movement and normalizes movement teleports an
     invalid[invalid.len - 5] = 9;
     try persistent_records.Table.init(space, table_resources).put(&key, &invalid);
     records[0] = .{};
+    try record_workspaces.players.now(1);
     try std.testing.expectError(error.CorruptPlayer, players.onLifecycle(&.{joined}));
-
 }
 
 test "a move too far from where the tick began is put back, as vanilla's moved too quickly" {
-    const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
+    var resources_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer resources_arena.deinit();
+    const record_workspaces = try persistent_records.Workspaces.init(resources_arena.allocator(), std.testing.io, .{});
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
     const io = deterministic.io();
@@ -1538,14 +1548,15 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     defer arena.deinit();
     const transaction = store.transaction();
     defer transaction.fail();
-    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = record_workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
     var records: [1]Players.Player = .{.{ .handle = handle, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready, .position = .{ .x = 5, .y = 65, .z = 0.5 }, .first_good = .{ .x = 5, .y = 65, .z = 0.5 } }};
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
+        .rows = try record_workspaces.players.bring(.init(try transaction.openSpace(Players.id), record_workspaces.resources), .uuid_little, &.{null}),
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &records,
@@ -1584,23 +1595,21 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
 }
 
 test "a client that never says it loaded counts as loaded after vanilla's timeout, each life, not each world" {
-    const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
     var store = try lightning_rod.storage.Store.init(std.testing.allocator, deterministic.io(), .{ .path = "loading", .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    const record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), deterministic.io(), .{});
     const transaction = store.transaction();
     defer transaction.fail();
-    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 2 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 2 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = record_workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     const other = try dimensions.create(.{ .name = "test:other", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     var records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready }};
     var players: Players = .{
-        .deps = .{ .sessions = undefined, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
+        .deps = .{ .sessions = undefined, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &records,
@@ -1608,6 +1617,9 @@ test "a client that never says it loaded counts as loaded after vanilla's timeou
     };
     try players.initIndexes(arena.allocator());
     try players.rebuildIndexes();
+    try std.testing.expect(!players.wasAnnounced(0));
+    try players.announce(&.{.{ .joined = .{ .handle = records[0].handle.?, .protocol = 0, .uuid = 1, .name = records[0].name, .name_len = 0 } }});
+    try std.testing.expect(players.wasAnnounced(0));
     for (0..2) |_| {
         for (0..59) |_| try players.tick();
         try std.testing.expect(!records[0].loaded);
@@ -1634,18 +1646,17 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
     const path = "lifecycle-batch";
     var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    const resources = try persistent_records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var workspaces: persistent_records.Workspaces = .{ .resources = resources };
+    const workspaces = try persistent_records.Workspaces.init(allocator, io, .{});
     const space = try store.openSpace(Players.id);
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = &workspaces });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     var rows: [3]Players.Player = @splat(.{});
     // Players reads what sessions knew of a player as it joins; these know nothing.
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &workspaces, .entities = undefined, .digests = undefined },
+        .rows = try workspaces.players.bring(.init(space, workspaces.resources), .uuid_little, &.{null}),
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &rows,
@@ -1660,12 +1671,14 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
         join.* = .{ .joined = .{ .handle = handle, .uuid = index + 1, .protocol = 0, .name = @splat(0), .name_len = 1 } };
         departure.* = .{ .left = handle };
     }
+    for (1..joins.len + 1) |uuid| try workspaces.players.now(uuid);
     try players.onLifecycle(&joins);
     for (&rows, 0..) |*row, index| {
         row.rotation.yaw = @floatFromInt(index + 1);
         row.position.x = @floatFromInt(index * 10);
     }
     try players.onLifecycle(&departures);
+    for (1..joins.len + 1) |uuid| try workspaces.players.now(uuid);
     try players.onLifecycle(&joins);
     for (rows, 0..) |row, index| {
         try std.testing.expectEqual(@as(f32, @floatFromInt(index + 1)), row.rotation.yaw);
@@ -1673,7 +1686,10 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
     }
     rows[0].rotation.yaw = 8;
     rows[1].rotation.yaw = 7;
-    try players.onLifecycle(&.{ departures[0], joins[0], departures[1], joins[1] });
+    // Rows are read once the tick a player left in ended, so those who come back join in a later one.
+    try players.onLifecycle(departures[0..2]);
+    for (1..3) |uuid| try workspaces.players.now(uuid);
+    try players.onLifecycle(joins[0..2]);
     try std.testing.expectEqual(@as(f32, 8), rows[0].rotation.yaw);
     try std.testing.expectEqual(@as(f32, 7), rows[1].rotation.yaw);
 }

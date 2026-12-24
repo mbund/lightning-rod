@@ -1,5 +1,6 @@
 const blob = @import("blob.zig");
 const Keeper = @import("keeper.zig").Keeper;
+const Arrivals = @import("arrivals.zig").Arrivals;
 const key_order = @import("key_order.zig");
 const std = @import("std");
 const storage = @import("storage");
@@ -601,12 +602,19 @@ pub const Resources = struct {
 pub const Workspaces = struct {
     pub const id = "lightning_rod:record_workspaces";
     pub const Configuration = struct { shared: ?*Resources = null, readers: usize = 2, writers: usize = 1, navigation_pages: usize = 64, cached_locations: usize = 4096, metrics: ?*metrics.Registry = null };
+    /// Players on their way into the game at once, and the bytes of their rows.
+    const joining = 4096;
+    const joining_bytes = 16 * 1024 * 1024;
     resources: *Resources,
+    /// What arrives with each player.
+    players: Arrivals,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration) !*Workspaces {
         const self = try allocator.create(Workspaces);
         errdefer allocator.destroy(self);
-        self.* = .{ .resources = config.shared orelse try Resources.init(allocator, io, .{ .readers = config.readers, .writers = config.writers, .navigation_pages = config.navigation_pages, .cached_locations = config.cached_locations, .metrics = config.metrics }) };
+        var players = try Arrivals.init(allocator, joining, joining_bytes);
+        errdefer players.deinit(allocator);
+        self.* = .{ .players = players, .resources = config.shared orelse try Resources.init(allocator, io, .{ .readers = config.readers, .writers = config.writers, .navigation_pages = config.navigation_pages, .cached_locations = config.cached_locations, .metrics = config.metrics }) };
         return self;
     }
 };
@@ -1512,25 +1520,13 @@ pub const Table = struct {
             @memcpy(cursor.after[0..saved_length], saved[0..saved_length]);
             cursor.after_len = saved_length;
         }
-        var id = try self.getRoot() orelse return .{ .count = 0, .more = false };
         var count: usize = 0;
-        var depth: usize = 0;
         var page: storage.Page = undefined;
         const cells = &lease.workspace.cells;
         const values: if (include_values) *ValueReads else void = if (include_values) &lease.workspace.values else {};
         if (include_values) values.begin(self.space, &lease.workspace.blob_indices, self.value_cache);
-        var node: Node = undefined;
-        while (true) {
-            if (depth == maximum_depth) return error.Corrupt;
-            try self.space.readPages(&.{.{ .id = id, .destination = &page }});
-            node = try Node.decode(&page, cells);
-            if (!node.branch) break;
-            depth += 1;
-            const at = @min(node.lowerBound(cursor.after[0..cursor.after_len]), node.count - 1);
-            id = @fromBackingInt(@intCast(node.cells[at].reference));
-        }
+        var node = try self.leafAt(cursor.after[0..cursor.after_len], &page, cells) orelse return .{ .count = 0, .more = false };
         var at = node.lowerBound(cursor.after[0..cursor.after_len]);
-        if (node.count == 0) return error.Corrupt;
         if (at < node.count and std.mem.eql(u8, node.cells[at].keySlice(), cursor.after[0..cursor.after_len])) at += 1;
         while (true) {
             while (at < node.count and count < output.len) : (at += 1) {
@@ -1552,12 +1548,77 @@ pub const Table = struct {
                 if (include_values) try values.flush();
                 return .{ .count = count, .more = at < node.count or node.next != 0 };
             }
-            const last = node.cells[node.count - 1];
-            id = @fromBackingInt(@intCast(node.next));
-            try self.space.readPages(&.{.{ .id = id, .destination = &page }});
-            node = try Node.decode(&page, cells);
-            if (node.branch or node.count == 0 or key_order.compare(last.keySlice(), node.cells[0].keySlice()) != .lt) return error.Corrupt;
+            node = try self.leafAfter(node, &page, cells);
             at = 0;
         }
+    }
+
+    /// The leaf a key is in, or would be. Null for a table without rows.
+    fn leafAt(self: Table, key: []const u8, page: *storage.Page, cells: []Cell) storage.Error!?Node {
+        var id = try self.getRoot() orelse return null;
+        for (0..maximum_depth) |_| {
+            try self.space.readPages(&.{.{ .id = id, .destination = page }});
+            const node = try Node.decode(page, cells);
+            if (node.count == 0) return error.Corrupt;
+            if (!node.branch) return node;
+            const at = @min(node.lowerBound(key), node.count - 1);
+            id = @fromBackingInt(@intCast(node.cells[at].reference));
+        }
+        return error.Corrupt;
+    }
+
+    fn leafAfter(self: Table, node: Node, page: *storage.Page, cells: []Cell) storage.Error!Node {
+        const last = node.cells[node.count - 1];
+        try self.space.readPages(&.{.{ .id = @fromBackingInt(@intCast(node.next)), .destination = page }});
+        const following = try Node.decode(page, cells);
+        if (following.branch or following.count == 0 or key_order.compare(last.keySlice(), following.cells[0].keySlice()) != .lt) return error.Corrupt;
+        return following;
+    }
+
+    /// Takes the rows `rowsUnder` finds.
+    pub const RowSink = struct {
+        context: *anyopaque,
+        /// The rows under the prefix at an index come from here on, if there are any.
+        begin: *const fn (*anyopaque, index: usize) void,
+        /// Where a row's value goes, null for one there is no room for.
+        row: *const fn (*anyopaque, key: []const u8, value_len: usize) ?[]u8,
+    };
+
+    /// Every row whose key begins with one of `prefixes`, which are in order, in one pass over the
+    /// table: prefixes that lie together share the pages they are in. False once `sink` had no room.
+    pub fn rowsUnder(self: Table, prefixes: []const []const u8, sink: RowSink) storage.Error!bool {
+        assert(Keeper.of(self) == null);
+        const lease = self.resources.acquireRead(self.identity());
+        defer lease.end();
+        const cells = &lease.workspace.cells;
+        const values = &lease.workspace.values;
+        values.begin(self.space, &lease.workspace.blob_indices, self.value_cache);
+        var page: storage.Page = undefined;
+        var node: Node = .{};
+        for (prefixes, 0..) |prefix, index| {
+            sink.begin(sink.context, index);
+            var at = node.lowerBound(prefix);
+            // Between two keys of the leaf at hand, it is in no other.
+            if (at == 0 or at == node.count) {
+                node = try self.leafAt(prefix, &page, cells) orelse continue;
+                at = node.lowerBound(prefix);
+            }
+            while (true) : (at += 1) {
+                if (at == node.count) {
+                    if (node.next == 0) break;
+                    node = try self.leafAfter(node, &page, cells);
+                    at = 0;
+                }
+                const cell = &node.cells[at];
+                if (!std.mem.startsWith(u8, cell.keySlice(), prefix)) break;
+                const destination = sink.row(sink.context, cell.keySlice(), cell.length) orelse {
+                    try values.flush();
+                    return false;
+                };
+                _ = try values.append(cell.view(), destination, false);
+            }
+        }
+        try values.flush();
+        return true;
     }
 };

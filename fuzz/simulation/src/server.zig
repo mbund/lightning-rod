@@ -379,8 +379,13 @@ pub const Server = struct {
             self.handles[index] = .{ .index = @intCast(index), .generation = 1 };
             if (start == .fresh) {
                 player.* = .{ .handle = self.handles[index], .uuid = index + 1, .name_len = 1, .protocol = selected[0].number, .world = spawn_world, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = if (mode == .spread) @as(f64, @floatFromInt(index * 512)) + 8 else 8, .y = 65, .z = 8 } };
-                player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
                 player.name[0] = 'p';
+                // Placed here, not by its sessions, but with its rows and announced as they do.
+                const arriving = &players.deps.record_workspaces.players;
+                try arriving.now(player.uuid);
+                try players.announce(&.{.{ .joined = .{ .handle = self.handles[index], .protocol = player.protocol, .uuid = player.uuid, .name = player.name, .name_len = player.name_len } }});
+                arriving.release();
+                player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
             }
             for (0..2) |phase| {
                 const packet = try Protocol.play.toServer.write(&self.buffers[phase][index]).move_player_pos_rot();

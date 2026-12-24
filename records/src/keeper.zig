@@ -28,6 +28,7 @@ const Ring = storage.system.ReservedAligned(u8, .@"8");
 const metrics = @import("metrics");
 const log_module = @import("log.zig");
 const table_module = @import("table.zig");
+const Arrivals = @import("arrivals.zig").Arrivals;
 
 const assert = std.debug.assert;
 const Log = log_module.Log;
@@ -128,10 +129,12 @@ pub const Keeper = struct {
     const control_magic = "LRKEEP01";
     const tables_max = 256;
     const entry_bytes = 16;
+    /// Those of players and of columns, for each simulation the store holds.
+    const askers_max = 64;
     /// Rows applied by one call of the table.
     const apply_max = 1024;
 
-    const EntryKind = enum(u32) { skip, rows, commit, call };
+    const EntryKind = enum(u32) { skip, rows, commit, call, ask };
     const Roll = enum { none, waiting, ending, naming };
     const Entry = extern struct { length: u32, kind: u32, argument: u64 };
 
@@ -181,6 +184,10 @@ pub const Keeper = struct {
     tables_count: usize = 0,
     /// Those the segment being written has named.
     defined: std.StaticBitSet(tables_max) = .empty,
+
+    /// Whose asks it has not answered yet.
+    askers: [askers_max]*Arrivals = undefined,
+    askers_count: usize = 0,
 
     /// Commits asked for, and the tick of the last.
     commits: std.atomic.Value(u64) = .init(0),
@@ -622,7 +629,7 @@ pub const Keeper = struct {
         return @ptrCast(@alignCast(journal.context));
     }
 
-    fn wake(self: *Keeper) void {
+    pub fn wake(self: *Keeper) void {
         if (self.bell) |bell| bell.set(self.io);
     }
 
@@ -766,6 +773,26 @@ pub const Keeper = struct {
         request.done.waitUncancelable(self.io);
     }
 
+    /// Has the keeper read what arrives with the subjects asked for up to `through`, in its place
+    /// among what was handed over, and waits for nothing.
+    pub fn ask(self: *Keeper, arrivals: *Arrivals, through: u64) storage.Error!void {
+        self.takeTurn();
+        defer self.producing.unlock(self.io);
+        if (self.failed.load(.acquire)) return error.FailedTransaction;
+        const length = entry_bytes + 8;
+        const bytes = try self.reserve(length);
+        @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = length, .kind = @backingInt(EntryKind.ask), .argument = @intFromPtr(arrivals) };
+        std.mem.writeInt(u64, bytes[entry_bytes..][0..8], through, .little);
+        self.publish(true);
+    }
+
+    /// On the keeper's side: nothing more is answered there.
+    pub fn forget(self: *Keeper, arrivals: *Arrivals) void {
+        const at = std.mem.indexOfScalar(*Arrivals, self.askers[0..self.askers_count], arrivals) orelse return;
+        self.askers_count -= 1;
+        self.askers[at] = self.askers[self.askers_count];
+    }
+
     fn journalCommit(context: *anyopaque, tick: u64) storage.Error!storage.CommitId {
         const self: *Keeper = @ptrCast(@alignCast(context));
         self.takeTurn();
@@ -849,9 +876,17 @@ pub const Keeper = struct {
 
     /// What one turn of the keeper's loop does.
     fn work(self: *Keeper, limit: usize) !bool {
-        const progressed = try self.take(limit);
+        const took = try self.take(limit);
+        const answered = try self.answerAsks();
         try self.pollSync(false);
         try self.pollSettled();
+        return took or answered;
+    }
+
+    /// One pass of reads for each that waits for some and has room for them: whether there was any.
+    fn answerAsks(self: *Keeper) !bool {
+        var progressed = false;
+        for (self.askers[0..self.askers_count]) |arrivals| progressed = try arrivals.answer() or progressed;
         return progressed;
     }
 
@@ -908,6 +943,15 @@ pub const Keeper = struct {
                 .rows => try self.apply(self.ring[entry.at + entry_bytes ..][0..@intCast(entry.argument)]),
                 .commit => try self.commit(entry.argument),
                 .call => self.answer(entry.argument),
+                .ask => {
+                    const arrivals: *Arrivals = @ptrFromInt(entry.argument);
+                    arrivals.wanted = std.mem.readInt(u64, self.ring[entry.at + entry_bytes ..][0..8], .little);
+                    if (std.mem.indexOfScalar(*Arrivals, self.askers[0..self.askers_count], arrivals) == null) {
+                        if (self.askers_count == askers_max) return error.NoSpace;
+                        self.askers[self.askers_count] = arrivals;
+                        self.askers_count += 1;
+                    }
+                },
             }
             self.advance(entry.length);
         }

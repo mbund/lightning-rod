@@ -5,6 +5,7 @@ const runtime = @import("plugin_runtime.zig");
 const PluginAllocator = @import("plugin_allocator.zig").PluginAllocator;
 const metrics = @import("metrics");
 const lifecycle = @import("plugin_lifecycle.zig");
+const records = @import("records");
 const storage = @import("storage");
 const Digests = @import("digests.zig").Digests;
 const Generators = @import("generators.zig").Generators;
@@ -237,6 +238,7 @@ pub fn Simulation(comptime Selections: type) type {
             const next_tick = try std.math.add(u64, self.completed_tick, 1);
 
             self.temporary.reset();
+            if (self.arrivals()) |arriving| arriving.take();
             if (self.boundary) |boundary| boundary.begin(boundary.context, self.inputs);
             var tick_finished = false;
             defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
@@ -248,10 +250,17 @@ pub fn Simulation(comptime Selections: type) type {
             // took. Scoped simulations stage theirs, which their owner commits together.
             if (self.scope == null) try self.checkpoint(next_tick, .tick, true) else try self.serialize(next_tick, .tick);
             if (self.boundary) |boundary| boundary.end(boundary.context, true);
+            if (self.arrivals()) |arriving| arriving.release();
             tick_finished = true;
             self.temporary.reset();
             self.state = .ready;
             assert((if (self.scope) |scope| scope.tick else self.storage.lastTick()) == self.completed_tick);
+        }
+
+        /// What the store reads of players on their way in, where tables are kept.
+        fn arrivals(self: *Self) ?*records.Arrivals {
+            if (comptime plugin.indexOfId(Selections, records.Workspaces.id) == null) return null;
+            return &self.get(records.Workspaces).players;
         }
 
         /// One hash of all the state plugins hash, which two runs given the same inputs agree on.
@@ -366,6 +375,7 @@ pub fn Simulation(comptime Selections: type) type {
                 self.state = .closing;
                 self.closing = lifecycle.Closing.init(self.io, deadline, &self.closing_slots);
                 const hooks_started = self.close_hooks.start();
+                if (self.instances.initialized == count) if (self.arrivals()) |arriving| arriving.close();
                 runtime.close(&self.instances, self.io, &self.closing);
                 hooks_started.end();
             }

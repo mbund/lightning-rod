@@ -131,6 +131,8 @@ pub const PlayerStates = struct {
     deps: Dependencies,
     config: Configuration,
     records: []State,
+    /// Each player's rows, here as it joins.
+    rows: persistent_records.Arriving = undefined,
     /// What checkpoint writes, a batch at a time.
     checkpoint_keys: [255][17]u8 = undefined,
     checkpoint_values: [255][row_size]u8 = undefined,
@@ -157,7 +159,8 @@ pub const PlayerStates = struct {
         const self = try allocator.create(PlayerStates);
         const records = try allocator.alloc(State, deps.players.records.len);
         @memset(records, .{});
-        self.* = .{ .deps = deps, .config = config, .records = records };
+        const rows = try deps.record_workspaces.players.bring(.init(deps.storage, deps.record_workspaces.resources), .uuid_little, &row_leads);
+        self.* = .{ .deps = deps, .rows = rows, .config = config, .records = records };
         deps.players.setRules(.init(PlayerStates, self, gameModeOf, spawnWorld, spawnPoint));
         try deps.players.observePresence(PlayerStates, self, onPresence);
         try deps.input.on(.client_command, self, onClientCommand);
@@ -207,6 +210,8 @@ pub const PlayerStates = struct {
 
     /// The rows a player is kept in: its state, its experience and its hunger.
     const rows_per_player = 3;
+    /// What each row's key begins with, as `rowKey` has it.
+    const row_leads = [rows_per_player]?u8{ null, 1, 2 };
     const row_size = @max(encoded_size, experience.State.encoded_size, FoodData.encoded_size);
 
     fn rowKey(row: usize, uuid: u128) [17]u8 {
@@ -249,9 +254,7 @@ pub const PlayerStates = struct {
         const table = persistent_records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
         var keys: [63][17]u8 = undefined;
         var values: [63][row_size]u8 = undefined;
-        var reads: [63]persistent_records.Get = undefined;
         var writes: [63]persistent_records.Write = undefined;
-        var lengths: [63]?usize = undefined;
         var begin: usize = 0;
         while (begin < events.len) {
             const kind = std.meta.activeTag(events[begin]);
@@ -261,24 +264,18 @@ pub const PlayerStates = struct {
             begin = end;
             switch (kind) {
                 .joined => {
-                    for (batch, 0..) |event, index| for (0..rows_per_player) |row| {
-                        const at = index * rows_per_player + row;
-                        keys[at] = rowKey(row, event.joined.uuid);
-                        reads[at] = .{ .key = rowKeyBytes(row, &keys[at]), .destination = &values[at] };
-                    };
-                    try table.getBatch(reads[0 .. batch.len * rows_per_player], lengths[0 .. batch.len * rows_per_player]);
-                    for (batch, 0..) |event, index| {
+                    for (batch) |event| {
+                        const uuid = event.joined.uuid;
                         const state = &self.records[event.joined.handle.index];
                         state.* = .{ .uuid = event.joined.uuid, .gamemode = self.config.gamemode };
-                        const at = index * rows_per_player;
-                        if (lengths[at]) |length| try state.decode(values[at][0..length]);
+                        if (self.rows.row(uuid, 0)) |bytes| try state.decode(bytes);
                         self.deps.players.records[event.joined.handle.index].occluded = state.gamemode != .spectator;
-                        if (lengths[at + 1]) |length| {
-                            state.experience = try experience.State.decode(values[at + 1][0..length]);
-                            @memcpy(&state.saved_experience, values[at + 1][0..length]);
+                        if (self.rows.row(uuid, 1)) |bytes| {
+                            state.experience = try experience.State.decode(bytes);
+                            @memcpy(&state.saved_experience, bytes);
                         }
                         // A player saved before hunger was kept starts full.
-                        if (lengths[at + 2]) |length| state.food = try FoodData.decode(values[at + 2][0..length]);
+                        if (self.rows.row(uuid, 2)) |bytes| state.food = try FoodData.decode(bytes);
                         state.saved_food = state.food.encode();
                     }
                 },
@@ -533,17 +530,16 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     const path = "player-states";
     var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    const resources = try persistent_records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var workspaces: persistent_records.Workspaces = .{ .resources = resources };
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = &workspaces });
+    const workspaces = try persistent_records.Workspaces.init(allocator, io, .{});
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     var rows: [2]Player = @splat(.{});
     // Players reads what sessions knew of a player as it joins; these know nothing.
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .entities = undefined, .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try store.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &workspaces, .digests = undefined },
+        .rows = try workspaces.players.bring(.init(try store.openSpace(Players.id), workspaces.resources), .uuid_little, &.{null}),
+        .deps = .{ .entities = undefined, .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try store.openSpace(Players.id), .worlds = dimensions, .record_workspaces = workspaces, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &rows,
@@ -554,7 +550,8 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     const space = try store.openSpace(PlayerStates.id);
     var states: [2]PlayerStates.State = @splat(.{});
     var player_states: PlayerStates = .{
-        .deps = .{ .record_workspaces = &workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined, .digests = undefined },
+        .rows = try workspaces.players.bring(.init(space, workspaces.resources), .uuid_little, &PlayerStates.row_leads),
+        .deps = .{ .record_workspaces = workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined, .digests = undefined },
         .config = .{ .gamemode = .survival },
         .records = &states,
     };
@@ -567,6 +564,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
         departure.* = .{ .left = handle };
     }
 
+    for (1..joins.len + 1) |uuid| try workspaces.players.now(uuid);
     try players.onLifecycle(&joins);
     for (states, rows) |state, row| {
         try std.testing.expectEqual(row.uuid, state.uuid);
@@ -586,6 +584,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
 
     try players.onLifecycle(&departures);
     for (states) |state| try std.testing.expectEqual(@as(u128, 0), state.uuid);
+    for (1..joins.len + 1) |uuid| try workspaces.players.now(uuid);
     try players.onLifecycle(&joins);
     try std.testing.expectEqual(@as(f32, 7), states[0].health);
     try std.testing.expectEqual(@as(u4, 4), states[0].selected_slot);
@@ -605,6 +604,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     try player_states.checkpoint(space);
     rows = @splat(.{});
     states = @splat(.{});
+    for (1..joins.len + 1) |uuid| try workspaces.players.now(uuid);
     try players.onLifecycle(&joins);
     try std.testing.expectEqual(@as(f32, 3), states[0].health);
     try std.testing.expectEqual(@as(i32, 2), states[0].food.level);
@@ -615,8 +615,9 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     var corrupt = states[0].encode();
     // More health than the max_health attribute can ever give.
     std.mem.writeInt(u32, corrupt[1..5], @bitCast(PlayerStates.max_health_ceiling + 1), .little);
-    try persistent_records.Table.init(space, resources).put(&key, &corrupt);
+    try persistent_records.Table.init(space, workspaces.resources).put(&key, &corrupt);
     rows = @splat(.{});
     states = @splat(.{});
+    try workspaces.players.now(1);
     try std.testing.expectError(error.CorruptPlayer, players.onLifecycle(joins[0..1]));
 }

@@ -70,4 +70,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "lightning_rod", .module = lightning_rod }, .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
     }) });
     test_step.dependOn(&b.addRunArtifact(initialization_tests).step);
+    const joining_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/joining_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "lightning_rod", .module = lightning_rod }, .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(joining_tests).step);
 }

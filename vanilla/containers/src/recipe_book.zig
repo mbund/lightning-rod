@@ -77,6 +77,8 @@ pub const RecipeBook = struct {
     active: lightning_rod.system.IndexSet,
     observer: *inventories.Inventories.Observer,
     table: records.Table,
+    /// Each player's row, here as it joins.
+    saved: records.Arriving,
     state_bytes: []u8,
     displays: []const book_packets.Display,
     available: [protocols.implementations.len][]bool,
@@ -106,6 +108,7 @@ pub const RecipeBook = struct {
             .active = try .init(allocator, players),
             .observer = try deps.inventories.observe(allocator, players),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
+            .saved = try deps.record_workspaces.players.bring(.init(deps.storage, deps.record_workspaces.resources), .uuid_big, &.{null}),
             .state_bytes = try allocator.alloc(u8, config.state_bytes),
             .displays = &.{},
             .identities = &.{},
@@ -115,6 +118,7 @@ pub const RecipeBook = struct {
         try self.definitionsChanged();
         try deps.definitions.registry.onChange(self, definitionsChanged);
         try deps.definitions.registry.checkWith(self, validate);
+        try deps.players.observePresence(RecipeBook, self, onPresence);
         try deps.input.on(.place_recipe, self, onPlace);
         try deps.input.on(.recipe_book_change_settings, self, onSettings);
         try deps.input.on(.recipe_book_seen_recipe, self, onDisplayed);
@@ -270,54 +274,60 @@ pub const RecipeBook = struct {
         self.states[player].network_dirty = true;
     }
 
+    fn onPresence(self: *RecipeBook, events: []const sessions.Event) !void {
+        for (events) |event| if (event == .joined) try self.load(event.joined.handle.index, event.joined.uuid);
+    }
+
+    /// A joining player's book, from its row or as every player's begins.
+    fn load(self: *RecipeBook, player: usize, uuid: u128) !void {
+        const state = &self.states[player];
+        // Whoever left the slot was saved as the tick it left in ended.
+        assert(!state.loaded or !state.dirty);
+        if (state.watching) self.observer.unwatch(state.uuid);
+        state.* = .{ .uuid = uuid, .loaded = true };
+        @memset(self.row(player), 0);
+        @memset(self.criteria(player), false);
+        @memset(self.rewards(player), false);
+        if (self.saved.row(uuid, 0)) |bytes| {
+            var reader = std.Io.Reader.fixed(bytes);
+            if (!std.mem.eql(u8, try reader.take(8), "LRBOOK01")) return error.CorruptRecipeBook;
+            state.settings = try reader.takeByte();
+            const known_count = try reader.takeInt(u32, .big);
+            if (known_count > reader.bufferedLen() / 33) return error.CorruptRecipeBook;
+            for (0..known_count) |_| {
+                const identity = (try reader.take(32))[0..32].*;
+                const flags = try reader.takeByte();
+                if (flags & ~@as(u8, 3) != 0 or flags & learned == 0) return error.CorruptRecipeBook;
+                if (self.identity_index.get(identity)) |index| self.row(player)[index] = flags;
+            }
+            const progress_count = try reader.takeInt(u32, .big);
+            if (progress_count > reader.bufferedLen() / 32) return error.CorruptRecipeBook;
+            for (0..progress_count) |_| {
+                const identity = (try reader.take(32))[0..32].*;
+                if (self.criterion_index.get(identity)) |index| self.criteria(player)[index] = true;
+            }
+            const reward_count = try reader.takeInt(u32, .big);
+            if (reward_count > reader.bufferedLen() / 32) return error.CorruptRecipeBook;
+            for (0..reward_count) |_| {
+                const identity = (try reader.take(32))[0..32].*;
+                if (self.rule_index.get(identity)) |index| self.rewards(player)[index] = true;
+            }
+            if (reader.seek != reader.end) return error.CorruptRecipeBook;
+        } else {
+            state.dirty = true;
+            for (self.deps.definitions.table.book, 0..) |recipe, index| if (recipe.initially_unlocked) self.grant(player, index, false);
+        }
+        const progress = self.criteria(player);
+        state.block_pending = for (self.deps.definitions.unlocks.blocks) |criterion| {
+            if (!progress[criterion]) break true;
+        } else false;
+    }
+
     fn bind(self: *RecipeBook, player: usize) !void {
         assert(player < self.states.len);
-        const profile = self.deps.players.records[player];
-        assert(profile.handle != null);
+        const profile = &self.deps.players.records[player];
         const state = &self.states[player];
-        if (!state.loaded or state.uuid != profile.uuid) {
-            if (state.loaded and state.dirty) try self.save(player);
-            if (state.watching) self.observer.unwatch(state.uuid);
-            state.* = .{ .uuid = profile.uuid, .loaded = true };
-            @memset(self.row(player), 0);
-            @memset(self.criteria(player), false);
-            @memset(self.rewards(player), false);
-            var key: [16]u8 = undefined;
-            std.mem.writeInt(u128, &key, profile.uuid, .big);
-            if (try self.table.get(&key, self.state_bytes)) |length| {
-                var reader = std.Io.Reader.fixed(self.state_bytes[0..length]);
-                if (!std.mem.eql(u8, try reader.take(8), "LRBOOK01")) return error.CorruptRecipeBook;
-                state.settings = try reader.takeByte();
-                const known_count = try reader.takeInt(u32, .big);
-                if (known_count > reader.bufferedLen() / 33) return error.CorruptRecipeBook;
-                for (0..known_count) |_| {
-                    const identity = (try reader.take(32))[0..32].*;
-                    const flags = try reader.takeByte();
-                    if (flags & ~@as(u8, 3) != 0 or flags & learned == 0) return error.CorruptRecipeBook;
-                    if (self.identity_index.get(identity)) |index| self.row(player)[index] = flags;
-                }
-                const progress_count = try reader.takeInt(u32, .big);
-                if (progress_count > reader.bufferedLen() / 32) return error.CorruptRecipeBook;
-                for (0..progress_count) |_| {
-                    const identity = (try reader.take(32))[0..32].*;
-                    if (self.criterion_index.get(identity)) |index| self.criteria(player)[index] = true;
-                }
-                const reward_count = try reader.takeInt(u32, .big);
-                if (reward_count > reader.bufferedLen() / 32) return error.CorruptRecipeBook;
-                for (0..reward_count) |_| {
-                    const identity = (try reader.take(32))[0..32].*;
-                    if (self.rule_index.get(identity)) |index| self.rewards(player)[index] = true;
-                }
-                if (reader.seek != reader.end) return error.CorruptRecipeBook;
-            } else {
-                state.dirty = true;
-                for (self.deps.definitions.table.book, 0..) |recipe, index| if (recipe.initially_unlocked) self.grant(player, index, false);
-            }
-            const progress = self.criteria(player);
-            state.block_pending = for (self.deps.definitions.unlocks.blocks) |criterion| {
-                if (!progress[criterion]) break true;
-            } else false;
-        }
+        assert(profile.handle != null and state.loaded and state.uuid == profile.uuid);
         if (!state.watching) {
             self.observer.watch(state.uuid, &held_slots, .{ .dirty = &state.inventory_dirty });
             state.watching = true;

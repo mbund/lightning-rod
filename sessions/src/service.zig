@@ -11,6 +11,7 @@ const broadcast = @import("broadcast.zig");
 const output_log = @import("output_log.zig");
 const PlayerProfile = @import("profiles.zig").PlayerProfile;
 const Inputs = @import("lightning_rod").Inputs;
+const Arrivals = @import("lightning_rod").records.Arrivals;
 
 const assert = std.debug.assert;
 
@@ -130,6 +131,16 @@ pub const Service = struct {
     /// The recipients a group of packets is published to, gathered before it is.
     group_recipients: []network.Handle,
     batch: []Event,
+    /// Reads the rows of players on their way in, set as the game starts. A player's events wait
+    /// until its rows are here, so the game hears of it with all that is saved of it.
+    arrivals: ?*Arrivals = null,
+    /// Those that wait, by slot, and their slots in the order they came, a ring.
+    joining: []Joining,
+    joining_order: []u32,
+    joining_first: usize = 0,
+    joining_count: usize = 0,
+    /// How many of them, from the first, were asked for.
+    joining_asked: usize = 0,
     input_events: []const Event = &.{},
     tick_active: bool = false,
     /// The tick under way published what it wrote up to the block changes' turn.
@@ -227,8 +238,13 @@ pub const Service = struct {
         @memset(profiles, .{});
         const group_recipients = try allocator.alloc(network.Handle, config.connections);
         errdefer allocator.free(group_recipients);
-        const batch = try allocator.alloc(Event, try std.math.add(usize, events.len, config.connections));
+        const batch = try allocator.alloc(Event, try std.math.add(usize, events.len, config.connections * 3));
         errdefer allocator.free(batch);
+        const joining = try allocator.alloc(Joining, config.connections);
+        errdefer allocator.free(joining);
+        @memset(joining, .{});
+        const joining_order = try allocator.alloc(u32, config.connections);
+        errdefer allocator.free(joining_order);
         const pending_inputs = try allocator.alloc(PendingInput, config.connections);
         errdefer allocator.free(pending_inputs);
         @memset(pending_inputs, .{});
@@ -314,6 +330,8 @@ pub const Service = struct {
             .profiles = profiles,
             .group_recipients = group_recipients,
             .batch = batch,
+            .joining = joining,
+            .joining_order = joining_order,
             .pending_inputs = pending_inputs,
             .open_inputs = open_inputs,
             .credit = credit,
@@ -370,6 +388,8 @@ pub const Service = struct {
         self.allocator.free(self.profiles);
         self.allocator.free(self.group_recipients);
         self.allocator.free(self.batch);
+        self.allocator.free(self.joining);
+        self.allocator.free(self.joining_order);
         self.allocator.free(self.pending_inputs);
         self.allocator.free(self.open_inputs);
         self.allocator.destroy(self);
@@ -1191,7 +1211,7 @@ pub const Service = struct {
             defer self.publication.unlock(self.io);
             self.between_ticks = false;
         }
-        var count: usize = 0;
+        var count = self.takeJoined();
 
         var events: usize = 0;
         while (events < self.events.len) : (events += 1) {
@@ -1211,6 +1231,7 @@ pub const Service = struct {
                 self.appendInput(input.handle.index);
                 continue;
             }
+            if (self.holdJoining(event)) continue;
             self.batch[count] = event;
             count += 1;
         }
@@ -1259,6 +1280,90 @@ pub const Service = struct {
         self.instruments.input_bytes.add(admitted.bytes);
         self.instruments.input_deferred.add(deferred);
         self.instruments.input_pending.set(deferred);
+    }
+
+    /// A player that waits for its rows, and what came of it meanwhile.
+    const Joining = struct { event: ?Event = null, number: u64 = 0, ready: bool = false, left: bool = false };
+
+    /// Those whose rows are here join, in the order they came: how many events that is. Whoever left
+    /// before never joins, as in vanilla, and its slot is free: the game writes nothing of it, so if
+    /// it is back already, what was read for it then is still the last written.
+    fn takeJoined(self: *Service) usize {
+        var count: usize = 0;
+        while (self.joining_asked > 0) {
+            const joining = &self.joining[self.joining_order[self.joining_first]];
+            if (!self.arrivals.?.arrived(joining.number)) break;
+            const waited = joining.*;
+            const handle = waited.event.?.joined.handle;
+            joining.* = .{};
+            self.joining_first = (self.joining_first + 1) % self.joining_order.len;
+            self.joining_count -= 1;
+            self.joining_asked -= 1;
+            if (waited.left) {
+                self.departed[handle.index].store(handle.generation, .release);
+                self.vacate(handle.index, false);
+                self.transport.notify(self.io);
+                continue;
+            }
+            self.batch[count] = waited.event.?;
+            count += 1;
+            if (waited.ready) {
+                self.batch[count] = .{ .ready = handle };
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Whether an event waits with its player.
+    fn holdJoining(self: *Service, event: Event) bool {
+        if (self.arrivals == null) return false;
+        switch (event) {
+            .joined => |joined| {
+                const joining = &self.joining[joined.handle.index];
+                assert(joining.event == null and self.joining_count < self.joining_order.len);
+                joining.* = .{ .event = event };
+                self.joining_order[(self.joining_first + self.joining_count) % self.joining_order.len] = @intCast(joined.handle.index);
+                self.joining_count += 1;
+                return true;
+            },
+            .ready, .left => |handle| {
+                const joining = &self.joining[handle.index];
+                if (joining.event == null) return false;
+                assert(std.meta.eql(joining.event.?.joined.handle, handle));
+                if (event == .ready) joining.ready = true else joining.left = true;
+                return true;
+            },
+            .input => unreachable,
+        }
+    }
+
+    /// As a tick ends, all it wrote handed over: a player who left in it and comes back finds it.
+    fn askJoining(self: *Service) void {
+        if (self.joining_asked == self.joining_count) return;
+        while (self.joining_asked < self.joining_count) : (self.joining_asked += 1) {
+            const joining = &self.joining[self.joining_order[(self.joining_first + self.joining_asked) % self.joining_order.len]];
+            joining.number = self.arrivals.?.ask(joining.event.?.joined.uuid) orelse break;
+        }
+        // The keeper failed: the server stops of it.
+        self.arrivals.?.send() catch {};
+    }
+
+    /// A tick replayed has the rows of those who join in it before it runs.
+    fn awaitJoined(self: *Service, inputs: *Inputs) !void {
+        const arrivals = self.arrivals orelse return;
+        var last: ?u64 = null;
+        for (self.input_events) |event| if (event == .joined) {
+            last = arrivals.ask(event.joined.uuid) orelse return error.CorruptInputs;
+        };
+        const number = last orelse return;
+        try arrivals.send();
+        const since = inputs.waitStart();
+        while (true) {
+            arrivals.take();
+            if (arrivals.arrived(number)) return;
+            try inputs.wait(since);
+        }
     }
 
     /// The simulation's boundary: a tick run live takes what was admitted and records it, with the
@@ -1371,6 +1476,7 @@ pub const Service = struct {
             };
         }
         self.input_events = self.batch[0..count];
+        try self.awaitJoined(inputs);
     }
 
     fn appendInput(self: *Service, index: usize) void {
@@ -1395,6 +1501,7 @@ pub const Service = struct {
 
     fn selectInput(self: *Service, index: usize, burst: *system.work.Cost, admitted: *system.work.Cost) void {
         const pending = &self.pending_inputs[index];
+        if (self.joining[index].event != null) return;
         const allowance: system.work.Allowance = .{ .guaranteed = &pending.allowance, .burst = burst };
         while (!pending.remaining.empty()) {
             var rest = pending.remaining;
@@ -1440,6 +1547,14 @@ pub const Service = struct {
             self.releaseInput(handle);
             notify = true;
         }
+        // The game never heard of those that waited.
+        while (self.joining_count > 0) : (self.joining_count -= 1) {
+            const index = self.joining_order[self.joining_first];
+            if (self.joining[index].left) self.vacate(index, false);
+            self.joining[index] = .{};
+            self.joining_first = (self.joining_first + 1) % self.joining_order.len;
+        }
+        self.joining_asked = 0;
         while (self.next()) |event| switch (event) {
             .input => {
                 _ = self.sealInput(event.input);
@@ -1491,6 +1606,7 @@ pub const Service = struct {
             else => {},
         };
 
+        if (live) self.askJoining();
         self.input_events = &.{};
         self.tick_active = false;
         self.published_early = false;

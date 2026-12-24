@@ -78,7 +78,7 @@ pub const StatusEffects = struct {
     const row_version = 1;
     const row_header = 1 + 4;
     pub const max_row_bytes = row_header + effects.max_encoded_bytes;
-    /// Rows read or written at once.
+    /// Rows written at once.
     const batch_rows = 8;
 
     deps: Dependencies,
@@ -86,7 +86,9 @@ pub const StatusEffects = struct {
     heads: []u32,
     tracked: []Tracked,
     table: records.Table,
-    /// Rows as they are read and written, `batch_rows` at most.
+    /// Each player's row, here as it joins.
+    saved: records.Arriving,
+    /// Rows as they are written, `batch_rows` at most.
     rows: []u8,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*StatusEffects {
@@ -106,6 +108,7 @@ pub const StatusEffects = struct {
             .heads = heads,
             .tracked = tracked,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
+            .saved = try deps.record_workspaces.players.bring(.init(deps.storage, deps.record_workspaces.resources), .uuid_big, &.{null}),
             .rows = try allocator.alloc(u8, batch_rows * max_row_bytes),
         };
         try deps.players.observePresence(StatusEffects, self, onPresence);
@@ -352,9 +355,7 @@ pub const StatusEffects = struct {
 
     fn onPresence(self: *StatusEffects, events: []const sessions.Event) !void {
         var keys: [batch_rows][16]u8 = undefined;
-        var reads: [batch_rows]records.Get = undefined;
         var writes: [batch_rows]records.Write = undefined;
-        var lengths: [batch_rows]?usize = undefined;
         var begin: usize = 0;
         while (begin < events.len) {
             const kind = std.meta.activeTag(events[begin]);
@@ -364,17 +365,12 @@ pub const StatusEffects = struct {
             begin = end;
             switch (kind) {
                 .joined => {
-                    for (batch, 0..) |event, index| {
-                        keys[index] = rowKey(event.joined.uuid);
-                        reads[index] = .{ .key = &keys[index], .destination = self.rows[index * max_row_bytes ..][0..max_row_bytes] };
-                    }
-                    try self.table.getBatch(reads[0..batch.len], lengths[0..batch.len]);
-                    for (batch, 0..) |event, index| {
+                    for (batch) |event| {
                         const slot = event.joined.handle.index;
                         self.store.clear(&self.heads[slot]);
                         self.tracked[slot] = .{ .uuid = event.joined.uuid, .generation = event.joined.handle.generation, .life = self.deps.players.records[slot].life };
                         self.deps.attributes.clearEffects(slot);
-                        if (lengths[index]) |length| try self.decodeRow(slot, self.rows[index * max_row_bytes ..][0..length]);
+                        if (self.saved.row(event.joined.uuid, 0)) |bytes| try self.decodeRow(slot, bytes);
                     }
                 },
                 .left => {

@@ -312,8 +312,10 @@ fn fuzzTick(server: *Server, events: *Events, tape: *Tape, warm: usize, index: u
         const held = if (events.following) |followed| !followed.guestJoined(tick) else server.service.occupied[1].load(.acquire);
         if (world.presence == .join and held) world.presence = null;
         if (world.presence) |change| try presence(server, events, tape, tick, 1, change);
-        for (&events.players, &lists) |*player, *list| if (player.present) {
-            list.* = try player.finish();
+        for (&events.players, &lists, records[0..2]) |*player, *list, record| if (player.present) {
+            const sent = try player.finish();
+            // A client sends nothing before its login, which waits until its rows are here.
+            if (std.meta.eql(record.handle, @as(?sessions.Handle, player.handle))) list.* = sent;
         };
     } else lists[0] = &server.payloads[index % 2][0];
     var handles: [2]sessions.Handle = undefined;

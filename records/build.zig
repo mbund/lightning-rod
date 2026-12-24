@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Run matching record tests");
     const test_step = b.step("test", "Verify cached records and persistent indexes");
     test_step.dependOn(&b.addRunArtifact(log_tests).step);
-    for ([_][]const u8{ "src/keeper_test.zig", "src/cache_test.zig", "src/model_test.zig", "src/table_test.zig" }) |source| {
+    for ([_][]const u8{ "src/keeper_test.zig", "src/arrivals_test.zig", "src/cache_test.zig", "src/model_test.zig", "src/table_test.zig" }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = target,
