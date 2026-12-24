@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     try e2e.profile.run(init, plugins, .{ .plaintext = true });
 }
 
-/// Once the player is in and has its chunks, two waves, the second while the first rest.
+/// Once what the player sees ticks, two waves, the second while the first rest.
 /// Arrows fly east across open ground into the grass at y 64. Or a stream runs east along a
 /// trench one block wide at z 20: a source at x 2 flows the seven blocks to x 9, walled off past
 /// it, and stones drop into its head. Or a pool of still water six blocks across at x 20 and z
@@ -39,6 +39,7 @@ const Scene = struct {
     pub const Dependencies = struct {
         world_blocks: *vanilla.WorldBlocks,
         worlds: *vanilla.VanillaWorlds,
+        domains: *vanilla.Domains,
         players: *Players,
         dropped: *vanilla.ItemEntities,
         items: *vanilla.Items,
@@ -47,11 +48,17 @@ const Scene = struct {
 
     deps: Dependencies,
     kind: Kind,
-    /// Ticks since the player was ready.
+    /// Ticks since the client loaded and everything it sees ticked, none before.
     since: ?u32 = null,
+    /// Ticks since the player was ready in which not everything it sees ticked.
+    waited: u32 = 0,
 
     /// The first wave once the water is still, the second once the first has come to rest.
-    const waves = [_]u32{ 100, 300 };
+    /// Counted from when the land ticks: an item in a column still generating stands on the server
+    /// while its client steps it, as in vanilla, and how long generating takes is the machine's.
+    const waves = [_]u32{ 60, 260 };
+    /// How long what the player sees may take to tick, 20 seconds: CI's slowest took five.
+    const land_deadline = 400;
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Scene {
         const self = try allocator.create(Scene);
@@ -88,6 +95,14 @@ const Scene = struct {
             if (self.deps.players.records[index].stage == .ready) break index;
         } else return;
         const since = if (self.since) |value| value + 1 else 0;
+        if (since <= waves[0] and !(self.deps.players.records[player].loaded and self.landTicks(player))) {
+            self.since = null;
+            self.waited += 1;
+            if (self.waited < land_deadline) return;
+            std.log.err("event=land_not_ticking player={d} waited_ticks={d}", .{ player, self.waited });
+            return error.LandNotTicking;
+        }
+        if (since == waves[0]) std.log.info("event=land_ticking waited_ticks={d}", .{self.waited});
         self.since = since;
         for (waves) |due| if (since == due) {
             switch (self.kind) {
@@ -97,6 +112,22 @@ const Scene = struct {
                 .blocks => try self.slide(),
             }
         };
+    }
+
+    /// Whether entities tick in every column the player sees.
+    fn landTicks(self: *const Scene, player: usize) bool {
+        const record = &self.deps.players.records[player];
+        const x: i32 = @intFromFloat(@floor(record.position.x / 16));
+        const z: i32 = @intFromFloat(@floor(record.position.z / 16));
+        const radius = self.deps.players.config.render_distance;
+        var offset_x = -radius;
+        while (offset_x <= radius) : (offset_x += 1) {
+            var offset_z = -radius;
+            while (offset_z <= radius) : (offset_z += 1) {
+                if (!self.deps.domains.ticks(.{ .world = record.world, .x = x + offset_x, .z = z + offset_z })) return false;
+            }
+        }
+        return true;
     }
 
     fn volley(self: *Scene, player: usize) !void {
