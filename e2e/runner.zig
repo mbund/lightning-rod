@@ -260,6 +260,7 @@ fn runScenario(init: std.process.Init, arguments: Arguments, test_case: manifest
     // Allow both phases across multiple simulations, then assert the actual exit status.
     server.shutdown(init.io, test_case.crash_after, .fromSeconds(30)) catch |err| {
         std.log.err("event=e2e_server_shutdown_failed reason={s} termination={any}", .{ @errorName(err), server.termination });
+        if (err == error.ChildShutdownTimeout) server.dumpStacks(init.io);
         return err;
     };
     server_stopped = true;

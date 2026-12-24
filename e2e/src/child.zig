@@ -43,6 +43,13 @@ pub const ManagedChild = struct {
         if (!passed) return error.ChildShutdownFailed;
     }
 
+    /// A child that never stopped is asked for every thread's stack, which the server writes to its
+    /// log, and given a moment to write it before it is killed.
+    pub fn dumpStacks(self: *ManagedChild, io: std.Io) void {
+        std.posix.kill(self.group, .QUIT) catch return;
+        std.Io.sleep(io, .fromSeconds(3), .awake) catch {};
+    }
+
     pub fn stop(self: *ManagedChild, io: std.Io) void {
         if (self.child.id == null) return;
         std.posix.kill(-self.group, .TERM) catch {};
