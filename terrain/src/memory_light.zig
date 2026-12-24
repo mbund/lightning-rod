@@ -1837,6 +1837,27 @@ pub const MemoryLight = struct {
         self.light_request_count = kept;
     }
 
+    /// Terrain thread. The columns of the light `nextHanded` gives next, in its order, as many as
+    /// fit: what their frames are made from is read for them together.
+    pub fn nextHandedKeys(self: *MemoryLight, output: []Key) []Key {
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        var count: usize = 0;
+        var after: u64 = 0;
+        while (count < output.len) {
+            var oldest: ?Handed = null;
+            for (self.handover.live()) |entry| {
+                if (!entry.ready or entry.stamp < after or (oldest != null and entry.stamp >= oldest.?.stamp)) continue;
+                oldest = entry;
+            }
+            const next = oldest orelse break;
+            output[count] = next.key;
+            count += 1;
+            after = next.stamp + 1;
+        }
+        return output[0..count];
+    }
+
     /// Terrain thread. The light handed longest ago, borrowed until `release`.
     pub fn nextHanded(self: *MemoryLight, output: *Sections) ?Handed {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);

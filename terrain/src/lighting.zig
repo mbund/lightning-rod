@@ -532,6 +532,15 @@ pub const Lighting = struct {
     /// blocks are as they were takes the bytes it had, not compressed again.
     last_workspace: chunks.Light.Workspace,
     last_frames: [tile * tile]?[]const u8 = undefined,
+    /// What the splices of handed columns read, read for several at once: their columns, which
+    /// of them a splice took, and their dependencies, with their last frames in `last_frames`
+    /// until another read of last frames.
+    splice_ahead: struct {
+        count: usize = 0,
+        columns: [tile * tile]chunks.Light.Column = undefined,
+        taken: [tile * tile]bool = undefined,
+        dependencies: [tile * tile]chunks.Light.Dependencies = undefined,
+    } = .{},
     /// A section of a last frame decoded, to compare with the blocks it is made of now.
     last_words: [8192]u8 = undefined,
     last_states: [4096]u16 = undefined,
@@ -1181,10 +1190,42 @@ pub const Lighting = struct {
         inputs.clean = inputs.clean and workspace.copiesCurrent();
     }
 
+    /// Where a column's splice finds what it reads: the dependencies and last frame of the column
+    /// and of the columns handed after it in the same world, read together once their blocks are
+    /// written, unless they were read so already. A read each per column was most of what a splice
+    /// cost. The light handed after it may change meanwhile, and the write checks the revisions.
+    fn readAhead(self: *Lighting, memory: *MemoryLight, column: chunks.Light.Column, region: Workspace.Region) !usize {
+        comptime assert(tile * tile <= chunks.Light.dependency_batch_max and tile * tile <= chunks.Light.frame_batch_max);
+        const ahead = &self.splice_ahead;
+        for (ahead.columns[0..ahead.count], ahead.taken[0..ahead.count], 0..) |known, taken, at| {
+            if (!taken and std.meta.eql(known, column)) return at;
+        }
+        var keys: [tile * tile]memory_light.Key = undefined;
+        var wanted: [tile * tile]chunks.Light.Column = undefined;
+        wanted[0] = column;
+        var count: usize = 1;
+        for (memory.nextHandedKeys(&keys)) |key| {
+            if (count == wanted.len) break;
+            if (key.world != column.world or (key.x == column.x and key.z == column.z)) continue;
+            try self.deps.chunks.writeBox(key.world, .{ key.x - 1, key.z - 1 }, .{ key.x + 1, key.z + 1 });
+            wanted[count] = .{ .world = key.world, .x = key.x, .z = key.z };
+            count += 1;
+        }
+        var requests: [tile * tile]chunks.Light.Request = undefined;
+        for (wanted[0..count], requests[0..count]) |each, *request| request.* = .{ .column = each, .minimum = region.minimum, .count = region.count };
+        try self.deps.chunks.lightDependencies(requests[0..count], ahead.dependencies[0..count]);
+        _ = try self.readLast(wanted[0..count], region);
+        ahead.count = count;
+        @memcpy(ahead.columns[0..count], wanted[0..count]);
+        @memset(ahead.taken[0..count], false);
+        return 0;
+    }
+
     /// The frames last kept for columns about to be made again, as `last_frames` holds them until
     /// the next read: whatever blocks they were made for, and none for one that did not fit.
     fn readLast(self: *Lighting, wanted: []const chunks.Light.Column, region: Workspace.Region) ![]const ?[]const u8 {
         assert(wanted.len <= tile * tile);
+        self.splice_ahead.count = 0;
         var requests: [tile * tile]chunks.Light.Request = undefined;
         var complete: [tile * tile]bool = undefined;
         var clean: [tile * tile]bool = undefined;
@@ -1301,18 +1342,20 @@ pub const Lighting = struct {
         const column: chunks.Light.Column = .{ .world = key.world, .x = key.x, .z = key.z };
         const minimum = dimension.minimumSection();
         const count = dimension.sectionCount();
-        var dependency: [1]chunks.Light.Dependencies = undefined;
-        try self.deps.chunks.lightDependencies(&.{.{ .column = column, .minimum = minimum, .count = count }}, &dependency);
-        if (!dependency[0].clean) return null;
         const region: Workspace.Region = .{ .world = key.world, .x = key.x, .z = key.z, .minimum = minimum, .count = count, .skylight = dimension.skylight };
-        const previous = self.lastView((try self.readLast(&.{column}, region))[0]) orelse return null;
-        if (previous.header.revisions[4] != dependency[0].revisions[4] or !self.validFrame(&previous, region)) return null;
-        self.tile_workspace.beginFrom(&previous, dependency[0].revisions);
+        const at = try self.readAhead(memory, column, region);
+        const ahead = &self.splice_ahead;
+        ahead.taken[at] = true;
+        const dependency = ahead.dependencies[at];
+        if (!dependency.clean) return null;
+        const previous = self.lastView(self.last_frames[at]) orelse return null;
+        if (previous.header.revisions[4] != dependency.revisions[4] or !self.validFrame(&previous, region)) return null;
+        self.tile_workspace.beginFrom(&previous, dependency.revisions);
         assert(try frameLight(&self.tile_workspace, light, count));
         const frame = try self.tile_workspace.finish();
         const released = memory.releaseHanded(handed.stamp);
         if (released == .trailing) self.tile_workspace.markTrailing();
-        const kept = released != .stale and try self.deps.chunks.putLight(column, dependency[0].revisions, frame);
+        const kept = released != .stale and try self.deps.chunks.putLight(column, dependency.revisions, frame);
         if (kept) {
             self.handed_frames.add(1);
             self.frames_spliced += 1;
