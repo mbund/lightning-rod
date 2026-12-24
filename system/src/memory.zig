@@ -80,17 +80,10 @@ pub const Memory = struct {
         return .{ .ptr = owner, .vtable = &Adapter.vtable };
     }
 
-    /// What owners have reserved so far, for one sizing itself by what the machine has left.
-    pub fn reserved(self: *Memory) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.reserved_bytes;
-    }
-
-    /// The pages every pool of the process draws on, each with what it is guaranteed: as many as
-    /// the machine has left as the first asks, the memory the kernel counts available or what the
-    /// control group of the process has left if less, beside what was reserved and not touched yet,
-    /// which takes from that as it is used. Only pages taken are ever touched.
+    /// The pages every pool of the process draws on, each with what it is guaranteed. Room for as
+    /// many as the machine has left as the first asks, the memory the kernel counts available or
+    /// what the control group of the process has left if less, of which it takes only what the
+    /// machine still has as it grows, looked at again as it does. Only pages taken are touched.
     pub fn pages(self: *Memory) !*Shared.Pool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -99,11 +92,11 @@ pub const Memory = struct {
             self.shared = try .init(self.backing, bytes);
             return &self.shared.?;
         }
-        const untouched = self.reserved_bytes -| (machine.resident(self.io) orelse 0);
         const left = machine.memoryLeft(self.io) orelse return error.MemoryUnknown;
-        const bytes = std.mem.alignBackward(usize, @intCast(@min(left.bytes -| untouched, std.math.maxInt(u32) * Shared.page_bytes - 1)), Shared.page_bytes);
-        std.log.info("event=page_budget bytes={d} bound={t} left_bytes={d} untouched_bytes={d}", .{ bytes, left.bound, left.bytes, untouched });
+        const bytes = std.mem.alignBackward(usize, @intCast(@min(left.bytes, std.math.maxInt(u32) * Shared.page_bytes - 1)), Shared.page_bytes);
+        std.log.info("event=page_budget bytes={d} bound={t}", .{ bytes, left.bound });
         self.shared = try .init(self.backing, bytes);
+        self.shared.?.follow(self.io);
         return &self.shared.?;
     }
 
@@ -283,3 +276,49 @@ pub const Memory = struct {
         }
     };
 };
+
+/// What the test's machine has left, as the kernel tells it.
+fn leave(io: std.Io, bytes: usize) !void {
+    var text: [64]u8 = undefined;
+    const file = try std.Io.Dir.cwd().createFile(io, "proc/meminfo", .{ .truncate = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, try std.fmt.bufPrint(&text, "MemAvailable: {d} kB\n", .{bytes / 1024}), 0);
+}
+
+test "the pages of the process take only what the machine has left as they grow, and what is promised stays promised" {
+    var deterministic: @import("deterministic_io.zig").DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const page = Memory.Shared.page_bytes;
+    try std.Io.Dir.cwd().createDirPath(io, "proc");
+    try leave(io, 64 * page);
+    var memory: Memory = .init(std.heap.page_allocator, io);
+    defer memory.deinit();
+    const shared = try memory.pages();
+    try std.testing.expectEqual(@as(usize, 64), shared.pageCount());
+    var entities: Memory.Shared.Pool = undefined;
+    var columns: Memory.Shared.Pool = undefined;
+    try entities.begin(std.testing.allocator, .{ .name = "entities", .fixed = null, .shared = shared, .guaranteed = 16 * page });
+    defer entities.deinit(std.testing.allocator);
+    try columns.begin(std.testing.allocator, .{ .name = "columns", .fixed = null, .shared = shared, .guaranteed = 0 });
+    defer columns.deinit(std.testing.allocator);
+    // The rest of the machine takes most of what was left while the columns grow: past half of
+    // what there was they look again, and stop where entities still have their guarantee.
+    try leave(io, 8 * page);
+    var taken: usize = 0;
+    while (columns.take()) |_| taken += 1 else |_| {}
+    try std.testing.expectEqual(@as(usize, 32), taken);
+    // With nothing left on the machine, entities still have what they were promised.
+    try leave(io, 0);
+    for (0..16) |_| _ = try entities.take();
+    try std.testing.expectError(error.MemoryExhausted, entities.take());
+    // A page given back counts again, and memory the machine has again is taken again.
+    columns.give(0);
+    _ = try columns.take();
+    try leave(io, 64 * page);
+    _ = try columns.take();
+    // A promise the machine cannot keep as it starts is refused, naming what is left.
+    try leave(io, 0);
+    var late: Memory.Shared.Pool = undefined;
+    try std.testing.expectError(error.PageBudgetShort, late.begin(std.testing.allocator, .{ .name = "late", .fixed = null, .shared = shared, .guaranteed = page }));
+}

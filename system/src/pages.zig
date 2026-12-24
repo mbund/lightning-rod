@@ -8,6 +8,7 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 const Reserved = @import("reserved.zig").Reserved;
+const machine = @import("machine.zig");
 
 /// What every byte holds until a table writes it, so a read of memory never written stands out.
 pub const poison: u8 = 0xaa;
@@ -49,13 +50,18 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             /// A take failed: told once, until one succeeds again.
             exhausted: bool = false,
             /// Of a pool others share: the last to join, each joined before it after it in `next`,
-            /// the pages promised them, the pages they keep from each other, and the one thread they
-            /// take and give on, checked in safe builds. However many there are, none is counted.
+            /// the pages they keep from each other, and the one thread they take and give on,
+            /// checked in safe builds. However many there are, none is counted.
             sharers: ?*Pool = null,
             next: ?*Pool = null,
-            promised: usize = 0,
             protected: usize = 0,
             thread: usize = 0,
+            /// Of the pages of the process, how it reads what the machine has left, null for a pool
+            /// of a size given, which never looks. No page from `limit` on is taken new while the
+            /// machine has no more, and the page taken new at `look_at` looks again.
+            io: ?std.Io = null,
+            limit: usize = std.math.maxInt(usize),
+            look_at: usize = std.math.maxInt(usize),
 
             threadlocal var thread_marker: u8 = 0;
 
@@ -84,14 +90,14 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 };
                 assert(source.source == null);
                 const pages = std.math.divCeil(usize, owner.guaranteed, page_bytes) catch unreachable;
-                const promised = source.promised + pages;
-                if (promised > source.pageCount()) {
-                    std.log.warn("event=page_budget_short asked={s} budget_bytes={d} guaranteed_bytes={d}", .{ owner.name, source.memory.len, promised * page_bytes });
+                // Refused only if what is promised and not held yet does not fit what is there.
+                const room = source.freed_count + if (source.io != null) source.look() else source.newPages();
+                if (source.protected + pages > room) {
+                    std.log.warn("event=page_budget_short asked={s} left_bytes={d} guaranteed_bytes={d}", .{ owner.name, room * page_bytes, (source.protected + pages) * page_bytes });
                     return error.PageBudgetShort;
                 }
                 self.* = .{ .memory = source.memory, .freed = try Reserved(u32).places(allocator, source.pageCount()), .name = owner.name, .source = source, .guaranteed = pages, .next = source.sharers };
                 source.sharers = self;
-                source.promised = promised;
                 source.protected += pages;
             }
 
@@ -106,7 +112,6 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 }
                 self.protect(0, 0);
                 source.protected -= self.guaranteed;
-                source.promised -= self.guaranteed;
                 var link = &source.sharers;
                 while (link.* != self) link = &link.*.?.next;
                 link.* = self.next;
@@ -127,9 +132,41 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 return (self.source orelse self).freed.len;
             }
 
+            /// Pages never taken that it may take new: of the pages of the process, those the
+            /// machine had left as it last looked.
+            fn newPages(self: *const Pool) usize {
+                return @min(self.limit, self.freed.len) -| self.next_unused;
+            }
+
+            /// Of the pages of the process, looks at what the machine has left once it took half of
+            /// what it last had new, or once none was left then, as the machine may have more now.
+            /// Whoever waits for room asks for it before looking at `freeCount`.
+            pub fn refresh(self: *Pool) void {
+                const source = self.source orelse self;
+                if (source.io != null and source.freed_count == 0 and (source.next_unused >= source.look_at or source.newPages() == 0)) _ = source.look();
+            }
+
+            /// The pages of the process read what the machine has left from here on.
+            pub fn follow(self: *Pool, io: std.Io) void {
+                self.io = io;
+                _ = self.look();
+            }
+
+            /// Reads the pages the machine has left, and answers them. It looks again once it took
+            /// half of them new, so it takes more than there is only if the rest of the machine took
+            /// more than it did in the time, and looks more often as they run short. Pages promised
+            /// to sharers and not held yet stay theirs, whatever the machine has.
+            fn look(self: *Pool) usize {
+                const left = machine.memoryLeft(self.io.?) orelse return self.newPages();
+                const pages: usize = @intCast(@min(left.bytes / page_bytes, self.freed.len - self.next_unused));
+                self.limit = self.next_unused + @max(pages, self.protected -| self.freed_count);
+                self.look_at = self.next_unused + @max(1, pages / 2);
+                return pages;
+            }
+
             /// Pages it may take: of a sharer, the free pages no other sharer is guaranteed or keeps.
             pub fn freeCount(self: *const Pool) usize {
-                const source = self.source orelse return self.freed_count + (self.freed.len - self.next_unused);
+                const source = self.source orelse return self.freed_count + self.newPages();
                 // What it was guaranteed and does not hold yet comes before what others keep.
                 const free = source.freeCount();
                 return @max(free -| (source.protected - self.protection()), @min(free, self.guaranteed -| self.held));
@@ -138,17 +175,16 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             /// The last given back, else the lowest never used.
             pub fn take(self: *Pool) error{MemoryExhausted}!u32 {
                 const source = self.source orelse self;
-                if (self.source != null) {
-                    source.onItsThread();
-                    if (self.freeCount() == 0) return self.tell();
-                }
+                if (self.source != null) source.onItsThread();
+                source.refresh();
+                if (self.source != null and self.freeCount() == 0) return self.tell();
                 assert(source.freed_count <= source.next_unused and source.next_unused <= source.freed.len);
                 const page: u32 = page: {
                     if (source.freed_count > 0) {
                         source.freed_count -= 1;
                         break :page source.freed[source.freed_count];
                     }
-                    if (source.next_unused == source.freed.len) return self.tell();
+                    if (source.newPages() == 0) return self.tell();
                     const page: u32 = @intCast(source.next_unused);
                     source.next_unused += 1;
                     // Never taken before: it holds poison from here on until a table writes it.

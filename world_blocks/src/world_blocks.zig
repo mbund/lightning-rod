@@ -974,6 +974,7 @@ pub const WorldBlocks = struct {
 
     /// Asks for the columns wanted, as many as there is room for whatever they hold.
     fn ask(self: *WorldBlocks) void {
+        self.pool.refresh();
         while (self.wanted_count > 0 and self.asked_count < self.asked.len) {
             if (self.pool.freeCount() < self.keptPages()) return self.tellFull();
             const distance = self.nearestWanted();

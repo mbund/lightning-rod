@@ -1,4 +1,4 @@
-//! What the machine lets the process use, read at startup through the Io.
+//! What the machine lets the process use, read through the Io.
 const std = @import("std");
 
 /// What bounds the memory left: the memory the kernel counts available, or the control group of
@@ -8,7 +8,7 @@ pub const Bound = enum { available, group };
 /// Memory the process may still take, and what bounds it.
 pub const Left = struct { bytes: u64, bound: Bound };
 
-/// Memory the process may still take as it starts: what the kernel counts available, or less if a
+/// Memory the process may still take: what the kernel counts available, or less if a
 /// control group of it, or one above, has less left under its limit. Memory the process already
 /// touched is not in it. Null if the kernel's count is not there to read.
 pub fn memoryLeft(io: std.Io) ?Left {
@@ -33,14 +33,6 @@ pub fn memoryLeft(io: std.Io) ?Left {
         if (path.len <= 1) return left;
         path = path[0 .. std.mem.lastIndexOfScalar(u8, path, '/') orelse return left];
     }
-}
-
-/// What the process holds in memory now: its resident pages, read through the Io. Null if they
-/// are not there to read.
-pub fn resident(io: std.Io) ?u64 {
-    var buffer: [64]u8 = undefined;
-    const statm = std.Io.Dir.cwd().readFile(io, "/proc/self/statm", &buffer) catch return null;
-    return residentBytes(statm, std.heap.pageSize());
 }
 
 /// The bytes /proc/meminfo counts available, from its text.
@@ -71,14 +63,6 @@ pub fn groupLeft(max: []const u8, current: []const u8) ?u64 {
     return limit -| used;
 }
 
-/// The resident bytes /proc/self/statm counts, its second field in pages.
-pub fn residentBytes(statm: []const u8, page_bytes: usize) ?u64 {
-    var fields = std.mem.tokenizeAny(u8, statm, " \n");
-    _ = fields.next() orelse return null;
-    const pages = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
-    return std.math.mul(u64, pages, page_bytes) catch null;
-}
-
 test "the memory available is read from meminfo, in kilobytes" {
     const meminfo = "MemTotal:       32562760 kB\nMemFree:          451220 kB\nMemAvailable:   26498880 kB\nBuffers:            4592 kB\n";
     try std.testing.expectEqual(@as(?u64, 26498880 * 1024), available(meminfo));
@@ -92,9 +76,4 @@ test "a group's limit leaves what it has not used, and no limit leaves nothing t
     try std.testing.expectEqual(@as(?u64, null), groupLeft("max\n", "4096\n"));
     try std.testing.expectEqualStrings("/user.slice/app.slice/x.scope", group("0::/user.slice/app.slice/x.scope\n").?);
     try std.testing.expectEqual(@as(?[]const u8, null), group("1:name=systemd:/\n"));
-}
-
-test "what the process holds is its resident pages" {
-    try std.testing.expectEqual(@as(?u64, 777 * 4096), residentBytes("58807 777 718 265 0 705 0\n", 4096));
-    try std.testing.expectEqual(@as(?u64, null), residentBytes("58807\n", 4096));
 }
