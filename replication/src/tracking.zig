@@ -197,6 +197,8 @@ pub const Tracking = struct {
         near_measured: u64 = 0,
         edge_walks: u64 = 0,
         tiles_made: u64 = 0,
+        /// Answers of players for columns of tiles just made.
+        tile_answers: u64 = 0,
     };
 
     deps: Dependencies,
@@ -210,6 +212,8 @@ pub const Tracking = struct {
     tracked: Kinds = .{},
     groups: [max_groups]Group = undefined,
     group_count: usize = 0,
+    /// The largest range among them.
+    widest: f64 = 0,
     /// Words of player bits in a row as kept: a power of two, so a slot's rows share a page.
     words: usize,
     /// Words of player bits in the sets handed out: as many as the players need.
@@ -521,6 +525,7 @@ pub const Tracking = struct {
             if (self.group_count == max_groups) return error.TooManyTrackers;
             self.groups[self.group_count] = .{ .range = range, .kinds = spec.kinds };
             self.group_count += 1;
+            self.widest = @max(self.widest, range);
             break :group @intCast(self.group_count - 1);
         };
         self.trackers[index] = .{ .kinds = spec.kinds, .range = range, .max_range = max_range, .group = group };
@@ -996,14 +1001,18 @@ pub const Tracking = struct {
         return @min(self.groups[group].range, reach);
     }
 
-    /// A player's answers for every column of a tile, from an anchor.
+    /// A player's answers for every column of a tile just made, from an anchor. It says no to
+    /// everyone until then, so a player far from all of it costs one look and writes nothing.
     fn answerTile(self: *Tracking, tile: u32, player: usize, x: f64, z: f64, reach: f64) void {
         const held = self.tiles.at(tile);
         const low_x: f64 = @floatFromInt(held.x * tile_side * 16);
         const low_z: f64 = @floatFromInt(held.z * tile_side * 16);
+        if (classify(x, z, @min(self.widest, reach), low_x, low_z, tile_side * 16) == .no) return;
         for (0..self.group_count) |group| {
             const group_reach = self.reachOf(group, reach);
             const whole = classify(x, z, group_reach, low_x, low_z, tile_side * 16);
+            if (whole == .no) continue;
+            self.stats.tile_answers += tile_columns;
             for (0..tile_columns) |column| {
                 const class = if (whole != .edge) whole else classify(x, z, group_reach, low_x + @as(f64, @floatFromInt(column % tile_side)) * 16, low_z + @as(f64, @floatFromInt(column / tile_side)) * 16, 16);
                 self.setClass(tile, column, group, player, class);
@@ -1285,9 +1294,7 @@ pub const Tracking = struct {
 
     /// The tiles a player's answers can be other than no in, around a point.
     fn tileSpan(self: *const Tracking, x: f64, z: f64, reach: f64) [2][2]i32 {
-        var widest: f64 = 0;
-        for (self.groups[0..self.group_count]) |group| widest = @max(widest, @min(group.range, reach));
-        const out = widest + slack + 1;
+        const out = @min(self.widest, reach) + slack + 1;
         return .{
             .{ @as(i32, @intFromFloat(@floor((x - out) / 16))) >> 3, @as(i32, @intFromFloat(@floor((x + out) / 16))) >> 3 },
             .{ @as(i32, @intFromFloat(@floor((z - out) / 16))) >> 3, @as(i32, @intFromFloat(@floor((z + out) / 16))) >> 3 },

@@ -301,3 +301,32 @@ test "with the terrain shown, who is tracked is who the plain per-player check l
     // Enough of both answers that each was asked.
     try std.testing.expect(tracked > 1000 and compared - tracked > 1000);
 }
+
+test "players landing far apart each cost as much as one alone, and track what is by them" {
+    var alone: u64 = undefined;
+    for ([_]usize{ 1, 64 }) |count| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fixture: Fixture = undefined;
+        try fixture.init(arena.allocator(), count, 1 << 20, 5, null);
+        // Eight tiles apart, out of every range, each with an entity by it.
+        for (fixture.records, 0..) |*player, index| {
+            player.position.x = @floatFromInt(index * 1024);
+            const id = index + 1;
+            _ = try fixture.entities.enter(id, 2);
+            try fixture.entities.places.insert(id, 0, .{ player.position.x + 20, 64, 0 }, .{ .kind = 2, .half_width = 0.25, .height = 0.5 });
+        }
+        try fixture.players.rebuildIndexes();
+        const tracking = fixture.tracking;
+        try tracking.tick();
+        fixture.deliver(&everyone);
+        try tracking.check();
+        for (0..count) |index| {
+            const known = tracking.known(fixture.entities.directory.slotOf(index + 1).?);
+            for (0..count) |player| try std.testing.expectEqual(player == index, known.contains(player));
+        }
+        if (count == 1) alone = tracking.stats.tile_answers;
+        try std.testing.expect(alone > 0 and tracking.stats.tiles_made == count);
+        try std.testing.expectEqual(count * alone, tracking.stats.tile_answers);
+    }
+}
