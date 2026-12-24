@@ -135,46 +135,45 @@ fn canonical(comptime count: usize, lengths: *const [count]u8) [count]Code {
     return result;
 }
 
-/// What canonical decoding needs: codes per length and symbols in code order.
-fn Decoding(comptime count: usize) type {
+/// Every symbol of a code by the next `bits` bits read, least significant first: the symbol in
+/// the low 9 bits, its length above.
+fn Decoding(comptime count: usize, comptime codes: *const [count]Code) type {
     return struct {
-        per_length: [16]u16,
-        symbols: [count]u16,
-
-        fn of(lengths: *const [count]u8) @This() {
-            var result: @This() = .{ .per_length = @splat(0), .symbols = undefined };
-            for (lengths) |length| result.per_length[length] += 1;
-            var offsets: [16]u16 = undefined;
-            offsets[1] = 0;
-            for (1..15) |length| offsets[length + 1] = offsets[length] + result.per_length[length];
-            for (lengths, 0..) |length, symbol| {
-                result.symbols[offsets[length]] = @intCast(symbol);
-                offsets[length] += 1;
+        const bits = longest: {
+            var longest: u6 = 0;
+            for (codes) |entry| longest = @max(longest, entry.bits);
+            break :longest longest;
+        };
+        const table = table: {
+            @setEvalBranchQuota(200_000);
+            var entries: [1 << bits]u16 = @splat(0);
+            for (codes, 0..) |entry, symbol| {
+                if (entry.bits == 0) continue;
+                var rest: usize = 0;
+                while (rest < 1 << (bits - entry.bits)) : (rest += 1) entries[entry.code | rest << entry.bits] = symbol | @as(u16, entry.bits) << 9;
             }
-            return result;
-        }
+            break :table entries;
+        };
 
-        fn decode(self: *const @This(), reader: *Reader) u16 {
-            var code: u32 = 0;
-            var first: u32 = 0;
-            var index: u32 = 0;
-            for (1..16) |length| {
-                code |= reader.bit();
-                const here = self.per_length[length];
-                if (code < first + here) return self.symbols[index + code - first];
-                index += here;
-                first = (first + here) << 1;
-                code <<= 1;
-            }
-            unreachable;
+        /// The symbol at the start of `word`, and its length.
+        inline fn decode(word: u64) struct { symbol: u16, bits: u6 } {
+            const entry = table[@as(usize, @truncate(word)) & ((1 << bits) - 1)];
+            assert(entry >> 9 != 0);
+            return .{ .symbol = entry & 511, .bits = @intCast(entry >> 9) };
         }
     };
 }
 
 const literal_codes = canonical(literal_symbols, &shared.literal);
 const distance_codes = canonical(distance_symbols, &shared.distance);
-const literal_decoding = Decoding(literal_symbols).of(&shared.literal);
-const distance_decoding = Decoding(distance_symbols).of(&shared.distance);
+const literal_decoding = Decoding(literal_symbols, &literal_codes);
+const distance_decoding = Decoding(distance_symbols, &distance_codes);
+
+comptime {
+    // A match, its length symbol, extra bits, distance symbol and extra bits, is read from one
+    // word: 57 bits are always there.
+    assert(literal_decoding.bits + 5 + distance_decoding.bits + 13 <= 57);
+}
 
 const length_base = [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
 const length_extra = [29]u6{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
@@ -249,16 +248,16 @@ const Reader = struct {
     bytes: []const u8,
     position: usize,
 
-    fn bit(self: *Reader) u1 {
-        const value: u1 = @truncate(self.bytes[self.position / 8] >> @intCast(self.position % 8));
-        self.position += 1;
-        return value;
-    }
-
-    fn take(self: *Reader, width: u6) u32 {
-        var value: u32 = 0;
-        for (0..width) |index| value |= @as(u32, self.bit()) << @intCast(index);
-        return value;
+    /// At least the next 57 bits, zero past the end of the bytes.
+    fn peek(self: *const Reader) u64 {
+        const at = self.position / 8;
+        var word: u64 = 0;
+        if (self.bytes.len - at >= 8) {
+            word = std.mem.readInt(u64, self.bytes[at..][0..8], .little);
+        } else for (self.bytes[at..], 0..) |byte, index| {
+            word |= @as(u64, byte) << @intCast(index * 8);
+        }
+        return word >> @intCast(self.position % 8);
     }
 };
 
@@ -821,41 +820,45 @@ pub const Stream = struct {
         if (total - start >= fixed_check_bits) return;
         // The partial byte joins the storage so the codes read back whole.
         self.storage[self.end] = self.bits;
-        const fixed = 16 + 3 + transcode(self.storage, start, null);
         const used = (total + 7) / 8;
-        const needed = (fixed + 7) / 8;
-        if (needed >= used or used + needed + 1 > self.storage.len) return;
         var writer: Writer = .{ .bytes = self.storage[used..] };
         writer.put(0b011, 3);
-        assert(transcode(self.storage, start, &writer) == fixed - 19);
+        if (!transcode(self.storage, start, &writer, used - 2)) return;
         std.mem.copyForwards(u8, self.storage[2..][0..writer.end], writer.bytes[0..writer.end]);
         self.end = 2 + writer.end;
         self.bits = @truncate(writer.accumulator);
         self.bit_count = @intCast(writer.count);
     }
 
-    /// Reads shared codes from `start` through the end code and returns what fixed codes for
-    /// the same symbols cost, writing them when given a writer.
-    fn transcode(bytes: []const u8, start: usize, writer: ?*Writer) usize {
+    /// Reads shared codes from `start` through the end code and writes fixed codes for the same
+    /// symbols while they take fewer than `room` bytes. Whether they all did.
+    fn transcode(bytes: []const u8, start: usize, writer: *Writer, room: usize) bool {
         var reader: Reader = .{ .bytes = bytes, .position = start };
-        var bits: usize = 0;
         while (true) {
-            const value = literal_decoding.decode(&reader);
-            const fixed = fixed_codes[value];
-            bits += fixed.bits;
-            if (writer) |output| output.code(fixed);
-            if (value == 256) return bits;
-            if (value < 256) continue;
-            const extra = length_extra[value - 257];
-            const length = reader.take(extra);
-            const slot = distance_decoding.decode(&reader);
-            const distance = reader.take(distance_extra[slot]);
-            bits += extra + 5 + distance_extra[slot];
-            if (writer) |output| {
-                output.put(length, extra);
-                output.put(@bitReverse(@as(u5, @intCast(slot))), 5);
-                output.put(distance, distance_extra[slot]);
+            // A symbol and its extra bits write at most six bytes.
+            if (writer.end >= room or writer.bytes.len - writer.end < 8) return false;
+            var word = reader.peek();
+            const literal = literal_decoding.decode(word);
+            word >>= literal.bits;
+            var read: usize = literal.bits;
+            writer.code(fixed_codes[literal.symbol]);
+            if (literal.symbol < 256) {
+                reader.position += read;
+                continue;
             }
+            if (literal.symbol == 256) return writer.end + @intFromBool(writer.count != 0) < room;
+            const extra = length_extra[literal.symbol - 257];
+            const length: u32 = @truncate(word & ((@as(u64, 1) << extra) - 1));
+            word >>= extra;
+            const distance = distance_decoding.decode(word);
+            word >>= distance.bits;
+            const distance_bits = distance_extra[distance.symbol];
+            const offset: u32 = @truncate(word & ((@as(u64, 1) << distance_bits) - 1));
+            read += extra + distance.bits + distance_bits;
+            reader.position += read;
+            writer.put(length, extra);
+            writer.put(@bitReverse(@as(u5, @intCast(distance.symbol))), 5);
+            writer.put(offset, distance_bits);
         }
     }
 
