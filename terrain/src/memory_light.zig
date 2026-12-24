@@ -177,6 +177,8 @@ pub const Handed = struct {
     key: Key,
     shape: Shape,
     stamp: u64,
+    /// Why it was handed, counted as frames are made of it.
+    reason: Reason,
     stale: bool = false,
     /// The frame kept is of other blocks, so one is made from this light.
     dirty: bool,
@@ -188,6 +190,17 @@ pub const Handed = struct {
     trails: bool = false,
     /// Asked for by a read that found no frame: it may take the room kept for asks.
     asked: bool = false,
+
+    pub const Reason = enum {
+        /// Its column leaves memory.
+        leaving,
+        /// The server stops.
+        stopping,
+        /// A read found no frame.
+        asked,
+        /// Its frame was behind, and edits near it went quiet.
+        quiet,
+    };
 };
 
 /// Whether a frame no read found comes from light in memory, or from its tile solved.
@@ -1524,7 +1537,7 @@ pub const MemoryLight = struct {
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         // Light it took back when it came is never left behind: it was taken with the column.
         assert(self.handover.find(key, false) == null);
-        _ = self.store(key, row, shape, .{ .dirty = dirty });
+        _ = self.store(key, row, shape, .{ .reason = .leaving, .dirty = dirty });
     }
 
     /// The shape of a column's light if it is the light of its blocks as they are: none of its own is
@@ -1540,10 +1553,10 @@ pub const MemoryLight = struct {
 
     /// Copies a row's light into the handover. Light whose frame an edit left stale takes the room of
     /// light handed only in case one beside it might. Under `mutex`. Answers whether there was room.
-    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false, asked: bool = false }) bool {
+    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { reason: Handed.Reason, dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false, asked: bool = false }) bool {
         var sections: Sections = .{};
         self.light.view(row, &sections);
-        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails, .asked = flags.asked };
+        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .reason = flags.reason, .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails, .asked = flags.asked };
         defer self.counters.evicted = self.handover.evicted;
         self.handover.put(entry, &sections, self.handoverPages(), flags.dirty) catch |full| {
             self.counters.unhanded += 1;
@@ -1608,7 +1621,7 @@ pub const MemoryLight = struct {
             };
             // Without room it waits for the light handed to be made into frames, and with none
             // handed its tile is solved when next needed.
-            if (!self.store(key, change.row, shape, .{ .dirty = true, .ready = true })) break;
+            if (!self.store(key, change.row, shape, .{ .reason = .stopping, .dirty = true, .ready = true })) break;
             self.clearStale(change.row);
         }
         const waits = handover.count != 0;
@@ -1727,7 +1740,7 @@ pub const MemoryLight = struct {
         // kept for asks, short only while asks hold it, which the terrain thread frees as it makes
         // their frames.
         const quiet = self.handable(key, row) != null;
-        if (!self.store(key, row, shape, .{ .dirty = true, .ready = true, .trails = true, .stale = !quiet, .asked = true })) return .asked;
+        if (!self.store(key, row, shape, .{ .reason = .asked, .dirty = true, .ready = true, .trails = true, .stale = !quiet, .asked = true })) return .asked;
         if (quiet) self.clearStale(row) else self.markStale(row);
         return .handed;
     }
@@ -1775,7 +1788,7 @@ pub const MemoryLight = struct {
             const column = self.domains.simulation.columnOf(@intCast(row));
             const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
             const shape = self.handable(key, @intCast(row)) orelse continue;
-            if (!self.store(key, @intCast(row), shape, .{ .dirty = true, .ready = true, .trails = true })) break;
+            if (!self.store(key, @intCast(row), shape, .{ .reason = .quiet, .dirty = true, .ready = true, .trails = true })) break;
             self.clearStale(@intCast(row));
             handed = true;
         }
@@ -2045,7 +2058,7 @@ fn testLight(bytes: *[capacity][section_bytes]u8, dense: usize, seed: u8) Sectio
 }
 
 fn testEntry(x: i32, stamp: u64, dirty: bool) Handed {
-    return .{ .key = .{ .world = 0, .x = x, .z = 0 }, .shape = test_shape, .stamp = stamp, .dirty = dirty };
+    return .{ .key = .{ .world = 0, .x = x, .z = 0 }, .shape = test_shape, .stamp = stamp, .reason = .quiet, .dirty = dirty };
 }
 
 fn expectHandedLight(handover: *Handover, x: i32, expected: *const Sections) !void {

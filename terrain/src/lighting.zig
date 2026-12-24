@@ -574,6 +574,8 @@ pub const Lighting = struct {
     handed_frames: metrics.Counter,
     /// Of them, those kept with their light trailing.
     trailing_frames: metrics.Counter,
+    /// Of them, those of each reason the light was handed for.
+    handed_by: std.EnumArray(memory_light.Handed.Reason, metrics.Counter),
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
@@ -601,6 +603,11 @@ pub const Lighting = struct {
             .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
             .handed_frames = try deps.metrics.counter(.{ .name = "lighting.handed.kept", .description = "Frames made from light handed from memory" }),
             .trailing_frames = try deps.metrics.counter(.{ .name = "lighting.handed.trailing", .description = "Frames made from light handed from memory that an edit near changed since, kept with their light trailing" }),
+            .handed_by = handed_by: {
+                var counters: std.EnumArray(memory_light.Handed.Reason, metrics.Counter) = undefined;
+                inline for (comptime std.enums.values(memory_light.Handed.Reason)) |reason| counters.set(reason, try deps.metrics.counter(.{ .name = "lighting.handed." ++ @tagName(reason), .description = "Frames made from light handed from memory, by why it was handed" }));
+                break :handed_by counters;
+            },
         };
         self.rules = rulesHash(registry, self.terrain_properties);
         self.tiles = try Workspace.init(allocator, client, registry);
@@ -1003,7 +1010,7 @@ pub const Lighting = struct {
                 if (released == .trailing) self.tile_workspace.markTrailing();
                 const kept = released != .stale and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
                 if (kept) {
-                    self.handed_frames.add(1);
+                    self.handedKept(handed.handed.reason);
                     if (released == .trailing) self.trailing_frames.add(1);
                     _ = self.tiles_kept.fetchAdd(1, .release);
                 }
@@ -1332,6 +1339,12 @@ pub const Lighting = struct {
         return true;
     }
 
+    /// A frame made from handed light was kept.
+    fn handedKept(self: *Lighting, reason: memory_light.Handed.Reason) void {
+        self.handed_frames.add(1);
+        self.handed_by.get(reason).add(1);
+    }
+
     /// The frame for handed light of a column whose own blocks are those its kept frame was made
     /// of, an edit beside having changed only its light: the kept frame's bytes before its light,
     /// with the revisions of now and the light handed. Nothing is copied or baked. Null if there is
@@ -1357,7 +1370,7 @@ pub const Lighting = struct {
         if (released == .trailing) self.tile_workspace.markTrailing();
         const kept = released != .stale and try self.deps.chunks.replaceLight(column, dependency.revisions, frame);
         if (kept) {
-            self.handed_frames.add(1);
+            self.handedKept(handed.reason);
             self.frames_spliced += 1;
             if (released == .trailing) self.trailing_frames.add(1);
             _ = self.tiles_kept.fetchAdd(1, .release);
