@@ -71,11 +71,12 @@ pub const ThreadedTerrain = struct {
 
     pub fn start(self: *ThreadedTerrain) !void {
         self.thread = try std.Thread.spawn(.{ .stack_size = stack_size }, execute, .{self});
-        self.thread.?.setName(self.io, "terrain") catch {};
         self.initialized.waitUncancelable(self.io);
     }
 
     fn execute(self: *ThreadedTerrain) void {
+        // Named from within: named from its spawner, it may be gone, and its id another's.
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("terrain"), 0, 0, 0);
         self.terrain.start();
         self.initialized.set(self.io);
         while (self.mode.load(.acquire) != .stopped) {

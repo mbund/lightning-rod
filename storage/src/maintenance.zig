@@ -37,7 +37,6 @@ pub const Maintenance = struct {
         if (previous != null) return error.MaintenanceAlreadyStarted;
         errdefer self.store.resources.background.store(null, .release);
         self.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{self});
-        self.thread.?.setName(self.store.io, "storage") catch {};
         self.notify();
     }
 
@@ -59,6 +58,8 @@ pub const Maintenance = struct {
     }
 
     fn run(self: *Maintenance) void {
+        // Named from within: named from its spawner, it may be gone, and its id another's.
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("storage"), 0, 0, 0);
         self.thread_id.store(std.Thread.getCurrentId(), .release);
         self.execute() catch |err| {
             self.failure = err;

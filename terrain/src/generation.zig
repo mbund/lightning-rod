@@ -12,6 +12,10 @@ pub const Generation = struct {
 
         fn run(self: *Worker) void {
             const pool = self.pool;
+            // Named from within: named from its spawner, it may be gone, and its id another's.
+            var name: [std.Thread.max_name_len + 1]u8 = @splat(0);
+            _ = std.fmt.bufPrint(name[0..std.Thread.max_name_len], "generation {d}", .{self - pool.workers.ptr}) catch {};
+            _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr(&name), 0, 0, 0);
             while (!pool.queue.stopping.load(.acquire)) {
                 self.ready.waitUncancelable(pool.io);
                 self.ready.reset();
@@ -57,8 +61,6 @@ pub const Generation = struct {
                 unreachable;
             } else {
                 worker.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Worker.run, .{worker});
-                var name: [std.Thread.max_name_len]u8 = undefined;
-                worker.thread.?.setName(self.io, std.fmt.bufPrint(&name, "generation {d}", .{worker - self.workers.ptr}) catch "generation") catch {};
             }
         }
     }

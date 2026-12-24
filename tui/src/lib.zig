@@ -21,11 +21,12 @@ pub const Terminal = struct {
     pub fn start(self: *Terminal) !void {
         if (self.config.enabled) {
             self.thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, execute, .{self});
-            self.thread.?.setName(self.io, "tui") catch {};
         }
     }
 
     fn execute(self: *Terminal) void {
+        // Named from within: named from its spawner, it may be gone, and its id another's.
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("tui"), 0, 0, 0);
         while (!self.stopped.isSet()) {
             self.render() catch return;
             self.stopped.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(self.config.interval_ms) } }) catch |err| switch (err) {
