@@ -1,21 +1,21 @@
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
-const test_world = @import("test_world.zig");
+const keeper_test_fixture = @import("keeper_test_fixture.zig");
 
 const testing = std.testing;
 const Keeper = records.Keeper;
 const DeterministicIo = storage.system.DeterministicIo;
 const SimulatedDisk = storage.system.SimulatedDisk;
-const keys = test_world.keys;
-const Model = test_world.Model;
-const World = test_world.World;
-const keyOf = test_world.keyOf;
-const valueOf = test_world.valueOf;
-const expectHolds = test_world.expectHolds;
-const copyFiles = test_world.copyFiles;
-const write = test_world.write;
-const writeFew = test_world.writeFew;
+const keys = keeper_test_fixture.keys;
+const Model = keeper_test_fixture.Model;
+const World = keeper_test_fixture.World;
+const keyOf = keeper_test_fixture.keyOf;
+const valueOf = keeper_test_fixture.valueOf;
+const expectHolds = keeper_test_fixture.expectHolds;
+const copyFiles = keeper_test_fixture.copyFiles;
+const write = keeper_test_fixture.write;
+const writeFew = keeper_test_fixture.writeFew;
 
 test "rows handed to the keeper are read back at once, and a copy of the files holds a whole commit" {
     for (0..3) |seed| {
