@@ -24,4 +24,18 @@ pub fn build(b: *std.Build) void {
         }), .filters = if (filter) |value| &.{value} else &.{} });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+    // The roll's cases, one per disk operation, dealt to binaries that run side by side.
+    const roll_shards = 4;
+    for (0..roll_shards) |shard| {
+        const options = b.addOptions();
+        options.addOption(u32, "shard", @intCast(shard));
+        options.addOption(u32, "shards", roll_shards);
+        const tests = b.addTest(.{ .name = b.fmt("roll_test_{d}", .{shard}), .root_module = b.createModule(.{
+            .root_source_file = b.path("src/roll_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "records", .module = module }, .{ .name = "storage", .module = storage.module("storage") }, .{ .name = "roll", .module = options.createModule() } },
+        }), .filters = if (filter) |value| &.{value} else &.{} });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }
