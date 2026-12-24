@@ -521,7 +521,6 @@ pub const Keeper = struct {
         }
         if (self.syncs.ring) |*ring| try ring.register_eventfd(self.wake_fd);
         self.thread = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, main, .{self});
-        self.thread.?.setName(self.io, "keeper") catch {};
     }
 
     /// The keeper with no thread, as a simulation runs it: the caller steps it, interleaved with
@@ -836,6 +835,8 @@ pub const Keeper = struct {
     // The keeper's work, on its thread or stepped.
 
     fn main(self: *Keeper) void {
+        // Named from within: named from its spawner, it may be gone, and its id another's.
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("keeper"), 0, 0, 0);
         self.thread_id.store(std.Thread.getCurrentId(), .release);
         defer self.thread_id.store(0, .release);
         self.execute() catch |err| {
