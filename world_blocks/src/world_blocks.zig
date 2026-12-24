@@ -19,6 +19,7 @@ const block_events = @import("block_events.zig");
 const domains_module = @import("domains").domains;
 const Worlds = @import("worlds").Worlds;
 const BlockProperties = @import("block_properties").BlockProperties;
+const world_light = @import("lighting").world_light;
 
 const assert = std.debug.assert;
 const Domains = domains_module.Domains;
@@ -125,8 +126,10 @@ pub const WorldBlocks = struct {
     pub const Configuration = struct {
         /// Memory blocks in memory live in, an owner's budget. The light of them lives in it too, in
         /// what the blocks leave. With none left columns wait for some, and where nothing ticks then
-        /// is where they wait.
-        memory: usize = 256 * 1024 * 1024,
+        /// is where they wait, which is told. Null for what every column the simulation has rows for
+        /// takes at its widest (`formatMemory`), or what the machine has left if less: only what
+        /// columns use is ever touched. A test passes its own, so runs are alike on any machine.
+        memory: ?usize = null,
         /// Columns on their way from the terrain thread at once, each with room for its widest sections.
         loads: usize = 64,
         /// Updates one change may set off, as vanilla bounds them. More are not run.
@@ -145,12 +148,22 @@ pub const WorldBlocks = struct {
         digests: *lightning_rod.Digests,
         /// Columns come from the terrain thread when they come: each tick records which it took.
         inputs: *lightning_rod.Inputs,
+        /// What the server reserved before, which a pool sized by the machine leaves it.
+        memory: ?*lightning_rod.Memory = null,
     };
 
     const sections_max = loader_module.sections_max;
     const biome_cells = chunks.encoding.biome_cells;
     /// Pages a column may take at the most: its sections at their widest, and a page each begun.
     const column_pages = sections_max * @sizeOf(chunks.section_tables.Packed.Space) / Pages.page_bytes + 8;
+    /// Pages the light of a column takes at its densest, as the light in memory keeps it here: both
+    /// layers of every section and of the one past each end.
+    pub const light_column_pages = std.math.divCeil(usize, 2 * world_light.sections_max * world_light.section_bytes, Pages.page_bytes) catch unreachable;
+    /// Columns whose light reads ask of the light in memory at once, a delivery batch.
+    pub const light_asks = 32;
+    /// Pages the light in memory holds from the start for every column read asks for, at its
+    /// densest.
+    pub const light_kept_pages = std.math.divCeil(usize, light_asks * 2 * world_light.sections_max * world_light.section_bytes, Pages.page_bytes) catch unreachable;
 
     const Row = struct {
         state: enum { absent, waiting, loading, there } = .absent,
@@ -178,11 +191,17 @@ pub const WorldBlocks = struct {
     nearest: Nearest = .{},
     asked: []Asked,
     asked_count: usize = 0,
-    /// Rows to ask for, oldest first, those that went since among them.
-    wanted: []u32,
-    wanted_head: usize = 0,
+    /// Rows to ask for, a list for each distance from whoever wants them, oldest first in each: the
+    /// nearest are asked for first, so each player's nearest columns come before anyone's further
+    /// ones, those that went since among them.
+    wanted_next: []u32,
+    wanted_first: []u32,
+    wanted_last: []u32,
     wanted_count: usize = 0,
     wanted_listed: std.DynamicBitSetUnmanaged,
+    /// Whether columns wanted wait for room in the pool, and how many times they began to.
+    full: bool = false,
+    full_count: u64 = 0,
     /// What ticks changed, in pages of `pool`: as many as its memory holds.
     changes: Changes,
     /// Where the list ended as the last two ticks began: what is before both has been read.
@@ -233,6 +252,8 @@ pub const WorldBlocks = struct {
     };
 
     const no_biomes = std.math.maxInt(u32);
+    /// The end of a list of rows wanted.
+    const none = std.math.maxInt(u32);
     const followers_max = 8;
     const batch_max = 4096;
     const write_max = 4096;
@@ -240,14 +261,17 @@ pub const WorldBlocks = struct {
     const Removal = struct { world: u32, position: chunks.Position, state: u16 };
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
-        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
-        const self = try allocator.create(WorldBlocks);
         const capacity = deps.domains.simulation.capacity();
+        // Rows are read as far as two beyond the furthest a player simulates.
+        const distances: usize = @intCast(deps.domains.simulation.maximum_radius + 3);
+        const memory = configuration.memory orelse derivedMemory(deps, capacity, configuration.loads);
+        if (memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
+        const self = try allocator.create(WorldBlocks);
         var blocks: usize = 0;
         for (configuration.blocks_of) |block| blocks = @max(blocks, block + 1);
         self.* = .{
             .deps = deps,
-            .pool = try .init(allocator, configuration.memory),
+            .pool = try .init(allocator, memory),
             .sections = undefined,
             .biome_refs = try .init(allocator, capacity * sections_max),
             .biomes = undefined,
@@ -256,7 +280,9 @@ pub const WorldBlocks = struct {
             .loader = try .init(allocator, deps.chunks, configuration.loads),
             .asked = try allocator.alloc(Asked, configuration.loads),
             .client = try deps.chunks.simulation(1),
-            .wanted = try allocator.alloc(u32, capacity),
+            .wanted_next = try allocator.alloc(u32, capacity),
+            .wanted_first = try allocator.alloc(u32, distances),
+            .wanted_last = try allocator.alloc(u32, distances),
             .wanted_listed = try .initEmpty(allocator, capacity),
             .changes = undefined,
             .blocks_of = configuration.blocks_of,
@@ -278,6 +304,8 @@ pub const WorldBlocks = struct {
         self.events = try .init(allocator, &self.pool);
         self.put_back = try .init(allocator, &self.pool);
         @memset(self.rows, .{});
+        @memset(self.wanted_first, none);
+        @memset(self.wanted_last, none);
         deps.domains.waitForBlocks();
         try deps.digests.register(.init(WorldBlocks, self, id, digest));
         // A tick takes at most every column on its way.
@@ -752,12 +780,8 @@ pub const WorldBlocks = struct {
             const count = world.dimension.sectionCount();
             if (count == 0 or count > sections_max) return error.WorldTooTall;
             self.rows[change.row] = .{ .state = .waiting, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .distance = change.distance };
+            self.want(change.row);
         }
-        // Of what is wanted from now on, the nearest to whoever wants it first.
-        const furthest: usize = @intCast(simulation.maximum_radius + 2);
-        if (simulation.started(.readable).len > 0) for (0..furthest + 1) |distance| for (simulation.started(.readable)) |change| {
-            if (change.distance == distance and self.rows[change.row].state == .waiting) self.want(change.row);
-        };
         try self.arrive();
         self.ask();
     }
@@ -785,8 +809,28 @@ pub const WorldBlocks = struct {
     fn want(self: *WorldBlocks, row: u32) void {
         if (self.wanted_listed.isSet(row)) return;
         self.wanted_listed.set(row);
-        self.wanted[(self.wanted_head + self.wanted_count) % self.wanted.len] = row;
+        const distance = self.rows[row].distance;
+        assert(distance < self.wanted_first.len);
+        self.wanted_next[row] = none;
+        if (self.wanted_last[distance] == none) self.wanted_first[distance] = row else self.wanted_next[self.wanted_last[distance]] = row;
+        self.wanted_last[distance] = row;
         self.wanted_count += 1;
+    }
+
+    /// The distance of the nearest rows wanted.
+    fn nearestWanted(self: *const WorldBlocks) usize {
+        assert(self.wanted_count > 0);
+        for (self.wanted_first, 0..) |first, distance| if (first != none) return distance;
+        unreachable;
+    }
+
+    /// The first row wanted at a distance, off its list.
+    fn unwant(self: *WorldBlocks, distance: usize) void {
+        const row = self.wanted_first[distance];
+        self.wanted_first[distance] = self.wanted_next[row];
+        if (self.wanted_first[distance] == none) self.wanted_last[distance] = none;
+        self.wanted_listed.unset(row);
+        self.wanted_count -= 1;
     }
 
     /// Takes the columns that arrived, and records which. A replayed tick takes those its record
@@ -855,6 +899,24 @@ pub const WorldBlocks = struct {
         try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
     }
 
+    /// What every column the simulation has rows for takes at the most: its sections at their
+    /// widest and its light at its densest, beside what the blocks keep to ask for columns and what
+    /// the light in memory keeps for reads. Changes a tick makes come from what is left.
+    pub fn formatMemory(rows: usize, loads: usize) usize {
+        return (rows * (column_pages + light_column_pages) + (loads + 1) * column_pages + light_kept_pages) * Pages.page_bytes;
+    }
+
+    /// `formatMemory`, or less if the machine has less left beside what the server reserved.
+    fn derivedMemory(deps: Dependencies, rows: usize, loads: usize) usize {
+        const format = formatMemory(rows, loads);
+        const reserved = if (deps.memory) |memory| memory.reserved() else 0;
+        const usable = system.machine.usableMemory(deps.chunks.io);
+        const machine: usize = if (usable) |bytes| @intCast(@min(bytes -| reserved, std.math.maxInt(usize))) else format;
+        const chosen = std.mem.alignBackward(usize, @min(format, machine), Pages.page_bytes);
+        std.log.info("event=world_blocks_memory bytes={d} format_bytes={d} usable_bytes={?d} reserved_bytes={d} rows={d}", .{ chosen, format, usable, reserved, rows });
+        return chosen;
+    }
+
     /// The fewest pages a pool holding this many still has free to ask for a column with none on its
     /// way, the column at its widest. For whoever sizes the pool. Nothing is held back for what a
     /// tick sets: the tick that finds the pool empty fails with `MemoryExhausted`, is not committed,
@@ -870,11 +932,23 @@ pub const WorldBlocks = struct {
         return (self.asked_count + 1) * column_pages;
     }
 
+    /// Columns wanted wait for room in the pool: told once as they begin to, and again once
+    /// they wait no more and begin again. Whoever reads the log learns what bound it was.
+    fn tellFull(self: *WorldBlocks) void {
+        if (self.full) return;
+        self.full = true;
+        self.full_count += 1;
+        var players: usize = 0;
+        for (self.deps.domains.simulation.sources) |source| players += @intFromBool(source != null);
+        std.log.warn("event=world_blocks_full bytes={d} waiting_columns={d} simulated_columns={d} players={d}", .{ self.pool.memory.len, self.wanted_count, self.deps.domains.simulation.count(), players });
+    }
+
     /// Asks for the columns wanted, as many as there is room for whatever they hold.
     fn ask(self: *WorldBlocks) void {
         while (self.wanted_count > 0 and self.asked_count < self.asked.len) {
-            if (self.pool.freeCount() < self.keptPages()) return;
-            const row = self.wanted[self.wanted_head];
+            if (self.pool.freeCount() < self.keptPages()) return self.tellFull();
+            const distance = self.nearestWanted();
+            const row = self.wanted_first[distance];
             const held = &self.rows[row];
             if (held.state == .waiting) {
                 const column = self.deps.domains.simulation.columnOf(row);
@@ -884,10 +958,9 @@ pub const WorldBlocks = struct {
                 self.asked_count += 1;
                 held.state = .loading;
             }
-            self.wanted_listed.unset(row);
-            self.wanted_head = (self.wanted_head + 1) % self.wanted.len;
-            self.wanted_count -= 1;
+            self.unwant(distance);
         }
+        self.full = false;
     }
 
     /// Blocks changed in the store, not by way of memory: where none is, and in what sets them directly.

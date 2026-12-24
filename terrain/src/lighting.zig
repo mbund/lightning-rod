@@ -479,8 +479,6 @@ pub const Lighting = struct {
     /// Light is kept in memory for the blocks the tick has there. Without them nothing is.
     pub const Dependencies = struct { metrics: *metrics.Registry, blocks: *BlockProperties, chunks: *chunks.Chunks, worlds: *worlds.Worlds, world_blocks: ?*WorldBlocks = null };
     pub const delivery_batch_max = storage.batch_size;
-    /// Pages of the blocks' pool the light handed for reads keeps from the start: for whoever sizes it.
-    pub const handover_pages = memory_light.asks_pages;
 
     /// Hears what happened to stored light. Called on the simulation thread.
     pub const Sink = struct {

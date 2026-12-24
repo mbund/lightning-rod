@@ -325,7 +325,7 @@ pub const Server = struct {
         // ask for the next column and those the light handed for reads keeps.
         const page_bytes = @import("chunks").section_tables.Pages.page_bytes;
         const row_pages = std.math.divCeil(usize, maximum * 441 * (7_578 + 2_560), page_bytes) catch unreachable;
-        const block_memory = (vanilla.WorldBlocks.poolPages(row_pages) + @import("terrain").lighting.Lighting.handover_pages) * page_bytes;
+        const block_memory = (vanilla.WorldBlocks.poolPages(row_pages) + vanilla.WorldBlocks.light_kept_pages) * page_bytes;
         const plugins = lightning_rod.plugin.compose(.{
             lightning_rod.plugin.replace(vanilla.plugins(), .{
                 lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),

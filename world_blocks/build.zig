@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("block_properties", b.dependency("block_properties", .{ .target = target, .optimize = optimize }).module("block_properties"));
     module.addImport("worlds", b.dependency("worlds", .{ .target = target, .optimize = optimize }).module("worlds"));
     module.addImport("lightning_rod", b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod"));
+    module.addImport("lighting", b.dependency("lighting", .{ .target = target, .optimize = optimize }).module("lighting"));
 
     // Standalone development selects every supported release, as a server does by default.
     // Consumers supply their own selection.
@@ -21,7 +22,6 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Run matching tests");
     const tests = b.addTest(.{ .root_module = module, .filters = if (filter) |value| &.{value} else &.{} });
     tests.root_module.addImport("players", players);
-    tests.root_module.addImport("lighting", b.dependency("lighting", .{ .target = target, .optimize = optimize }).module("lighting"));
     tests.root_module.addImport("records", b.dependency("records", .{ .target = target, .optimize = optimize }).module("records"));
     tests.root_module.addImport("storage", b.dependency("storage", .{ .target = target, .optimize = optimize }).module("storage"));
     tests.root_module.addImport("metrics", b.dependency("metrics", .{ .target = target, .optimize = optimize }).module("metrics"));

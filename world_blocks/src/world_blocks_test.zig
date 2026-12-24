@@ -26,6 +26,9 @@ const blocks_of = blocks: {
 /// What a world is made of before anyone edits it: some sections of one state, some of many, some
 /// with biomes.
 pub const Source = struct {
+    /// Every section of every state it may hold, a different one in each cell: the widest there is.
+    widest: bool = false,
+
     pub fn stateAt(section: chunks.Section, cell: usize) u16 {
         const seed = std.hash.Wyhash.hash(@as(u32, @bitCast(section.y)) ^ section.world, std.mem.asBytes(&[2]i32{ section.x, section.z }));
         return switch (seed % 5) {
@@ -42,7 +45,7 @@ pub const Source = struct {
         return @intCast(@mod(section.x *% 3 +% section.y, 50) + @as(i32, @intCast(cell % 4)));
     }
 
-    fn read(_: *Source, _: std.Io, batch: chunks.Source.Batch) void {
+    fn read(self: *Source, _: std.Io, batch: chunks.Source.Batch) void {
         for (batch.requests) |*request| {
             var at: usize = 0;
             if (biomeAt(request.section, 0) != null) {
@@ -51,7 +54,7 @@ pub const Source = struct {
                 at = 129;
             }
             request.output[at] = 1;
-            for (0..4096) |cell| std.mem.writeInt(u16, request.output[at + 1 + cell * 2 ..][0..2], stateAt(request.section, cell), .little);
+            for (0..4096) |cell| std.mem.writeInt(u16, request.output[at + 1 + cell * 2 ..][0..2], if (self.widest) @intCast(cell) else stateAt(request.section, cell), .little);
             request.result = at + 8193;
         }
     }
@@ -71,7 +74,7 @@ pub const Fixture = struct {
     digests: lightning_rod.Digests = .{},
     inputs: lightning_rod.Inputs = .{},
 
-    pub fn init(self: *Fixture, io: std.Io, path: []const u8, memory: usize) !void {
+    pub fn init(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
         self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
@@ -83,8 +86,9 @@ pub const Fixture = struct {
         });
         self.terrain.setSource(chunks.Source.init(&self.source, Source.read));
         self.reader = try self.terrain.simulation(1);
-        const worlds = try Worlds.allocate(allocator, .{ .maximum = 2 });
+        const worlds = try Worlds.allocate(allocator, .{ .maximum = 3 });
         for ([_][]const u8{ "test:a", "test:b" }) |name| _ = try worlds.create(.{ .name = name, .dimension = .{ .name = "test:dimension", .minimum_section = -1, .section_count = 3 } });
+        _ = try worlds.create(.{ .name = "test:tall", .dimension = .{ .name = "test:tall", .minimum_section = -4, .section_count = 32 } });
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
@@ -303,6 +307,9 @@ test "with no memory left columns wait, and come once others go" {
     try fixture.init(io, "full", 29 * 64 * 1024);
     defer fixture.deinit();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    // The other comes a tick later, behind every column the first wants.
+    try fixture.step();
+    try fixture.terrainTurn();
     fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
     for (0..900) |_| {
         try fixture.step();
@@ -316,6 +323,19 @@ test "with no memory left columns wait, and come once others go" {
         else => {},
     };
     try testing.expect(there > 0 and waiting > 0);
+    // Each player's nearest come before anyone's further ones: none there is further from its
+    // player than any waiting is from theirs, though one player came a tick before the other.
+    var there_furthest: u16 = 0;
+    var waiting_nearest: u16 = std.math.maxInt(u16);
+    for (fixture.blocks.rows) |row| switch (row.state) {
+        .there => there_furthest = @max(there_furthest, row.distance),
+        .waiting => waiting_nearest = @min(waiting_nearest, row.distance),
+        else => {},
+    };
+    try testing.expect(there_furthest <= waiting_nearest);
+    // They wait for room, told once as they began to.
+    try testing.expect(fixture.blocks.full);
+    try testing.expectEqual(@as(u64, 1), fixture.blocks.full_count);
     try testing.expect(fixture.blocks.pool.freeCount() > 0);
     // Edits still find room.
     for (0..200) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 48), .y = @intCast(at % 20), .z = @intCast(at % 31) }, @intCast(at));
@@ -327,6 +347,8 @@ test "with no memory left columns wait, and come once others go" {
         try fixture.terrainTurn();
     }
     for (fixture.blocks.rows) |row| try testing.expect(row.state == .absent or row.state == .there);
+    // Nothing waits for room now, which the next wait is told anew for.
+    try testing.expect(!fixture.blocks.full);
     try testing.expect(fixture.domains.ticks(.{ .world = 1, .x = 0, .z = 0 }));
     // Nothing is held back for what a tick sets: with every page taken, a set that needs one fails
     // with the bound's name, which ends the tick that made it uncommitted.
@@ -405,4 +427,30 @@ fn expectData(fixture: *Fixture, positions: []const chunks.Position, expected: [
     for (expected, values[0..positions.len]) |want, got| {
         if (want) |text| try testing.expectEqualStrings(text, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
     }
+}
+
+test "every column the simulation has rows for fits the pool the format sizes, each at its widest" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var fixture: Fixture = undefined;
+    // Sized by the rows of both players and the forced column, as a server sizes it.
+    try fixture.init(io, "widest", null);
+    defer fixture.deinit();
+    try testing.expect(fixture.blocks.pool.memory.len >= WorldBlocks.formatMemory(fixture.domains.simulation.capacity(), 64));
+    // Every cell of every section of the tallest world a different state, so each section packs
+    // as wide as one can.
+    fixture.source.widest = true;
+    fixture.domains.simulation.move(0, .{ .world = 2, .x = 0, .z = 0, .radius = 1 });
+    fixture.domains.simulation.move(1, .{ .world = 2, .x = 40, .z = 0, .radius = 1 });
+    for (0..2000) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+        if (fixture.blocks.wanted_count == 0 and fixture.blocks.asked_count == 0) break;
+    }
+    var there: usize = 0;
+    for (fixture.blocks.rows[0..fixture.domains.simulation.capacity()]) |row| there += @intFromBool(row.state == .there);
+    try testing.expectEqual(fixture.domains.simulation.count(), there);
+    try testing.expectEqual(@as(u64, 0), fixture.blocks.full_count);
+    try testing.expect(fixture.blocks.pool.freeCount() >= fixture.blocks.keptPages());
 }

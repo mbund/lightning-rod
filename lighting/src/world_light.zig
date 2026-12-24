@@ -52,6 +52,8 @@ pub const WorldLight = struct {
     refs: []Ref,
     /// By row, how many world sections the column has, and 0 while it has no light.
     counts: []u8,
+    /// Rows with light: those whose columns tick.
+    lit: usize = 0,
     skylight: std.DynamicBitSetUnmanaged,
     patcher: patch.Patcher,
     spares: [spares_max]*[section_bytes]u8 = undefined,
@@ -102,6 +104,7 @@ pub const WorldLight = struct {
             };
         };
         self.counts[row] = count;
+        self.lit += 1;
         self.skylight.setValue(row, skylight);
     }
 
@@ -110,6 +113,7 @@ pub const WorldLight = struct {
         if (!self.isLit(row)) return;
         self.clear(row);
         self.counts[row] = 0;
+        self.lit -= 1;
     }
 
     fn clear(self: *WorldLight, row: u32) void {

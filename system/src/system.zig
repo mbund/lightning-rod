@@ -24,6 +24,8 @@ pub const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 pub const DiskFaults = @import("disk_faults.zig").DiskFaults;
 /// The id of the boot the machine is in, read through the Io.
 pub const boot = @import("boot.zig");
+/// What the machine lets the process use, read through the Io.
+pub const machine = @import("machine.zig");
 /// Seeded models of a subject against a reference, run from seeds or fuzzer bytes.
 pub const model = @import("model.zig");
 
@@ -42,6 +44,7 @@ test {
     _ = @import("simulated_disk_test.zig");
     _ = @import("disk_faults.zig");
     _ = @import("boot.zig");
+    _ = @import("machine.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
     _ = @import("reserved.zig");

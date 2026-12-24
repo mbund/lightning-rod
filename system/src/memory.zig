@@ -72,6 +72,13 @@ pub const Memory = struct {
         return .{ .ptr = owner, .vtable = &Adapter.vtable };
     }
 
+    /// What owners have reserved so far, for one sizing itself by what the machine has left.
+    pub fn reserved(self: *Memory) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.reserved_bytes;
+    }
+
     pub fn seal(self: *Memory) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

@@ -37,6 +37,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const worlds = @import("worlds");
 const lighting = @import("lighting");
+const metrics = @import("metrics");
 const world_light = lighting.world_light;
 const lighting_module = @import("lighting.zig");
 const Domains = @import("domains").domains.Domains;
@@ -105,14 +106,19 @@ pub const Shape = struct {
 /// Columns on their way at once, each with room for its light at its densest.
 pub const in_flight = 16;
 const capacity = 2 * sections_max;
-/// Pages the light of one column takes at its densest, in the pool its dense sections are kept in.
-pub const column_pages = (capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
-/// Columns whose frame reads ask for at once.
-const asks = lighting_module.Lighting.delivery_batch_max;
+/// Pages the light of one column takes at its densest, in the pool its dense sections are kept in,
+/// as the blocks size the pool by.
+pub const column_pages = WorldBlocks.light_column_pages;
+/// Columns whose frame reads ask for at once: a delivery batch.
+const asks = WorldBlocks.light_asks;
 /// Pages the handover holds from the start for the light of every column asked for at its densest,
 /// which the blocks never take: an ask is handed in the tick it is answered, however full the pool.
-/// For whoever sizes the pool.
-pub const asks_pages = (asks * capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
+const asks_pages = WorldBlocks.light_kept_pages;
+comptime {
+    assert(column_pages == (capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes));
+    assert(asks == lighting_module.Lighting.delivery_batch_max);
+    assert(asks_pages == (asks * capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes));
+}
 /// Edits of one column patched together.
 const patch_edits = 1024;
 
@@ -257,7 +263,7 @@ const Handover = struct {
             .entries = try system.Reserved(Handed).places(allocator, slot_count),
             .light = try system.Reserved(HandedLight).places(allocator, slot_count),
             .pool = pool,
-            .free = try allocator.alloc(u32, pool.pageCount()),
+            .free = try system.Reserved(u32).places(allocator, pool.pageCount()),
             .held = try system.Reserved(u32).places(allocator, pool.pageCount()),
             .kept = kept,
         };
@@ -428,6 +434,9 @@ const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, l
 /// beside it might, let go for light whose frame one did.
 pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0, taken_back: u64 = 0 };
 
+/// Columns that should tick, those that do, and the ticks since they last were alike.
+const Ticking = struct { simulated: metrics.Gauge, ticking: metrics.Gauge, short: metrics.Gauge, short_ticks: u64 = 0, told: bool = false };
+
 /// Columns across the window a relight is solved in on the tick: the columns it lights and one
 /// beyond them on each side, whose blocks reach them.
 const window_columns = lighting.section_views.window_columns;
@@ -484,6 +493,7 @@ pub const MemoryLight = struct {
     unsent_count: usize = 0,
     unsent_listed: std.DynamicBitSetUnmanaged,
     counters: Counters = .{},
+    ticking: Ticking,
     /// Guards what passes between the threads, and the idle flag.
     mutex: std.Io.Mutex = .init,
     ops: [in_flight]Op = undefined,
@@ -571,6 +581,11 @@ pub const MemoryLight = struct {
             .inputs = blocks.deps.inputs,
             .named = try allocator.alloc(Named, rows + in_flight),
             .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius), asks),
+            .ticking = .{
+                .simulated = try owner.deps.metrics.gauge(.{ .name = "simulation.columns", .description = "Columns the simulation reads, each to have its blocks and light in memory" }),
+                .ticking = try owner.deps.metrics.gauge(.{ .name = "simulation.columns.ticking", .description = "Columns the simulation reads that have their blocks and light in memory" }),
+                .short = try owner.deps.metrics.gauge(.{ .name = "simulation.columns.short_ticks", .description = "Ticks since every column the simulation reads had its blocks and light in memory" }),
+            },
         };
         @memset(self.unsent, .{});
         @memset(self.pending_counts, 0);
@@ -751,6 +766,26 @@ pub const MemoryLight = struct {
         const answered = self.answerRequests() or remade;
         // What was handed is made into frames on the terrain thread, and what was not into tiles.
         if (self.readyHanded() or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+        self.countTicking();
+    }
+
+    /// Columns that should tick against those that do, from counts kept as rows come, go and are
+    /// lit. Columns short with nothing on its way to them wait for room, which is told once.
+    fn countTicking(self: *MemoryLight) void {
+        const simulated = self.domains.simulation.count();
+        const ticking = self.light.lit;
+        assert(ticking <= simulated);
+        self.ticking.simulated.set(simulated);
+        self.ticking.ticking.set(ticking);
+        if (ticking == simulated) {
+            self.ticking.short_ticks = 0;
+            self.ticking.told = false;
+        } else self.ticking.short_ticks += 1;
+        self.ticking.short.set(self.ticking.short_ticks);
+        const coming = self.blocks.asked_count != 0 or self.asked_count != 0 or self.op_count != 0 or self.working_count != 0;
+        if (ticking == simulated or coming or self.ticking.told) return;
+        self.ticking.told = true;
+        std.log.warn("event=columns_not_ticking simulated={d} ticking={d} short_ticks={d} blocks_waiting={d} light_waiting={d} pool_free_pages={d}", .{ simulated, ticking, self.ticking.short_ticks, self.blocks.wanted_count, self.wanted_count, self.blocks.pool.freeCount() });
     }
 
     /// A column back before its frame was made takes the light it went with, if nothing near it

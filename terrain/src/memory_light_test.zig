@@ -413,6 +413,10 @@ test "the light of columns many players' edits left frames stale goes to frames 
     // Apart, each in its own columns.
     for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 0);
     try fixture.settle();
+    // Every column the simulation reads ticks, its blocks and light here, as the pool has room.
+    try testing.expectEqual(players * 49, fixture.domains.simulation.count());
+    try testing.expectEqual(fixture.domains.simulation.count(), fixture.memory().light.lit);
+    try testing.expectEqual(@as(u64, 0), fixture.memory().ticking.short_ticks);
     // A section first written changes what the frames beside it read: each is written once
     // before, as a world's sections are.
     for (0..players) |slot| {
