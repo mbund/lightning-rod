@@ -509,7 +509,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             return false;
         }
         if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
-        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, memory.asked_count });
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, blocks.arrivals.lights });
         return false;
     }
     // A tile at a time, the columns of each read from one solve: the first column of a tile met
@@ -546,10 +546,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
 /// Work terrain could do that it left as it went quiet: a column asked for, or light. A pass that
 /// did any of it made progress, so none is left once a pass made none.
 fn idleBesideWork(server: *Server) ?[]const u8 {
-    if (server.terrain.chunks.column_loader) |loader| if (loader.due()) return "blocks asked for";
-    const memory = server.terrain.streaming.deps.lighting.memory.?;
-    if (memory.readable() != 0 or memory.working_count != 0) return "light asked for";
-    return null;
+    return if (server.simulation.get(vanilla.WorldBlocks).arrivals.due()) "columns asked for" else null;
 }
 
 /// Whether anything the columns wait on is on its way as terrain went quiet. The rule: something is
@@ -572,7 +569,7 @@ fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Hand
     const lighting = server.terrain.streaming.deps.lighting;
     const memory = lighting.memory.?;
     if (server.simulation.get(vanilla.WorldBlocks).coming()) return true;
-    if (memory.results.count != 0 or lighting.held != null) return true;
+    if (server.simulation.get(vanilla.WorldBlocks).arrivals.arrived() or lighting.held != null) return true;
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     for (memory.requests[0..memory.request_count]) |request| if (request.answer != .asked) return true;
     for (unanswered) |entry| if (entry.since == tick) return true;

@@ -87,6 +87,7 @@ pub fn bringIn(loaded: *WorldBlocks, world: u32, x: i32) !void {
         if (domains.ticks(.{ .world = world, .x = x, .z = 0 })) return;
         _ = try terrain.generation.processBatch(terrain.io);
         try terrain.poll();
+        _ = loaded.arrivals.poll();
     }
     return error.TestColumnsNeverCame;
 }

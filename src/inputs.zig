@@ -16,9 +16,9 @@ const assert = std.debug.assert;
 
 pub const Inputs = struct {
     pub const Kind = enum(u8) {
-        /// A column taken from the loader: its column and its blocks' digest.
+        /// A column's blocks taken: its column and their digest.
         blocks,
-        /// A column's light loaded: its column and the light's digest.
+        /// A column's light taken, with its blocks or after: its column and the light's digest.
         light,
         /// A random tick topology answer taken: its column, 1 for one that was unavailable, and the
         /// answer's digest.

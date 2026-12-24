@@ -20,8 +20,6 @@ pub const classification = @import("classification.zig");
 pub const topology = @import("topology.zig");
 pub const layer = @import("layer.zig");
 pub const occupancy = @import("occupancy.zig");
-pub const loader = @import("loader.zig");
-pub const Loader = loader.Loader;
 
 const Cache = records.CacheFor(Backend);
 const Backend = struct {
@@ -464,8 +462,6 @@ pub const Chunks = struct {
 
     /// Topologies the simulation thread reads summaries of, answered in `poll`.
     topologies: ?*topology.Topology = null,
-    /// Columns the tick asked for, answered in `poll`.
-    column_loader: ?*Loader = null,
     generation: *Generation,
     observers: []Observer,
     ready_observers: []*Bell,
@@ -1812,7 +1808,6 @@ pub const Chunks = struct {
         try collected;
         var progressed = try self.cache.backend.store.merge();
         progressed = try self.answerTopologies() or progressed;
-        if (self.column_loader) |queue| progressed = queue.poll() or progressed;
         if (progressed) self.ready().set(self.io);
         return progressed;
     }

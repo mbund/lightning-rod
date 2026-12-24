@@ -1391,7 +1391,7 @@ pub const Lighting = struct {
     /// Frames of the tile a column is in were kept.
     fn tellKept(self: *Lighting, world: u32, x: i32, z: i32) void {
         _ = self.tiles_kept.fetchAdd(1, .release);
-        if (self.memory) |memory| memory.framed(world, x, z);
+        if (self.deps.world_blocks) |blocks| blocks.arrivals.framed(world, x - @mod(x, tile), z - @mod(z, tile), tile);
     }
 
     /// Simulation thread. Skylight is raw propagation light. Time and weather belong to the caller.
@@ -1465,15 +1465,9 @@ pub const Lighting = struct {
         return if (self.memory) |memory| memory.handedOut() else true;
     }
 
-    /// Terrain thread. Takes the light the tick asked for, for the next step to read. Whether there
-    /// was any.
-    pub fn takeMemory(self: *Lighting) bool {
-        return if (self.memory) |memory| memory.take() else false;
-    }
-
-    /// Terrain thread. Reads the light taken. Answers whether it did any.
-    pub fn readMemory(self: *Lighting) !bool {
-        return if (self.memory) |memory| try memory.read() else false;
+    /// Terrain thread. Reads the columns the tick asked for, and their light. Whether there was any.
+    pub fn readColumns(self: *Lighting) bool {
+        return if (self.deps.world_blocks) |blocks| blocks.arrivals.poll() else false;
     }
 
     /// Terrain thread. A read found no frame kept for this column. Whether its frame comes from light
@@ -1521,12 +1515,14 @@ pub const Lighting = struct {
     /// for its light, the nearest first, by its first column. Those prepared since are read again.
     pub fn waitingTile(self: *Lighting) !?chunks.Light.Column {
         const memory = self.memory orelse return null;
+        const arrivals = memory.blocks.arrivals;
         var last: ?chunks.Light.Column = null;
-        var at: usize = 0;
-        while (memory.unframedAt(at)) |key| {
-            at += 1;
-            const dimension = (self.deps.worlds.get(key.world) orelse continue).dimension;
-            const origin: chunks.Light.Column = .{ .world = key.world, .x = key.x - @mod(key.x, tile), .z = key.z - @mod(key.z, tile) };
+        var after: ?u32 = null;
+        while (arrivals.unframedAfter(after)) |waiting| {
+            const column = waiting.column;
+            after = waiting.row;
+            const dimension = (self.deps.worlds.get(column.world) orelse continue).dimension;
+            const origin: chunks.Light.Column = .{ .world = column.world, .x = column.x - @mod(column.x, tile), .z = column.z - @mod(column.z, tile) };
             if (last != null and std.meta.eql(last.?, origin)) continue;
             last = origin;
             // Its frame comes from light handed for it.
@@ -1535,9 +1531,9 @@ pub const Lighting = struct {
             if (try self.windowGenerating(origin.world, origin.x, origin.z)) continue;
             if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
             // Prepared since. Its columns leave the list, which is walked again.
-            memory.framed(origin.world, origin.x, origin.z);
+            arrivals.framed(origin.world, origin.x, origin.z, tile);
             last = null;
-            at = 0;
+            after = null;
         }
         return null;
     }

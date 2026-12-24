@@ -116,6 +116,7 @@ pub const Fixture = struct {
     pub fn terrainTurn(self: *Fixture) !void {
         _ = try self.terrain.generation.processBatch(self.store.io);
         try self.terrain.poll();
+        _ = self.blocks.arrivals.poll();
     }
 };
 
@@ -307,9 +308,10 @@ test "with no memory left columns wait, and come once others go" {
     defer deterministic.deinit();
     const io = deterministic.io();
     var fixture: Fixture = undefined;
-    // Less than both players' columns take, as each is asked for with room for the widest.
+    // Less than both players' columns take, each section as wide as one can be.
     try fixture.init(io, "full", 29 * 64 * 1024);
     defer fixture.deinit();
+    fixture.source.widest = true;
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     // The other comes a tick later, behind every column the first wants.
     try fixture.step();
@@ -329,11 +331,11 @@ test "with no memory left columns wait, and come once others go" {
     try testing.expect(there > 0 and waiting > 0);
     // Each player's nearest come before anyone's further ones: none there is further from its
     // player than any waiting is from theirs, though one player came a tick before the other.
-    var there_furthest: u16 = 0;
-    var waiting_nearest: u16 = std.math.maxInt(u16);
-    for (fixture.blocks.rows) |row| switch (row.state) {
-        .there => there_furthest = @max(there_furthest, row.distance),
-        .waiting => waiting_nearest = @min(waiting_nearest, row.distance),
+    var there_furthest: u32 = 0;
+    var waiting_nearest: u32 = std.math.maxInt(u32);
+    for (fixture.blocks.rows, fixture.blocks.arrivals.asked) |row, asked| switch (row.state) {
+        .there => there_furthest = @max(there_furthest, asked.want.distance),
+        .waiting => waiting_nearest = @min(waiting_nearest, asked.want.distance),
         else => {},
     };
     try testing.expect(there_furthest <= waiting_nearest);
@@ -565,10 +567,88 @@ test "all the land wanted comes in one tick once it was read, more columns than 
         while (ticks == 0 or fixture.blocks.waiting > 0) : (ticks += 1) {
             if (round == 1) try testing.expect(ticks < 2);
             try fixture.step();
-            while (try fixture.terrain.generation.processBatch(io) != 0 or try fixture.terrain.pass()) {}
+            while (try fixture.terrain.generation.processBatch(io) != 0 or try fixture.terrain.pass() or fixture.blocks.arrivals.poll()) {}
         }
         try testing.expect(simulation.count() > (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads);
         for (0..2) |slot| simulation.move(slot, null);
         try fixture.step();
+    }
+}
+
+test "a column read before an edit never puts older blocks back, and one read after has the edit" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const position: chunks.Position = .{ .x = 3, .y = 5, .z = 7 };
+    const column: @import("domains").domains.Column = .{ .world = 0, .x = 0, .z = 0 };
+    for ([_]bool{ true, false }) |read_first| {
+        var fixture: Fixture = undefined;
+        try fixture.init(io, if (read_first) "read" else "edited", 8 * 1024 * 1024);
+        defer fixture.deinit();
+        // Made and stored first, so it is there to read at once as it is wanted again.
+        fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+        for (0..64) |_| {
+            try fixture.step();
+            try fixture.terrainTurn();
+        }
+        fixture.domains.simulation.move(0, null);
+        try fixture.step();
+        fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+        try fixture.step();
+        const row = fixture.domains.simulation.find(column);
+        if (read_first) try testing.expect(fixture.blocks.arrivals.poll());
+        try fixture.blocks.set(0, &.{.{ .position = position, .state = 9 }}, .quiet);
+        // The tick's hand-over: what is read from here on has the edit.
+        try fixture.blocks.write();
+        if (!read_first) try testing.expect(fixture.blocks.arrivals.poll());
+        try fixture.step();
+        try testing.expectEqual(!read_first, fixture.blocks.thereRow(row));
+        if (read_first) {
+            // Every other column that was read is taken. This one is read again.
+            try testing.expectEqual(@as(usize, 1), fixture.blocks.waiting);
+            try testing.expect(fixture.blocks.arrivals.poll());
+            try fixture.step();
+        }
+        try testing.expectEqual(@as(?u16, 9), fixture.blocks.get(0, position));
+    }
+}
+
+test "blocks are as they were last set as columns leave with edits and come back, read before and after them" {
+    for (0..12) |seed| {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var fixture: Fixture = undefined;
+        try fixture.init(io, "back", 8 * 1024 * 1024);
+        defer fixture.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var edited: Edited = .empty;
+        const allocator = fixture.arena.allocator();
+        var refused: usize = 0;
+        var came: usize = 0;
+        for (0..400) |_| {
+            if (random.uintLessThan(u8, 3) == 0) fixture.domains.simulation.move(0, if (random.boolean()) null else .{ .world = 0, .x = random.intRangeAtMost(i32, -1, 1), .z = 0, .radius = 1 });
+            const waited = fixture.blocks.arrivals.batch.count;
+            try fixture.step();
+            came += fixture.blocks.came_count;
+            refused += waited - @min(waited, fixture.blocks.came_count);
+            // Terrain runs before the tick's edits, between them, after them, or not at all.
+            for (0..random.uintLessThan(usize, 5)) |_| {
+                if (random.boolean()) try fixture.terrainTurn();
+                const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -40, 40), .y = random.intRangeAtMost(i32, -16, 31), .z = random.intRangeAtMost(i32, -20, 20) };
+                const state = random.uintLessThan(u16, 3000);
+                try fixture.blocks.set(0, &.{.{ .position = position, .state = state }}, .quiet);
+                try edited.put(allocator, .{ .world = 0, .x = position.x, .y = position.y, .z = position.z }, state);
+                if (random.boolean()) try fixture.blocks.write();
+            }
+            if (random.boolean()) try fixture.terrainTurn();
+            var each = edited.iterator();
+            while (each.next()) |entry| {
+                const held = fixture.blocks.get(0, .{ .x = entry.key_ptr.x, .y = entry.key_ptr.y, .z = entry.key_ptr.z }) orelse continue;
+                try testing.expectEqual(entry.value_ptr.*, held);
+            }
+        }
+        try testing.expect(came > 100 and refused > 0);
     }
 }

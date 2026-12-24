@@ -122,6 +122,7 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
         try loaded.tick();
         _ = try terrain.generation.processBatch(io);
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     for (0..3) |x| for (0..3) |z| try std.testing.expect(domains.ticks(.{ .world = world, .x = @as(i32, @intCast(x)) - 1, .z = @as(i32, @intCast(z)) - 1 }));
@@ -132,6 +133,7 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
         domains.tick();
         try loaded.tick();
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     // Nine columns of 2048 tickable cells, three picks of 4096 cells a tick.
@@ -238,6 +240,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
         try loaded.tick();
         _ = try terrain.generation.processBatch(io);
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     for (0..3) |x| for (0..3) |z| try std.testing.expect(domains.ticks(.{ .world = world, .x = @as(i32, @intCast(x)) - 1, .z = @as(i32, @intCast(z)) - 1 }));
@@ -245,6 +248,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
         domains.tick();
         try loaded.tick();
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     // No cell has a marker above it, so nothing acts in a world full of tickable cells.
@@ -258,6 +262,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
         domains.tick();
         try loaded.tick();
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     // Eight cells at 255 picks of 4096 a tick for about 400 ticks.
@@ -351,6 +356,7 @@ test "every column the store holds is counted once in the background, its record
         // Each pass, as a terrain pass where nothing else had work.
         for (0..8) |_| {
             try terrain.poll();
+            _ = loaded.arrivals.poll();
             _ = try terrain.countSaved();
         }
     }
@@ -471,6 +477,7 @@ test "counts kept up by the rows edits reach equal counting every section again"
         try loaded.tick();
         _ = try terrain.generation.processBatch(io);
         try terrain.poll();
+        _ = loaded.arrivals.poll();
         try random.tick();
     }
     var prng: std.Random.DefaultPrng = .init(0x726f7773);

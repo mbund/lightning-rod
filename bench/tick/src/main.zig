@@ -928,8 +928,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 _ = try server.terrain.step(.chunks);
             }
             for ([_]Terrain.Step{ .copy, .solve, .publish }) |step| _ = try server.terrain.step(step);
-            const lighting = server.terrain.streaming.deps.lighting;
-            if (lighting.takeMemory()) _ = try lighting.readMemory();
+            _ = try server.terrain.step(.columns);
             try advance(simulation, service, handles[0..count], payloads[passes % 2], .idle, &packets, &recipients, &tick_time);
         }
     }

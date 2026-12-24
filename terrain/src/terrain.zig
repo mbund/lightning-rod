@@ -18,11 +18,11 @@ pub const Terrain = struct {
 
     /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
     /// the tick: blocks generated, the chunk store's own work, the producer's steps, the send that
-    /// reads what they made, block changes, then the light the tick asked for taken and read. Last,
+    /// reads what they made, block changes, then the columns the tick asked for read, and light. Last,
     /// saved columns counted in the background, only in a pass where nothing else had work, so the
     /// count never stands before a send. The part takes one at a time, but for the blocks generated,
     /// which are the workers'. A test may take them all, and run the tick between any two.
-    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, take_light, read_light, count };
+    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, columns, light, count };
 
     pub fn start(self: *Terrain) void {
         self.chunks.attach();
@@ -58,8 +58,8 @@ pub const Terrain = struct {
             .publish => try self.streaming.produce(.publish),
             .send => try self.streaming.send(self.io),
             .blocks => try self.blocks.poll(self.io),
-            .take_light => self.streaming.deps.lighting.takeMemory(),
-            .read_light => try self.streaming.pollLight(),
+            .columns => self.streaming.deps.lighting.readColumns(),
+            .light => try self.streaming.pollLight(),
             .count => try self.chunks.countSaved(),
         };
     }

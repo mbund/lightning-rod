@@ -66,6 +66,8 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             io: ?std.Io = null,
             limit: usize = std.math.maxInt(usize),
             look_at: usize = std.math.maxInt(usize),
+            /// Pages it holds for work that can wait, which whoever cannot takes back.
+            spare: ?*Stock = null,
 
             threadlocal var thread_marker: u8 = 0;
 
@@ -178,9 +180,20 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
             /// The last given back, else the lowest never used.
             pub fn take(self: *Pool) error{MemoryExhausted}!u32 {
+                if (self.freeCount() == 0) self.reclaim();
                 const blank = try self.takeBlank();
                 if (blank.unused) @memset(self.bytes(blank.page), poison);
                 return blank.page;
+            }
+
+            /// Takes a page back from what holds some for work that can wait, its own or another's.
+            fn reclaim(self: *Pool) void {
+                if (self.source == null) {
+                    if (self.spare) |stock| _ = stock.lose(self);
+                    return;
+                }
+                var sharer = self.source.?.sharers;
+                while (sharer) |each| : (sharer = each.next) if (each.spare) |stock| if (stock.lose(each)) return;
             }
 
             /// A page for another thread to write, which poisons one never taken before, so the
@@ -443,10 +456,23 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             memory: []align(page_bytes) u8,
             pages: []Blank,
             count: usize = 0,
+            /// Held by whoever takes pages of it and by the pool's thread as it changes it.
+            mutex: *std.Io.Mutex,
+            io: std.Io,
 
             /// Holds at most `room` pages.
-            pub fn init(allocator: std.mem.Allocator, pool: *const Pool, room: usize) !Stock {
-                return .{ .memory = pool.memory, .pages = try Reserved(Blank).places(allocator, room) };
+            pub fn init(allocator: std.mem.Allocator, pool: *const Pool, room: usize, mutex: *std.Io.Mutex, io: std.Io) !Stock {
+                return .{ .memory = pool.memory, .pages = try Reserved(Blank).places(allocator, room), .mutex = mutex, .io = io };
+            }
+
+            /// The pool's thread. Gives a page back, if it holds any.
+            fn lose(self: *Stock, pool: *Pool) bool {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.count == 0) return false;
+                self.count -= 1;
+                pool.giveBlank(self.pages[self.count]);
+                return true;
             }
 
             /// The pool's thread. Holds `count` pages from now on, or as many as the pool has.
@@ -694,6 +720,27 @@ test "sharers of one pool each keep what they are guaranteed whatever the others
     try std.testing.expectEqual(@as(usize, 9), fourth.freeCount());
 }
 
+test "a take that finds no page free has one another thread was to fill, its own or another sharer's" {
+    const Small = Pages(4096);
+    const allocator = std.testing.allocator;
+    var shared: Small.Pool = try .init(allocator, 8 * Small.page_bytes);
+    defer shared.deinit(allocator);
+    var pools: [2]Small.Pool = undefined;
+    for (&pools) |*pool| try pool.begin(allocator, .{ .name = "sharer", .fixed = null, .shared = &shared, .guaranteed = 0 });
+    defer for (&pools) |*pool| pool.deinit(allocator);
+    var mutex: std.Io.Mutex = .init;
+    var stock: Small.Stock = try .init(allocator, &pools[0], 8, &mutex, std.testing.io);
+    defer Reserved(Small.Blank).release(allocator, stock.pages);
+    pools[0].spare = &stock;
+    stock.refill(&pools[0], 8);
+    try std.testing.expectEqual(@as(usize, 0), shared.freeCount());
+    for (0..8) |at| {
+        _ = try pools[at % 2].take();
+        try std.testing.expectEqual(7 - at, stock.count);
+    }
+    try std.testing.expectError(error.MemoryExhausted, pools[1].take());
+}
+
 test "values written away from the pool's thread are taken over with their pages, less than a page copied, and those nobody holds go" {
     const Small = Pages(4096);
     const allocator = std.testing.allocator;
@@ -701,7 +748,8 @@ test "values written away from the pool's thread are taken over with their pages
     defer pool.deinit(allocator);
     const Value = [128]u64;
     const per_page = Small.Array(Value).per_page;
-    var stock: Small.Stock = try .init(allocator, &pool, 32);
+    var mutex: std.Io.Mutex = .init;
+    var stock: Small.Stock = try .init(allocator, &pool, 32, &mutex, std.testing.io);
     defer Reserved(Small.Blank).release(allocator, stock.pages);
     var filled: Small.Filled(Value) = try .init(allocator, 32);
     defer Reserved(u32).release(allocator, filled.pages);

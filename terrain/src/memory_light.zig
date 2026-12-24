@@ -1,10 +1,8 @@
 //! The light of the columns the tick has in memory, brought in with them, patched once a tick from
 //! the list of changes, and told of to whoever sends light to clients. The tick owns it and reads
-//! nothing for it. The terrain thread reads light from the frames kept for the same blocks and hands
-//! it over. A column with no frame waits for its tile to be prepared, which comes before any view's.
-//! Light is of blocks: none is loaded for a column before its blocks are here, and light never
-//! takes the pages the blocks keep to bring in their next column, so with little memory columns
-//! wait, and never for light that holds the room their blocks need.
+//! nothing for it. A column comes with the light of the frame kept for its blocks. One with no frame
+//! comes without, and waits for its tile to be prepared, which comes before any view's, or for the
+//! tick to solve it. Light is of blocks: none is loaded for a column before its blocks are here.
 //!
 //! What an edit reaches that has no light yet is not patched: the columns around it are solved
 //! again on the tick from the blocks in memory, with every edit waiting near them taken in, so no
@@ -43,11 +41,11 @@ const lighting_module = @import("lighting.zig");
 const Domains = @import("domains").domains.Domains;
 const none = @import("domains").domains.none;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const arrivals_module = @import("world_blocks").arrivals;
 const Cursor = @import("world_blocks").Cursor;
 const Pages = chunks.section_tables.Pages;
 const system = @import("lightning_rod").system;
 const Bell = system.loop.Bell;
-const Inputs = @import("lightning_rod").Inputs;
 
 const assert = std.debug.assert;
 const Lighting = lighting_module.Lighting;
@@ -105,8 +103,6 @@ pub const Shape = struct {
 };
 
 const capacity = 2 * sections_max;
-/// Columns whose frames one read asks for.
-const read_batch = chunks.Light.frame_batch_max;
 /// Pages the light of one column takes at its densest, in the pool its dense sections are kept in,
 /// as the blocks size the pool by.
 pub const column_pages = WorldBlocks.light_column_pages;
@@ -122,32 +118,6 @@ comptime {
 }
 /// Edits of one column patched together.
 const patch_edits = 1024;
-
-/// Light asked for of a column here, by its row. One asked for again takes the place of the one
-/// before, whose answer is then for nobody. None with stamp 0.
-const Ask = struct { stamp: u64 = 0, key: Key = undefined, shape: Shape = undefined, distance: u16 = 0 };
-
-const Op = struct { row: u32, ask: Ask };
-
-const Result = struct {
-    op: Op,
-    /// Ticks ended before the frame was found to be of its blocks: what they changed is in it.
-    ended: u64,
-    light: world_light.Read = .{},
-    /// The tick's: whether it takes it.
-    kept: bool = false,
-};
-
-/// The light that came since the tick last took it, its dense sections in pages the tick takes over.
-const Results = struct {
-    entries: []Result,
-    count: usize = 0,
-    sections: world_light.Filled,
-
-    fn init(allocator: std.mem.Allocator, rows: usize, pages: usize) !Results {
-        return .{ .entries = try system.Reserved(Result).places(allocator, rows), .sections = try .init(allocator, pages) };
-    }
-};
 
 const Settled = enum { done, spent, waits };
 
@@ -470,17 +440,13 @@ const Handover = struct {
     }
 };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
-/// Light a replayed tick loads, as its record names it: 0 from the terrain thread, 1 taken back, 2
-/// a world without light kept.
-const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, loaded: bool = false };
-
 /// `relit` counts relights asked of frames, `solved` relights solved on the tick, and `wide`,
 /// `unheld` and `roomless` relights sent to frames because the area outgrew the window, blocks of
 /// its window were not in memory, or there was no room for its light. `unhanded` counts light not
 /// handed for want of room, and of it `slots_full` and `memory_full` light whose frame an edit left
 /// stale, by the bound it found no room under. `evicted` counts light handed only in case an edit
 /// beside it might, let go for light whose frame one did.
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0, taken_back: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0 };
 
 /// Columns that should tick, those that do, and the ticks since they last were alike.
 const Ticking = struct { simulated: metrics.Gauge, ticking: metrics.Gauge, short: metrics.Gauge, short_ticks: u64 = 0, told: bool = false };
@@ -512,10 +478,8 @@ pub const MemoryLight = struct {
     cells: [patch_edits]lighting.patch.Edit = undefined,
     /// Cells one tick of patches may visit. What is left waits for the next, as light lags in vanilla.
     patch_steps: u64,
-    /// The tick each row last had edits heard in.
+    /// By row, the hand-over that has the last edit of its light heard.
     edited: []u64,
-    /// Ticks ended, all they changed written.
-    ended: std.atomic.Value(u64) = .init(0),
     /// Rows whose light is solved again, kept meanwhile as it was: light lags an edit, as vanilla's
     /// does, and never reads dark.
     relighting: std.DynamicBitSetUnmanaged,
@@ -541,32 +505,7 @@ pub const MemoryLight = struct {
     ticking: Ticking,
     /// Guards what passes between the threads, and the idle flag.
     mutex: std.Io.Mutex = .init,
-    /// Light asked for by row, written on the tick, and how many rows ask.
-    asked: []Ask,
-    asked_count: usize = 0,
-    /// Rows whose frames are to be read, in the order asked: that their blocks came in, nearest
-    /// first, those of every player among each other. A row is in it once.
-    queue: []u32,
-    queue_head: usize = 0,
-    queue_count: usize = 0,
-    queued: std.DynamicBitSetUnmanaged,
-    /// Columns no kept frame lit, for their tiles to be solved, the nearest first and then the first
-    /// asked for. They hold no room and no place in the queue, and come back once their tile is kept.
-    unframed: []Op,
-    unframed_count: usize = 0,
-    /// Pages for the light the terrain thread reads, under `mutex`.
-    stock: Pages.Stock,
-    /// Whether light is on its way or has pages to be, as the last tick ended.
-    coming: bool = false,
-    results: *Results,
-    taken: *Results,
     idle: bool = true,
-    /// The terrain thread's: the light taken to read, and the writes begun as it was taken. Its
-    /// count is under `mutex`, as it is work on its way.
-    working: [read_batch]Op = undefined,
-    working_count: usize = 0,
-    working_written: u64 = 0,
-    frames: chunks.Light.Workspace,
     scratch: *[capacity][section_bytes]u8,
     /// Rows whose kept frame is behind: an edit near changed blocks since their light was read from
     /// it, light was solved or taken back here since, or light handed for it went stale before its
@@ -593,10 +532,6 @@ pub const MemoryLight = struct {
     /// them at the most. Under `mutex`.
     light_requests: [lighting_module.Lighting.delivery_batch_max]LightRequest = undefined,
     light_request_count: usize = 0,
-    /// What reaches the tick from the terrain thread is recorded, or replayed from a record.
-    inputs: *Inputs,
-    named: []Named,
-    named_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, owner: *Lighting, blocks: *WorldBlocks, patch_cells: usize, patch_steps: u64) !*MemoryLight {
         assert(patch_steps != 0);
@@ -616,10 +551,6 @@ pub const MemoryLight = struct {
             .pending_steps = try allocator.alloc(u64, rows),
             .patch_steps = patch_steps,
             .edited = try allocator.alloc(u64, rows),
-            .asked = try allocator.alloc(Ask, rows),
-            .queue = try allocator.alloc(u32, rows),
-            .queued = try .initEmpty(allocator, rows),
-            .unframed = try allocator.alloc(Op, rows),
             .relighting = try .initEmpty(allocator, rows),
             .relights = try allocator.alloc(Key, rows),
             .solver = try lighting.Engine.init(allocator, .{ .x = window_side, .y = (window_sections + 2) * 16, .z = window_side }, owner.deps.blocks.light),
@@ -628,17 +559,10 @@ pub const MemoryLight = struct {
             .unsent = try allocator.alloc(Unsent, rows),
             .unsent_rows = try allocator.alloc(u32, rows),
             .unsent_listed = try .initEmpty(allocator, rows),
-            .results = try allocator.create(Results),
-            .taken = try allocator.create(Results),
-            // As much light as the pages the blocks may bring in a tick hold, so blocks never outrun it.
-            .stock = try .init(allocator, &blocks.pool, @min(rows * column_pages, blocks.loader.stock.pages.len)),
-            .frames = try .init(allocator),
             .scratch = &(try system.Reserved([capacity][section_bytes]u8).places(allocator, 1))[0],
             .frame_stale = try .initEmpty(allocator, rows),
             .stirred = try .initEmpty(allocator, rows),
             .leaving = try allocator.alloc(Key, rows),
-            .inputs = blocks.deps.inputs,
-            .named = try allocator.alloc(Named, 2 * rows),
             .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius), asks),
             .ticking = .{
                 .simulated = try owner.deps.metrics.gauge(.{ .name = "simulation.columns", .description = "Columns the simulation reads, each to have its blocks and light in memory" }),
@@ -650,16 +574,13 @@ pub const MemoryLight = struct {
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
         @memset(self.edited, 0);
-        @memset(self.asked, .{});
-        for ([_]*Results{ self.results, self.taken }) |results| results.* = try .init(allocator, rows, self.stock.pages.len);
         // A column ticks once its light is here, as vanilla's are lit before they tick: dark light
         // read meanwhile would spawn monsters by day and stop crops.
         // Edits are heard before the store has them, so light handed for a frame is known stale before
         // the terrain thread can read the blocks it is stale for.
-        assert(blocks.storing_hook == null);
-        blocks.storing_hook = .{ .context = self, .began = began, .changes = beforeChanges, .direct = beforeDirect };
-        // A tick loads at most every column starting and every answer on its way.
-        blocks.deps.inputs.reserve(2 * rows);
+        assert(blocks.light == null);
+        blocks.light = .{ .context = self, .fits = fits, .came = came, .waits = answerWaiting, .changes = beforeChanges, .direct = beforeDirect };
+        try blocks.arrivals.lightWith(allocator, &owner.rules);
         domains.waitForLight();
         return self;
     }
@@ -729,31 +650,6 @@ pub const MemoryLight = struct {
         return .of(dimension);
     }
 
-    /// Takes the light that came as the tick begins, after its blocks: it is of the blocks the tick
-    /// begins with, as all light here is, so the tick's edits are patched over it with the rest and
-    /// never put it off. A replayed tick loads the light its record names, waiting for what the
-    /// terrain thread has not brought yet.
-    fn began(context: *anyopaque) void {
-        const self: *MemoryLight = @ptrCast(@alignCast(context));
-        if (self.inputs.replaying()) {
-            self.named_count = 0;
-            while (self.inputs.take(.light)) |named| {
-                self.named[self.named_count] = .{ .key = .{ .world = named.world, .x = named.x, .z = named.z }, .sequence = named.sequence, .version = named.version };
-                self.named_count += 1;
-            }
-        }
-        self.takeResults();
-        if (!self.unread()) return;
-        const since = self.inputs.waitStart();
-        while (self.unread()) {
-            _ = self.supply();
-            _ = self.answerRequests();
-            self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
-            self.inputs.wait(since) catch |err| std.debug.panic("a replayed tick's light never came: {t}", .{err});
-            self.takeResults();
-        }
-    }
-
     /// As a tick ends: light comes in and goes with its columns, and the tick's edits are patched.
     pub fn finishTick(self: *MemoryLight) void {
         assert(self.home == null);
@@ -791,27 +687,17 @@ pub const MemoryLight = struct {
             self.light.unload(change.row);
             self.relighting.unset(change.row);
             self.dropPending(change.row);
-            self.drop(change.row);
         }
         // Edits that reached the store not by way of memory are listed as written already, so writing
         // heard of none of them: they are taken now, after the columns that went handed their light,
         // which those near them leave stale.
         self.gather();
-        // A world without light kept is never lit here, so its columns do not wait for it.
-        for (self.domains.simulation.started(.readable)) |change| if (self.shapeOf(change.column.world) == null) {
-            self.came(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z }, change.row, 2, 0);
-        };
-        // Light is of blocks: it is asked for as they come, the nearest first as they do. A column
-        // back before its frame was made takes the light it went with.
-        for (self.blocks.came[0..self.blocks.came_count]) |row| {
-            if (!self.domains.simulation.reachedRow(row, .readable) or !self.blocks.thereRow(row) or self.light.isLit(row)) continue;
-            const column = self.domains.simulation.columnOf(row);
-            if (!self.takeBack(.{ .world = column.world, .x = column.x, .z = column.z }, row)) self.want(row);
+        for (self.domains.simulation.started(.readable)) |change| {
+            const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            // A world without light kept is never lit here, so its columns do not wait for it.
+            if (self.shapeOf(key.world) == null) self.domains.lightCame(change.row);
+            self.returned(key);
         }
-        if (self.inputs.replaying()) for (self.named[0..self.named_count]) |named| {
-            if (!named.loaded) std.debug.panic("a replayed tick's light never came: column {d},{d}", .{ named.key.x, named.key.z });
-            self.domains.lightCame(named.row);
-        };
         self.settle();
         // Light asked whole goes after this tick's patches, so no older patch follows it.
         self.answerLight();
@@ -821,9 +707,11 @@ pub const MemoryLight = struct {
         const answered = self.answerRequests() or remade;
         // What was handed is made into frames on the terrain thread, and what was not into tiles.
         const handed = self.readyHanded();
-        // All the tick changed is written: light read from here on is of it.
-        _ = self.ended.fetchAdd(1, .release);
-        if (self.supply() or handed or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+        const arrivals = self.blocks.arrivals;
+        // Light solved again is asked for as the tick's patches are done.
+        if (arrivals.lights != 0) self.blocks.ask();
+        self.idle = arrivals.columns + arrivals.lights == 0 and self.pending.len == 0 and self.unsent_count == 0 and self.relight_count == 0;
+        if (handed or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
         self.countTicking();
     }
 
@@ -840,86 +728,21 @@ pub const MemoryLight = struct {
             self.ticking.told = false;
         } else self.ticking.short_ticks += 1;
         self.ticking.short.set(self.ticking.short_ticks);
-        const coming = self.blocks.coming() or self.coming;
+        const coming = self.blocks.coming() or self.blocks.lightComing();
         if (ticking == simulated or coming or self.ticking.told) return;
         self.ticking.told = true;
-        std.log.warn("event=columns_not_ticking simulated={d} ticking={d} short_ticks={d} blocks_waiting={d} light_waiting={d} pool_free_pages={d}", .{ simulated, ticking, self.ticking.short_ticks, self.blocks.waiting, self.asked_count, self.blocks.pool.freeCount() });
+        std.log.warn("event=columns_not_ticking simulated={d} ticking={d} short_ticks={d} blocks_waiting={d} light_waiting={d} pool_free_pages={d}", .{ simulated, ticking, self.ticking.short_ticks, self.blocks.waiting, self.blocks.arrivals.lights, self.blocks.pool.freeCount() });
     }
 
-    /// A column back before its frame was made takes the light it went with, if nothing near it
-    /// changed that light since. Its blocks are here. Answers whether it is lit.
-    fn takeBack(self: *MemoryLight, key: Key, row: u32) bool {
-        assert(self.blocks.thereRow(row) and !self.light.isLit(row));
-        if (!self.handed_any) return false;
+    /// A column is back before its frame was made: what it went with is made into its frame, which its
+    /// light then comes from, or goes if the frame kept is of its blocks.
+    fn returned(self: *MemoryLight, key: Key) void {
+        if (!self.handed_any) return;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        const handover = &self.handover;
-        const at = handover.find(key, false) orelse return false;
-        const entry = handover.entries[at];
-        if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) {
-            handover.remove(at);
-            return false;
-        }
-        // A replayed tick takes back only light its record names, as the tick it replays found room
-        // for it beside what the blocks keep. Light not taken back is made into its frame if no frame
-        // is of it, and the column's light is read from frames once there is room.
-        if (if (self.inputs.replaying()) self.namedAt(key) == null else !self.room()) {
-            if (entry.dirty) handover.makeReady(at) else handover.remove(at);
-            return false;
-        }
-        var sections: Sections = .{};
-        handover.view(at, &sections);
-        // Read before it goes: nothing takes its sections while the mutex is held.
-        defer handover.remove(at);
-        self.light.load(row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
-        if (entry.dirty) self.markStale(row);
-        self.came(key, row, 1, if (self.inputs.verify) version(entry.shape, &sections) else 0);
-        self.counters.taken_back += 1;
-        return true;
-    }
-
-    /// A column's light is loaded: live it is there at once and recorded, replayed it is checked
-    /// against the record and is there once the tick has all the record names, in its order.
-    fn came(self: *MemoryLight, key: Key, row: u32, sequence: u64, hashed: u64) void {
-        if (!self.inputs.replaying()) {
-            self.inputs.note(.{ .kind = .light, .world = key.world, .x = key.x, .z = key.z, .sequence = sequence, .version = hashed });
-            self.domains.lightCame(row);
-            return;
-        }
-        const at = self.namedAt(key) orelse std.debug.panic("a replayed tick loaded light its record does not name", .{});
-        const named = &self.named[at];
-        // Light the terrain thread solved and light taken back are the same light.
-        if ((sequence == 2) != (named.sequence == 2) or (hashed != 0 and named.version != 0 and hashed != named.version)) std.debug.panic("a replayed tick loaded other light than its record names", .{});
-        named.row = row;
-        named.loaded = true;
-    }
-
-    /// Where a replayed tick's record names a column whose light is not loaded yet.
-    fn namedAt(self: *const MemoryLight, key: Key) ?usize {
-        for (self.named[0..self.named_count], 0..) |named, at| {
-            if (!named.loaded and std.meta.eql(named.key, key)) return at;
-        }
-        return null;
-    }
-
-    /// Whether a replayed tick's record names light the terrain thread reads and has not brought.
-    fn unread(self: *const MemoryLight) bool {
-        if (!self.inputs.replaying()) return false;
-        for (self.named[0..self.named_count]) |named| if (!named.loaded and named.sequence == 0) return true;
-        return false;
-    }
-
-    /// A column's light hashed, however its sections are kept.
-    fn version(shape: Shape, sections: *const Sections) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        for (0..2) |layer| for (0..shape.sections()) |section| switch (sections.light[layer][section]) {
-            .uniform => |level| {
-                const bytes: [section_bytes]u8 = @splat(@as(u8, level) * 17);
-                hasher.update(&bytes);
-            },
-            .dense => |bytes| hasher.update(bytes),
-        };
-        return hasher.final();
+        const at = self.handover.find(key, false) orelse return;
+        const entry = &self.handover.entries[at];
+        if (entry.dirty and !entry.stale) self.handover.makeReady(at) else self.handover.remove(at);
     }
 
     /// Whether a column beside this one is in memory, where an edit may change its blocks.
@@ -958,71 +781,15 @@ pub const MemoryLight = struct {
         return waits;
     }
 
-    /// Asks for a column's light, once its blocks are here, in place of what was asked before. Not
-    /// under `mutex`.
+    /// Asks for a column's light, once its blocks are here, in place of what was asked before.
     fn want(self: *MemoryLight, row: u32) void {
-        if (!self.blocks.thereRow(row)) return;
-        const column = self.domains.simulation.columnOf(row);
-        const shape = self.shapeOf(column.world) orelse return;
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        self.asked_count += @intFromBool(self.asked[row].stamp == 0);
-        self.asked[row] = .{ .stamp = self.nextStamp(), .key = .{ .world = column.world, .x = column.x, .z = column.z }, .shape = shape, .distance = self.blocks.distanceOf(row) };
-        self.enqueue(row);
-    }
-
-    /// A column's light is asked for no more: what comes of it is for nobody. Not under `mutex`.
-    fn drop(self: *MemoryLight, row: u32) void {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        self.asked_count -= @intFromBool(self.asked[row].stamp != 0);
-        self.asked[row].stamp = 0;
-    }
-
-    /// Under `mutex`.
-    fn enqueue(self: *MemoryLight, row: u32) void {
-        if (self.queued.isSet(row)) return;
-        self.queued.set(row);
-        self.queue[(self.queue_head + self.queue_count) % self.queue.len] = row;
-        self.queue_count += 1;
-    }
-
-    /// Under `mutex`. Whether what was taken is still what its row asks for.
-    fn current(self: *const MemoryLight, op: Op) bool {
-        return self.asked[op.row].stamp == op.ask.stamp;
+        if (!self.blocks.thereRow(row) or self.shapeOf(self.domains.simulation.columnOf(row).world) == null) return;
+        self.blocks.arrivals.wantLight(row);
     }
 
     fn nextStamp(self: *MemoryLight) u64 {
         self.stamps += 1;
         return self.stamps;
-    }
-
-    /// Memory for the light of one more column at its densest, beside what the blocks keep to ask for
-    /// their next column: light is of blocks, so they come first, and light never holds the room they
-    /// need. What patches make dense comes from what the tick sets.
-    fn room(self: *const MemoryLight) bool {
-        return self.blocks.pool.freeCount() > self.blocks.keptPages() + column_pages;
-    }
-
-    /// Hands the terrain thread pages for the light asked for, as many as the pool has room for beside
-    /// what the blocks keep, and takes back what it needs no more. Answers whether it has any to read.
-    fn supply(self: *MemoryLight) bool {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        const pool = &self.blocks.pool;
-        const room_for = (self.stock.count + pool.freeCount()) -| (self.blocks.keptPages() + 1);
-        // What is being read keeps the pages it was begun with.
-        const held = @min(self.stock.count, self.working_count * column_pages);
-        self.stock.refill(pool, @max(held, @min(self.asked_count * column_pages, room_for, self.stock.pages.len)));
-        self.coming = self.asked_count != 0 and self.results.count + self.working_count + self.stock.count / column_pages != 0;
-        self.blocks.unlit = self.asked_count;
-        self.idle = self.asked_count == 0 and self.pending.len == 0 and self.unsent_count == 0 and self.relight_count == 0;
-        return self.readable() != 0;
-    }
-
-    /// Under `mutex`. Columns the terrain thread can read light for now.
-    pub fn readable(self: *const MemoryLight) usize {
-        return @min(self.queue_count, self.stock.count / column_pages, self.results.entries.len - self.results.count, read_batch);
     }
 
     /// Nothing is asked for, on its way, waiting to be patched or made into a frame. Light that waits
@@ -1031,70 +798,54 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         for (self.handover.live()) |entry| if (entry.ready) return false;
-        return self.idle and self.working_count == 0 and self.results.count == 0;
+        return self.idle;
     }
 
-    fn takeResults(self: *MemoryLight) void {
-        {
-            self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-            defer self.mutex.unlock(self.owner.deps.chunks.io);
-            if (self.results.count == 0) return;
-            std.mem.swap(*Results, &self.results, &self.taken);
-        }
-        defer self.taken.count = 0;
-        const entries = self.taken.entries[0..self.taken.count];
-        for (entries) |*entry| {
-            const row = entry.op.row;
-            // Asked for again since, or gone.
-            if (!self.current(entry.op) or self.rowOf(entry.op.ask.key) != row) continue;
-            self.drop(row);
-            if (self.light.isLit(row) and !self.relighting.isSet(row)) continue;
-            entry.kept = self.fits(entry);
-            if (!entry.kept) self.want(row);
-        }
-        const adopted = self.light.adopt(&self.taken.sections) catch {
-            // No page is left even to say whose they are: all of it is asked for again.
-            for (entries) |*entry| if (entry.kept) self.want(entry.op.row);
-            self.taken.sections.discard(&self.blocks.pool);
-            return;
+    /// Takes the light that came as the tick begins, with its blocks: it is of the blocks the tick
+    /// begins with, as all light here is, so the tick's edits are patched over it with the rest and
+    /// never put it off. The light kept while it was solved again gives way.
+    fn came(context: *anyopaque, batch: *arrivals_module.Batch) bool {
+        const self: *MemoryLight = @ptrCast(@alignCast(context));
+        for (batch.all()) |*arrival| if (arrival.takes_light) {
+            self.light.unload(arrival.row);
+            self.relighting.unset(arrival.row);
         };
-        for (entries) |*entry| if (entry.kept) {
-            const row = entry.op.row;
-            const ask = entry.op.ask;
-            self.light.bring(row, ask.shape.count, ask.shape.skylight, &entry.light, &adopted);
-            var sections: Sections = .{};
-            if (self.inputs.verify) self.light.view(row, &sections);
-            self.came(ask.key, row, 0, if (self.inputs.verify) version(ask.shape, &sections) else 0);
+        const adopted = self.light.adopt(&batch.light) catch {
+            // No page is left even to say whose they are.
+            batch.light.discard(&self.blocks.pool);
+            return false;
+        };
+        for (batch.all()) |*arrival| if (arrival.takes_light) {
+            const world = self.owner.deps.worlds.get(arrival.column.world).?;
+            self.light.bring(arrival.row, arrival.column.count, world.dimension.skylight, &arrival.light, &adopted);
+            self.domains.lightCame(arrival.row);
+            self.counters.frames += 1;
         };
         // Once every other is held, as one that goes gives its place to the last held.
-        for (entries) |*entry| if (!entry.kept) self.light.refuse(&entry.light, &adopted);
-    }
-
-    /// Whether light read for a column is that of its blocks now. The light kept while it was solved
-    /// again gives way.
-    fn fits(self: *MemoryLight, entry: *const Result) bool {
-        const row = entry.op.row;
-        const ask = entry.op.ask;
-        // A replayed tick loads only light its record names. The rest is asked for again.
-        if (self.inputs.replaying() and self.namedAt(ask.key) == null) return false;
-        // Light an edit near it was heard after, or one put off from a tick before waits to be
-        // patched near, is not of the same blocks as the light around it.
-        if (self.editNear(ask.key, entry.ended)) return false;
-        // Light is of blocks: none is kept for a column whose blocks are not here.
-        if (!self.blocks.thereRow(row)) return false;
-        if (self.relighting.isSet(row)) {
-            self.light.unload(row);
-            self.relighting.unset(row);
-        }
+        for (batch.all()) |*arrival| if (!arrival.takes_light) self.light.refuse(&arrival.light, &adopted);
         return true;
     }
 
+    /// Whether light read for a column is that of its blocks now: light an edit near it was heard
+    /// after, or one put off from a tick before waits to be patched near, is not of the same blocks as
+    /// the light around it.
+    fn fits(context: *anyopaque, column: arrivals_module.Column, handed: u64) bool {
+        const self: *MemoryLight = @ptrCast(@alignCast(context));
+        return !self.editNear(.{ .world = column.world, .x = column.x, .z = column.z }, handed);
+    }
+
+    /// Frames the terrain thread asked for are answered, as its tiles may wait for them.
+    fn answerWaiting(context: *anyopaque) void {
+        const self: *MemoryLight = @ptrCast(@alignCast(context));
+        if (self.answerRequests()) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+    }
+
     /// Whether a column of the nine around one has a light-changing edit not patched yet, or had one
-    /// after this many ticks ended.
-    fn editNear(self: *const MemoryLight, key: Key, ended: u64) bool {
+    /// after so many hand-overs.
+    fn editNear(self: *const MemoryLight, key: Key, handed: u64) bool {
         for (0..9) |index| {
             const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
-            if (self.pending_counts[row] != 0 or self.edited[row] > ended) return true;
+            if (self.pending_counts[row] != 0 or self.edited[row] > handed) return true;
         }
         return false;
     }
@@ -1179,7 +930,7 @@ pub const MemoryLight = struct {
     fn addPending(self: *MemoryLight, row: u32, section: u8, local: u12) !void {
         if (!try self.pending.add(rowKey(row) | @as(u64, section) << 12 | local, {})) return;
         self.pending_counts[row] += 1;
-        self.edited[row] = self.ended.load(.monotonic) + 1;
+        self.edited[row] = self.blocks.handOverOf();
         self.queueRow(row);
     }
 
@@ -1509,11 +1260,11 @@ pub const MemoryLight = struct {
         self.light.load(row, shape.count, shape.skylight, &sections) catch unreachable;
         self.relighting.unset(row);
         // Light on its way for it is of other blocks.
-        self.drop(row);
+        self.blocks.arrivals.forget(&.{row});
         self.markStale(row);
         self.dropPending(row);
         if (changed[0] | changed[1] != 0) self.addUnsent(row, changed, @splat(0));
-        if (!held) self.domains.lightCame(row);
+        self.domains.lightCame(row);
     }
 
     fn sameLight(a: lighting.patch.Light, b: lighting.patch.Light) bool {
@@ -1562,7 +1313,7 @@ pub const MemoryLight = struct {
         for (self.leaving[0..self.leaving_count]) |leaving| if (leaving.near(key)) return;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        // Light it took back when it came is never left behind: it was taken with the column.
+        // Light it went with before was made into its frame as it came back, or went.
         assert(self.handover.find(key, false) == null);
         _ = self.store(key, row, shape, .{ .reason = .leaving, .dirty = dirty });
     }
@@ -1599,10 +1350,10 @@ pub const MemoryLight = struct {
     }
 
     /// Pages of the blocks' pool the handover may take more of. What the blocks keep to ask for their
-    /// next column stays free, and room for the light of a delivery's columns and one more at its
-    /// densest, so `room` holds whatever the handover takes.
+    /// next column and its light stays free, and room for the light of a delivery's columns at its
+    /// densest.
     fn handoverPages(self: *const MemoryLight) usize {
-        return self.blocks.pool.freeCount() -| (self.blocks.keptPages() + (asks + 1) * column_pages + 1);
+        return self.blocks.pool.freeCount() -| (self.blocks.keptPages() + asks * column_pages + 1);
     }
 
     /// As the server stops, before its stop's commit: the light of every column here whose frame an
@@ -1758,7 +1509,7 @@ pub const MemoryLight = struct {
         // Its light is on its way: the frame comes from it once it is here, not from a tile solved
         // for the delivery, which an edit meanwhile would leave stale again. Without its blocks, or
         // room for its light, none is: a column is sent whether it can tick or not.
-        if (!self.light.isLit(row)) return if (self.asked[row].stamp != 0 and self.room()) .asked else .declined;
+        if (!self.light.isLit(row)) return if (self.blocks.arrivals.wanted(row) == .light and self.blocks.lightComing()) .asked else .declined;
         const shape = self.shapeOf(key.world) orelse return .declined;
         // Light being solved again, or with patches near it waiting, is handed as it is: the frame
         // made from it is kept with its light trailing and made again once the column is quiet,
@@ -1929,172 +1680,6 @@ pub const MemoryLight = struct {
     fn tellUnlit(self: *MemoryLight, key: Key) void {
         const sink = self.sink orelse return;
         sink.unlit(sink.context, key.world, key.x, key.z);
-    }
-
-    /// Terrain thread. Takes the light asked for that there is room to read, as many columns as one
-    /// read asks for. Whether there was any.
-    pub fn take(self: *MemoryLight) bool {
-        const terrain = self.owner.deps.chunks;
-        self.mutex.lockUncancelable(terrain.io);
-        defer self.mutex.unlock(terrain.io);
-        // What was taken is read first.
-        if (self.working_count != 0) return false;
-        const count = self.readable();
-        while (self.working_count < count and self.queue_count > 0) {
-            const row = self.queue[self.queue_head];
-            self.queue_head = (self.queue_head + 1) % self.queue.len;
-            self.queue_count -= 1;
-            self.queued.unset(row);
-            if (self.asked[row].stamp == 0) continue;
-            self.working[self.working_count] = .{ .row = row, .ask = self.asked[row] };
-            self.working_count += 1;
-        }
-        self.working_written = terrain.writeMark();
-        return self.working_count != 0;
-    }
-
-    /// Terrain thread. Reads the light taken from the frames kept for its blocks, in one read, and
-    /// answers. Whether there was any. A frame's light is of the blocks as they are: all around it is
-    /// saved. They are read again while a write since they were taken may have saved an edit into a
-    /// frame's blocks, as a miss would wait for a tile solved, and none is if the frame is of its
-    /// blocks.
-    pub fn read(self: *MemoryLight) !bool {
-        const count = self.working_count;
-        if (count == 0) return false;
-        const terrain = self.owner.deps.chunks;
-        const ops = self.working[0..count];
-        var requests: [read_batch]chunks.Light.Request = undefined;
-        var frames: [read_batch]?[]const u8 = undefined;
-        var complete: [read_batch]bool = undefined;
-        var clean: [read_batch]bool = undefined;
-        for (ops, requests[0..count]) |op, *request| request.* = .{ .column = .{ .world = op.ask.key.world, .x = op.ask.key.x, .z = op.ask.key.z }, .minimum = op.ask.shape.minimum, .count = op.ask.shape.count };
-        while (true) {
-            var batch: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = frames[0..count], .complete = complete[0..count], .clean = clean[0..count] };
-            try terrain.lightFrames(requests[0..count], &batch);
-            const now = terrain.writeMark();
-            if (now == self.working_written) break;
-            self.working_written = now;
-        }
-        for (ops, requests[0..count], 0..) |op, request, at| {
-            var sections: Sections = .{};
-            // More frames than one read holds: it is in a later one.
-            const outcome: Found = if (!complete[at]) .again else if (frames[at] == null or !clean[at] or !self.frameLight(frames[at].?, op.ask.shape, &sections)) .unframed else outcome: {
-                const ended = self.ended.load(.acquire);
-                if (!terrain.lightClean(request.column, request.minimum, request.count)) break :outcome .unframed;
-                break :outcome if (terrain.writeMark() == self.working_written) .{ .lit = ended } else .again;
-            };
-            self.answer(op, outcome, &sections);
-        }
-        self.mutex.lockUncancelable(terrain.io);
-        defer self.mutex.unlock(terrain.io);
-        self.working_count = 0;
-        return true;
-    }
-
-    /// What a read found of a column's light: it, after so many ticks ended, no frame of its blocks,
-    /// or nothing yet.
-    const Found = union(enum) { lit: u64, unframed, again };
-
-    /// Terrain thread. The column of an index among those no frame lit, nearest first, null past the
-    /// last. One not asked for any more is let go.
-    pub fn unframedAt(self: *MemoryLight, index: usize) ?Key {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        while (index < self.unframed_count) {
-            const op = self.unframed[index];
-            if (self.current(op)) return op.ask.key;
-            self.removeUnframed(index);
-        }
-        return null;
-    }
-
-    fn removeUnframed(self: *MemoryLight, index: usize) void {
-        std.mem.copyForwards(Op, self.unframed[index .. self.unframed_count - 1], self.unframed[index + 1 .. self.unframed_count]);
-        self.unframed_count -= 1;
-    }
-
-    /// Terrain thread. Frames of the tile at this first column were kept: the light of its columns
-    /// is read again, in this pass if there is room.
-    pub fn framed(self: *MemoryLight, world: u32, x: i32, z: i32) void {
-        const side = lighting_module.tile;
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        var kept: usize = 0;
-        for (self.unframed[0..self.unframed_count]) |op| {
-            if (!self.current(op)) continue;
-            const key = op.ask.key;
-            if (key.world == world and @divFloor(key.x, side) == @divFloor(x, side) and @divFloor(key.z, side) == @divFloor(z, side)) {
-                self.enqueue(op.row);
-                continue;
-            }
-            self.unframed[kept] = op;
-            kept += 1;
-        }
-        self.unframed_count = kept;
-    }
-
-    fn unframe(self: *MemoryLight, op: Op) void {
-        if (self.unframed_count == self.unframed.len) {
-            // Full only with some not asked for any more, as a row asks once.
-            var at: usize = 0;
-            while (at < self.unframed_count) if (self.current(self.unframed[at])) {
-                at += 1;
-            } else self.removeUnframed(at);
-        }
-        var at = self.unframed_count;
-        while (at > 0) : (at -= 1) {
-            const before = self.unframed[at - 1].ask;
-            if (before.distance < op.ask.distance or (before.distance == op.ask.distance and before.stamp < op.ask.stamp)) break;
-            self.unframed[at] = self.unframed[at - 1];
-        }
-        self.unframed[at] = op;
-        self.unframed_count += 1;
-    }
-
-    fn frameLight(self: *MemoryLight, frame: []const u8, shape: Shape, output: *Sections) bool {
-        const found = self.frames.decode(frame) catch return false;
-        // A trailing frame's light is not of its blocks: nothing is lit from it.
-        if (found.header.trailing) return false;
-        if (found.header.minimum != shape.minimum or found.header.count != shape.count or found.header.skylight != shape.skylight) return false;
-        if (found.header.coverage != (@as(u32, 1) << @intCast(shape.count)) - 1) return false;
-        if (!std.mem.eql(u8, &found.header.rules, &self.owner.rules)) return false;
-        var used: usize = 0;
-        for (0..2) |layer| for (0..shape.sections()) |section| {
-            if (found.layers[layer][section].level()) |value| {
-                output.light[layer][section] = .{ .uniform = value };
-                continue;
-            }
-            found.layer(layer, section).write(&self.scratch[used]) catch return false;
-            if (world_light.uniformLevel(&self.scratch[used])) |value| {
-                output.light[layer][section] = .{ .uniform = value };
-                continue;
-            }
-            output.light[layer][section] = .{ .dense = &self.scratch[used] };
-            used += 1;
-        };
-        return true;
-    }
-
-    fn answer(self: *MemoryLight, op: Op, outcome: Found, light: *const Sections) void {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        const found = self.current(op) and outcome == .lit;
-        if (!found) {
-            if (self.current(op)) if (outcome == .again) self.enqueue(op.row) else self.unframe(op);
-            return;
-        }
-        self.counters.frames += 1;
-        const results = self.results;
-        const entry = &results.entries[results.count];
-        entry.* = .{ .op = op, .ended = outcome.lit };
-        for (0..2) |layer| for (0..op.ask.shape.sections()) |section| switch (light.light[layer][section]) {
-            .uniform => |value| entry.light.levels[layer][section] = value,
-            .dense => |bytes| {
-                entry.light.places[layer][section] = @intCast(results.sections.add(&self.stock, bytes));
-                entry.light.dense[layer] |= @as(u32, 1) << @intCast(section);
-            },
-        };
-        results.count += 1;
     }
 };
 

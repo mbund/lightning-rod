@@ -131,9 +131,8 @@ const Fixture = struct {
         for (0..8) |_| {
             _ = try self.terrain.generation.processBatch(self.database.io);
             try self.terrain.poll();
+            _ = self.service.readColumns();
         }
-        _ = self.service.takeMemory();
-        _ = try self.service.readMemory();
         if (self.baking) try self.bakeHanded();
         if (self.producing) try self.prepareWaiting();
     }
@@ -270,7 +269,6 @@ fn state(name: []const u8) u16 {
 
 test "light in memory is the blocks' through edits, saves, baked frames and columns coming and going" {
     // Some columns come back before those beside them went, with the light they went with.
-    var taken_back: u64 = 0;
     for ([_]u64{ 1, 2, 3 }) |seed| {
         var fixture: Fixture = undefined;
         try fixture.init(1 << 15);
@@ -309,13 +307,11 @@ test "light in memory is the blocks' through edits, saves, baked frames and colu
         try fixture.settle();
         try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
         try testing.expect(fixture.patched > 10);
-        taken_back += fixture.memory().counters.taken_back;
         // Nobody left, no light is kept.
         fixture.domains.simulation.move(0, null);
         for (0..40) |_| try fixture.tick();
         try testing.expectEqual(@as(usize, 0), fixture.memory().light.dense.values.len);
     }
-    try testing.expect(taken_back > 0);
 }
 
 test "patched light the sink has no room for waits, and comes whole with what changed since" {
@@ -551,43 +547,6 @@ test "a column's light is its blocks' alone, whichever columns around it are in 
     }
 }
 
-test "light read as a write of blocks begins is read again, not left waiting for a tile" {
-    var fixture: Fixture = undefined;
-    try fixture.init(1 << 15);
-    defer fixture.deinit();
-    // Every tile kept before anyone comes, and none after: a frame found missing would wait for one
-    // forever.
-    fixture.producing = false;
-    fixture.baking = false;
-    var x: i32 = -lighting_module.tile;
-    while (x <= 3) : (x += lighting_module.tile) {
-        var z: i32 = -lighting_module.tile;
-        while (z <= 3) : (z += lighting_module.tile) try testing.expect(try fixture.bake(x, z));
-    }
-    fixture.place(0, 0);
-    // The tick comes between the terrain thread's steps: the light it asked for is taken, then a
-    // write of blocks far off begins, then the light is read.
-    var writes: i32 = 0;
-    for (0..64) |_| {
-        fixture.domains.update();
-        try fixture.blocks.tick();
-        fixture.service.finishTick();
-        for (0..8) |_| {
-            _ = try fixture.terrain.generation.processBatch(fixture.database.io);
-            try fixture.terrain.poll();
-        }
-        if (fixture.service.takeMemory()) {
-            try fixture.terrain.setBlock(0, .{ .x = 160, .y = 8, .z = writes }, state("minecraft:glowstone"));
-            try fixture.checkpoint();
-            writes += 1;
-        }
-        _ = try fixture.service.readMemory();
-        if (fixture.service.memoryIdle() and fixture.allThere()) break;
-    } else return error.TestLightDidNotSettle;
-    try testing.expect(writes > 0);
-    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
-}
-
 test "a delivery for a column whose light is on its way waits for it, and its frame is of its blocks" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
@@ -697,9 +656,9 @@ test "light read before an edit near its column is loaded in the edit's tick, th
     const beside = for (0..8) |_| {
         try fixture.tick();
         const row = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
-        const results = fixture.memory().results;
-        if (for (results.entries[0..results.count]) |entry| {
-            if (entry.op.row == row) break true;
+        const batch = fixture.blocks.arrivals.batch;
+        if (for (batch.all()) |arrival| {
+            if (arrival.row == row and arrival.lit) break true;
         } else false) break row;
     } else return error.TestLightNeverRead;
     try testing.expect(beside != none and !fixture.memory().light.isLit(beside));
@@ -869,7 +828,7 @@ test "a read that finds no frame for a column edited every tick is handed its li
     // The blocks hold every page but those they keep to ask for a column and those light keeps for
     // columns on their way: none is left that light handed for frames could take.
     const pool = &fixture.blocks.pool;
-    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.asks + 1) * memory_light.column_pages + 1) _ = try pool.take();
+    while (pool.freeCount() > fixture.blocks.keptPages() + memory_light.asks * memory_light.column_pages + 1) _ = try pool.take();
     fixture.handed_count = 0;
     var answered: ?usize = null;
     for (0..8) |tick| {
@@ -884,4 +843,51 @@ test "a read that finds no frame for a column edited every tick is handed its li
     // Handed as the tick it was asked in ends, and made into a frame before the next.
     try testing.expectEqual(@as(?usize, 0), answered);
     try testing.expect(!fixture.service.frameAwaited(0, 0, 0));
+}
+
+test "a column and its light come in one answer, and light read before an edit or after is of the blocks" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // Every tile about is kept, and the columns leave.
+    fixture.domains.simulation.move(0, null);
+    for (0..4) |_| try fixture.tick();
+    fixture.place(0, 0);
+    // The tick wants them, terrain reads them once, and the next tick has them whole.
+    try fixture.tick();
+    try fixture.tick();
+    try testing.expect(fixture.allThere());
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // They leave with edits and come back within a few ticks, terrain reading before the edits, between
+    // them and after, and a lamp by a border going on and off meanwhile.
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    for (0..12) |_| {
+        for (0..random.uintLessThan(usize, 12)) |_| {
+            switch (random.uintLessThan(u8, 4)) {
+                0 => fixture.domains.simulation.move(0, null),
+                1 => fixture.place(random.intRangeAtMost(i32, -1, 1), 0),
+                else => {},
+            }
+            fixture.domains.update();
+            try fixture.blocks.tick();
+            for (0..random.uintLessThan(usize, 4)) |_| {
+                if (random.boolean()) _ = fixture.service.readColumns();
+                try fixture.blocks.set(0, &.{.{ .position = .{ .x = random.intRangeAtMost(i32, 14, 18), .y = 30, .z = random.intRangeAtMost(i32, 0, 3) }, .state = if (random.boolean()) state("minecraft:glowstone") else 0 }}, .{});
+            }
+            if (random.boolean()) _ = fixture.service.readColumns();
+            fixture.service.finishTick();
+            if (random.boolean()) {
+                try fixture.terrain.poll();
+                _ = fixture.service.readColumns();
+                try fixture.bakeHanded();
+                try fixture.prepareWaiting();
+            }
+        }
+        fixture.place(0, 0);
+        try fixture.settle();
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    }
 }

@@ -2920,11 +2920,8 @@ pub const Streaming = struct {
         defer cpu.end();
         // A tick that begins during a send voids it. The end of that tick wakes this thread again.
         defer if (!self.lightSettled()) self.deps.sessions.retryBackground(self.epoch);
-        // The light store's disk work does not depend on the blocks clients were sent.
-        const stored = try self.deps.lighting.readMemory();
-        if (stored) self.changed.set(self.io);
-        if (self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
-        const patched = (try self.sendLightDeltas()) or stored;
+        if (self.epoch != self.deps.sessions.backgroundEpoch()) return false;
+        const patched = try self.sendLightDeltas();
         if (self.light_pending.words.count == 0) return patched;
         // As for deltas, each packet is reserved at the size of the light it was solved for.
         var output: [batch_max]sessions.Service.Packet = undefined;

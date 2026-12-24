@@ -53,7 +53,7 @@ test "all land runs in as many ticks and no more passes a column however many pl
     for ([_]usize{ 1, 4 }) |players| {
         var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 1 });
         defer deterministic.deinit();
-        for (&alone) |*first| {
+        for (&alone, [_]usize{ 3, 2 }) |*first, ticks| {
             var running: Server = undefined;
             try running.open(std.testing.allocator, deterministic.io(), setup, players, .spread, path, .fresh, false);
             defer running.close();
@@ -61,9 +61,9 @@ test "all land runs in as many ticks and no more passes a column however many pl
             if (players == 1) first.* = took;
             // More of them than are read together, so what is done a batch at a time shows.
             if (players > 1) try std.testing.expect(took.columns == players * first.columns and took.columns > 256);
-            // One tick asks for blocks, one takes them and asks for their light, and one takes that.
-            try std.testing.expectEqual(3, took.ticks);
-            try std.testing.expectEqual(first.ticks, took.ticks);
+            // One tick asks for columns and the next takes them, and one more takes the light of those
+            // whose tile was not made yet.
+            try std.testing.expectEqual(ticks, took.ticks);
             try std.testing.expect(took.passes * first.columns <= first.passes * took.columns);
         }
     }

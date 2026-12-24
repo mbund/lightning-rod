@@ -7,6 +7,7 @@ pub const Nearest = world_blocks.Nearest;
 pub const Edit = world_blocks.Edit;
 pub const Batch = world_blocks.Batch;
 pub const BlockWrites = world_blocks.BlockWrites;
+pub const arrivals = @import("arrivals.zig");
 pub const block_events = @import("block_events.zig");
 pub const reactions = @import("reactions.zig");
 
