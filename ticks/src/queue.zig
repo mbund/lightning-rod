@@ -25,6 +25,12 @@ pub const Column = struct {
 
 pub const Position = struct { x: i32, y: i32, z: i32 };
 
+/// The heights blocks may be at in any world: vanilla's DimensionType.MIN_Y and MAX_Y + 1.
+pub const y_min = -2032;
+pub const y_end = 2032;
+/// The blocks of a column of the tallest world. A column holds at most one tick of each kind at each.
+pub const column_cells = 16 * 16 * (y_end - y_min);
+
 /// What is ticked, by the index the handler was registered under.
 pub const Kind = u16;
 
@@ -363,11 +369,11 @@ pub const Queue = struct {
         self.used -= 1;
     }
 
-    /// Heights reach this far below zero, and as far above.
+    /// What is added to a height to make its place in a cell number.
     const y_offset = 1 << 12;
 
     fn cellOf(position: Position) u21 {
-        assert(position.y >= -y_offset and position.y < y_offset);
+        assert(position.y >= y_min and position.y < y_end);
         return @intCast(@as(u32, @intCast(position.y + y_offset)) << 8 | @as(u32, @intCast(position.z & 15)) << 4 | @as(u32, @intCast(position.x & 15)));
     }
 

@@ -124,9 +124,11 @@ pub const Ticks = struct {
         };
         try self.pool.begin(allocator, .{ .name = "ticks", .fixed = config.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
         errdefer self.pool.leave();
-        // A column saves or reads at most what the memory holds, all of it its own. Each is written
-        // before it is read, below the length read or the count taken, so its room is reserved.
-        const most = queue.Queue.most(&self.pool);
+        // A column saves or reads at most one tick of each kind at each of its blocks, and no more
+        // than the memory holds, whatever the machine. Kinds saved by any run are as many as may
+        // register. Each is written before it is read, below the length read or the count taken, so
+        // its room is reserved.
+        const most = @min(queue.Queue.most(&self.pool), queue.column_cells * @as(usize, config.kinds));
         self.record = try system.Reserved(u8).places(allocator, header_bytes + most * entry_bytes);
         self.pending = try system.Reserved(queue.Pending).places(allocator, most);
         self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
@@ -312,7 +314,7 @@ pub const Ticks = struct {
                 const kind = self.owner.saved_kinds[saved] orelse continue;
                 const priority: i8 = @bitCast(entry[7]);
                 const y = std.mem.readInt(i32, entry[1..5], .little);
-                if (priority < -3 or priority > 3 or y < -4096 or y >= 4096) return error.CorruptTicks;
+                if (priority < -3 or priority > 3 or y < queue.y_min or y >= queue.y_end) return error.CorruptTicks;
                 const found: queue.Pending = .{
                     .event = .{
                         .world = column.world,
@@ -531,7 +533,7 @@ pub const Ticks = struct {
             if (listed.len > self.most) return error.TickCapacity;
             encodeHeader(self.record[0..header_bytes], 0, 0, listed.len);
             for (listed, 0..) |each, index| {
-                if (!std.meta.eql(Column.of(at.world, each.position), at) or each.position.y < -4096 or each.position.y >= 4096) return error.InvalidTick;
+                if (!std.meta.eql(Column.of(at.world, each.position), at) or each.position.y < queue.y_min or each.position.y >= queue.y_end) return error.InvalidTick;
                 // Places of tick zero, before any a server takes.
                 if (self.order == 1 << queue.Queue.order_bits) return error.TickCapacity;
                 encodeEntry(self.record[header_bytes + index * entry_bytes ..][0..entry_bytes], each.position, try self.nameIndex(each.name), each.priority, @intCast(@max(each.delay, 0)), self.order);

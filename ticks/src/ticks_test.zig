@@ -6,6 +6,7 @@ const Domains = @import("domains").domains.Domains;
 const lightning_rod = @import("lightning_rod");
 const Inputs = lightning_rod.Inputs;
 const ticks = @import("ticks.zig");
+const queue = @import("queue.zig");
 
 const Ticks = ticks.Ticks;
 
@@ -36,6 +37,11 @@ const World = struct {
 
     /// Registers a kind named `before` ahead of the marking kind, as a server whose plugins changed.
     fn initNamed(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8) !void {
+        return self.initKinds(allocator, store, memory, before, (Ticks.Configuration{}).kinds);
+    }
+
+    /// As `initNamed`, with room for `kinds` kinds of tick.
+    fn initKinds(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8, kinds: u16) !void {
         self.player_records = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .position = .{ .x = 8, .y = 64, .z = 8 } }};
         self.plugin = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 2 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.plugin.initIndexes(allocator);
@@ -43,7 +49,7 @@ const World = struct {
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         const workspaces = try records.Workspaces.init(allocator, store.io, .{});
         self.inputs = .{ .tick = store.lastTick() };
-        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs, .memory = memory });
+        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64, .kinds = kinds }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs, .memory = memory });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
@@ -266,21 +272,53 @@ test "scheduled ticks share the pages of the process past what they once had, an
         defer memory.deinit();
         memory.budget = budget;
         var world: World = undefined;
-        try world.initNamed(arena.allocator(), &store, &memory, null);
+        try world.initNamed(arena.allocator(), &store, &memory, "test:other");
         try world.step();
         try std.testing.expectEqualStrings("ticks", world.ticks.pool.name);
-        // Every block of the column the player stands in, ticked once, until there is no room.
+        // Every block of the column the player stands in, ticked by both kinds, until there is no room.
         var scheduled: usize = 0;
-        const failed = for (0..16 * 16 * 8192) |cell| {
-            const position: ticks.Position = .{ .x = @intCast(cell % 16), .z = @intCast(cell / 16 % 16), .y = @as(i32, @intCast(cell / 256)) - 4096 };
-            world.ticks.schedule(.{ .world = 0, .position = position, .kind = world.kind }, 1000) catch |err| break err;
+        const failed = for (0..queue.column_cells * 2) |index| {
+            const cell = index / 2;
+            const position: ticks.Position = .{ .x = @intCast(cell % 16), .z = @intCast(cell / 16 % 16), .y = @as(i32, @intCast(cell / 256)) + queue.y_min };
+            world.ticks.schedule(.{ .world = 0, .position = position, .kind = world.kind - @as(ticks.Kind, @intCast(index % 2)) }, 1000) catch |err| break err;
             scheduled += 1;
         } else unreachable;
         try std.testing.expectEqual(error.TickCapacity, failed);
         try std.testing.expect(world.ticks.pool.exhausted);
-        const before = @import("queue.zig").Queue.mostIn(Ticks.Configuration.guaranteed);
+        const before = queue.Queue.mostIn(Ticks.Configuration.guaranteed);
         if (run == 0) try std.testing.expect(scheduled > before) else try std.testing.expect(scheduled <= before and scheduled > before / 2);
         // Out of room is a tick dropped, not a server stopped.
         try world.step();
     }
+}
+
+test "a column keeps room for one tick of each kind at each of its blocks, however many pages the process has" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "ticks-column", .io_mode = .standard });
+    defer store.deinit();
+    var memory: lightning_rod.Memory = .init(std.heap.page_allocator, io);
+    defer memory.deinit();
+    // Pages for more ticks than a column of one kind can hold.
+    memory.budget = 256 * 1024 * 1024;
+    var world: World = undefined;
+    try world.initKinds(arena.allocator(), &store, &memory, null, 1);
+    try std.testing.expect(queue.Queue.mostIn(memory.budget.?) > queue.column_cells);
+    try std.testing.expectEqual(queue.column_cells, world.ticks.pending.len);
+    try world.step();
+    for (0..queue.column_cells) |cell| {
+        const position: ticks.Position = .{ .x = @intCast(cell % 16), .z = @intCast(cell / 16 % 16), .y = @as(i32, @intCast(cell / 256)) + queue.y_min };
+        try world.ticks.schedule(.{ .world = 0, .position = position, .kind = world.kind }, 1000);
+    }
+    // The whole column is saved as it leaves and read back as it comes again.
+    world.away();
+    try world.step();
+    try std.testing.expectEqual(@as(u32, 0), world.ticks.queue.used);
+    world.player_records[0].position = .{ .x = 8, .y = 64, .z = 8 };
+    try world.step();
+    try std.testing.expectEqual(@as(u32, queue.column_cells), world.ticks.queue.used);
+    for ([_]i32{ queue.y_min, queue.y_end - 1 }) |y| try std.testing.expect(world.ticks.scheduled(.{ .world = 0, .position = .{ .x = 15, .y = y, .z = 15 }, .kind = world.kind }));
 }
