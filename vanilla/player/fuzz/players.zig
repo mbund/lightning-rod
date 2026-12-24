@@ -131,6 +131,10 @@ const Players = struct {
 
 var players: Players = .{};
 
+/// Inputs that failed. CI run 51538394582: the terrain thread asked memory for frames after a
+/// tick ended, which the next tick's end answers, and the settle check called that a stall.
+const inputs = [_][]const u8{@embedFile("inputs/asked_after_the_tick.bytes")};
+
 pub fn create() ?fuzz.Explorer {
-    return .{ .name = "players", .context = &players, .begin = Players.begin, .step = Players.step };
+    return .{ .name = "players", .context = &players, .begin = Players.begin, .step = Players.step, .inputs = &inputs };
 }

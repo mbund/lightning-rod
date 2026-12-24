@@ -28,6 +28,10 @@ const Player = explorer.Player;
 const Terrain = @import("terrain").terrain.Terrain;
 const Streaming = @import("terrain").streaming.Streaming;
 const light_tile = @import("terrain").lighting.tile;
+const Key = @import("terrain").memory_light.Key;
+const MemoryLight = @import("terrain").memory_light.MemoryLight;
+/// Frames asked of memory at once.
+const requests_max = @import("terrain").lighting.Lighting.delivery_batch_max;
 const World = explorer.World;
 
 pub const Mode = tape_module.Mode;
@@ -478,14 +482,20 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     var counters: [3]u64 = @splat(0);
     var unlit: usize = 0;
     var settled: usize = 0;
+    // Frames asked of memory and not answered, by column, each with the tick it was first seen so.
+    var unanswered: [requests_max]Unanswered = undefined;
+    var unanswered_count: usize = 0;
     while (true) {
         for (handles[0..count]) |handle| server.service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
         const streams = streamsAt(streaming);
         var taken: [2]u32 = undefined;
         for (handles[0..count], taken[0..count]) |handle, *acknowledged| acknowledged.* = streaming.deps.players.records[handle.index].batches_received;
         try server_module.tickOnce(simulation, server.service, handles[0..count], .one_moving, &counters[0], &counters[1], &counters[2]);
+        // What the tick's end answered is no longer unanswered, whatever is asked of it again.
+        unanswered_count = keepUnanswered(memory, unanswered[0..unanswered_count], &unanswered, null);
         const quiet = try gap(server, random, terrain_steps_max);
         settled += 1;
+        unanswered_count = keepUnanswered(memory, unanswered[0..unanswered_count], &unanswered, settled);
         unlit = 0;
         var rows = domains.simulation.iterator(.readable);
         while (rows.next()) |change| unlit += @intFromBool(!blocks.thereRow(change.row) or !memory.light.isLit(change.row));
@@ -496,7 +506,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             try writer.print("fuzz seed={d} terrain went quiet {d} ticks after the last with {s} it could do\n", .{ seed, settled, work });
             return false;
         }
-        if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count])) continue;
+        if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
         try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.wanted_count });
         return false;
     }
@@ -540,15 +550,23 @@ fn idleBesideWork(server: *Server) ?[]const u8 {
     return null;
 }
 
-/// Whether anything the columns wait on is on its way as terrain went quiet: answers it made that
-/// the next tick takes, light a tile kept since lights, a tile held for light the tick hands, light
-/// handed to make frames of, frames asked of memory and answered for the terrain thread to read (one
-/// still unanswered after a tick ends waits on something else here, or on nothing), the tick's own
-/// work on light, which each tick does its share of, a stream that delivered this tick and has more
-/// for the next, as clients take a batch a tick, or a batch acknowledged that streaming learns of
-/// with the next tick. What the tick wants it asks for as it can, so if nothing is on its way, it
-/// could not.
-fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Handle, taken: []const u32) bool {
+/// Whether anything the columns wait on is on its way as terrain went quiet. The rule: something is
+/// on its way only if a named step will answer it, and by a known tick. Anything else that waits
+/// waits on nothing, and that is the stall this check is for. What counts, and what answers it:
+/// - columns the blocks asked for: the terrain thread's next steps;
+/// - answers memory made: the next tick takes them;
+/// - light a tile kept since: the next tick lights it;
+/// - a tile held for light: the next tick hands it;
+/// - light handed and ready: the terrain thread makes its frames in its next steps;
+/// - frames answered for the terrain thread: its next steps read them;
+/// - frames asked of memory since the last tick's end answered them: the next tick's end answers
+///   them (one a tick's end left unanswered, even if asked again since, waits on nothing here, and
+///   one declined is solved with its tile, and its column asks again, as new, until it is kept);
+/// - the tick's own work on light: each tick does its share of it;
+/// - a stream that delivered this tick and has more: the next tick, as clients take a batch a tick;
+/// - a batch acknowledged: streaming learns of it with the next tick.
+/// What the tick wants it asks for as it can, so if nothing is on its way, it could not.
+fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Handle, taken: []const u32, unanswered: []const Unanswered, tick: usize) bool {
     if (acknowledgedUnseen(server.terrain.streaming, handles, taken)) return true;
     const lighting = server.terrain.streaming.deps.lighting;
     const memory = lighting.memory.?;
@@ -558,8 +576,31 @@ fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Hand
     for (memory.asked[0..memory.asked_count]) |asked| if (!asked.waiting or asked.kept != kept) return true;
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     for (memory.requests[0..memory.request_count]) |request| if (request.answer != .asked) return true;
+    for (unanswered) |entry| if (entry.since == tick) return true;
     if (server.terrain.streaming.pending and streams_moved) return true;
     return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
+}
+
+/// A frame asked of memory and not answered, and the tick it was first seen so after a gap.
+const Unanswered = struct { key: Key, since: usize };
+
+/// The frames asked of memory and unanswered, each keeping the tick it was first seen so. After a
+/// tick, `tick` null: those its end answered drop out, and one asked of again later is new, as an
+/// answer moved it on. After a gap, those asked since come in at `tick`, and one still asked, or
+/// asked again with no answer between, keeps its first tick.
+fn keepUnanswered(memory: *const MemoryLight, before: []const Unanswered, into: *[requests_max]Unanswered, tick: ?usize) usize {
+    var kept: [requests_max]Unanswered = undefined;
+    var count: usize = 0;
+    for (memory.requests[0..memory.request_count]) |request| {
+        if (request.answer != .asked) continue;
+        const since = for (before) |entry| {
+            if (std.meta.eql(entry.key, request.key)) break entry.since;
+        } else tick orelse continue;
+        kept[count] = .{ .key = request.key, .since = since };
+        count += 1;
+    }
+    into.* = kept;
+    return count;
 }
 
 /// Whether a client acknowledged a batch in this tick that streaming learns of with the next.
