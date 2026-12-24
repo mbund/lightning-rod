@@ -31,7 +31,7 @@ pub const Instrumentation = struct {
         return .{
             .iteration = try owner.timer(.{ .namespace = namespace, .name = "iteration", .description = "Session event loop iteration" }),
             .compression = try owner.timer(.{ .namespace = namespace, .name = "compression", .description = "Frame and compress packets" }),
-            .fanout = try owner.timer(.{ .namespace = namespace, .name = "fanout", .description = "Deliver framed packets to recipients" }),
+            .fanout = try owner.timer(.{ .namespace = namespace, .name = "fanout", .description = "Read a log and deliver its packets to recipients" }),
             .networking = try owner.timer(.{ .namespace = namespace, .name = "networking", .description = "Drive network engine" }),
             .encoded_packets = try owner.counter(.{ .namespace = namespace, .name = "encoded_packets", .description = "Packets framed" }),
             .encoded_bytes = try owner.counter(.{ .namespace = namespace, .name = "encoded_bytes", .description = "Bytes before framing", .unit = .bytes }),
@@ -408,10 +408,14 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             const log = &endpoint.log;
             const start = self.heads[index];
             var at = start;
+            // Counted once for the walk: an atomic for each recipient waits on every ring write
+            // before it, and cost most of the thread at 512 players.
+            const fanout = self.instruments.fanout.start();
+            defer fanout.end();
+            var given: usize = 0;
+            defer self.instruments.fanout_bytes.add(given);
             while (log.next(&at)) |entry| {
                 const framed = self.frame(index, entry) orelse continue;
-                const fanout = self.instruments.fanout.start();
-                defer fanout.end();
                 var slots = entry.slots();
                 while (slots.next()) |slot| {
                     const native = endpoint.routes[slot] orelse continue;
@@ -426,7 +430,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                         self.behind.insert(native.index);
                         continue;
                     }
-                    self.give(io, native, framed);
+                    self.engine.writePlay(io, native, framed);
+                    given += framed.len;
                 }
             }
             self.heads[index] = at;
@@ -443,11 +448,6 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
         fn recipientOf(handle: network.Handle) output_log.Handle {
             return .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
-        }
-
-        fn give(self: *Self, io: std.Io, native: network.Handle, framed: []const u8) void {
-            self.engine.writePlay(io, native, framed);
-            self.instruments.fanout_bytes.add(framed.len);
         }
 
         /// The packet as it goes on the wire: its frame length, and with compression on, its
@@ -505,29 +505,42 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 if (candidate == endpoint) break at;
             } else unreachable;
             const partial = &self.partial[index];
+            var given: usize = 0;
+            defer self.instruments.fanout_bytes.add(given);
             while (true) {
-                var at = log.cursor(recipient);
-                if (at >= self.heads[source]) return true;
-                const entry = log.next(&at).?;
-                if (!entry.has(recipient.index)) {
-                    log.advance(recipient, at);
-                    continue;
-                }
-                const framed = self.frame(source, entry) orelse {
-                    log.advance(recipient, at);
-                    continue;
+                const stands = log.cursor(recipient);
+                var at = stands;
+                // What is for others is passed over, by the page where there is nothing for it.
+                const entry = log.nextFor(&at, recipient.index, self.heads[source]) orelse {
+                    if (at != stands) log.advance(recipient, at);
+                    return true;
                 };
                 const room = self.engine.playRoom(binding.native) orelse {
                     partial.* = .{};
                     log.advance(recipient, at);
                     continue;
                 };
+                if (room == 0) {
+                    // Framed only once there is room for some of it.
+                    if (entry.at != stands) log.advance(recipient, entry.at);
+                    return false;
+                }
+                const framed = self.frame(source, entry) orelse {
+                    log.advance(recipient, at);
+                    continue;
+                };
                 const count = @min(room, framed.len - partial.offset);
-                if (count == 0) return false;
-                self.engine.writePlayPart(io, binding.native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
-                self.instruments.fanout_bytes.add(count);
-                partial.offset += count;
-                if (partial.offset < framed.len) return false;
+                if (count > 0) {
+                    self.engine.writePlayPart(io, binding.native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
+                    given += count;
+                    partial.offset += count;
+                }
+                if (partial.offset < framed.len) {
+                    // It stands at the packet, past what it passed over, which `partial` is of.
+                    assert(entry.at == stands or partial.offset == count);
+                    if (entry.at != stands) log.advance(recipient, entry.at);
+                    return false;
+                }
                 partial.* = .{};
                 log.advance(recipient, at);
             }
@@ -1136,7 +1149,11 @@ const OutputTest = struct {
         // Small packets pack, as they do for protocols whose frames add so little.
         for (&self.protocols.values) |*protocol| protocol.frame_bound = .{ .plain_overhead = 2 };
         const transport: network.Transport = .{ .context = &self.hooks, .vtable = network.Transport.adapter(TestHooks) };
-        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .page_bytes = 12_000, .protocols = &self.protocols.values, });
+        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{
+            .connections = connections,
+            .page_bytes = 12_000,
+            .protocols = &self.protocols.values,
+        });
         errdefer self.endpoints[0].deinit();
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,
