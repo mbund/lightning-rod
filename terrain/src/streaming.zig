@@ -2173,10 +2173,6 @@ pub const Streaming = struct {
                         const handle = view.handle orelse continue;
                         const stream = self.streams[index];
                         if (!view.ready or stream.generation != handle.generation or stream.life != view.life or stream.setup != .streaming or stream.cursor == side * side) continue;
-                        // One whose client takes no more this tick has none of its columns looked
-                        // at: a pass costs by what it sends, not by what waits.
-                        const sender = &self.senders[index];
-                        if (sender.generation != handle.generation or sender.planned >= sender.grant) continue;
                         const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
                         // What an earlier round looked at stays as it was: taken, or turned down by
                         // checks the pass does not change.
@@ -2185,7 +2181,7 @@ pub const Streaming = struct {
                         defer resumed.* = .{ .pass = self.passes, .rank = rank };
                         var inspected: usize = 0;
                         var added: usize = 0;
-                        while (rank < side * side and inspected < batch_limit and added < cohort and count < batch_limit and sender.planned < sender.grant) {
+                        while (rank < side * side and inspected < batch_limit and added < cohort and count < batch_limit) {
                             const word = rank / 64;
                             const available = bits[word] & (@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(rank % 64)));
                             if (available == 0) {
