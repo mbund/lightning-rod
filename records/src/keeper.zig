@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const storage = @import("storage");
+const waits = storage.system.waits;
 const Reserved = storage.system.Reserved;
 const Ring = storage.system.ReservedAligned(u8, .@"8");
 const metrics = @import("metrics");
@@ -139,6 +140,8 @@ pub const Keeper = struct {
     pub const Call = struct {
         context: *anyopaque,
         run: *const fn (*anyopaque) void,
+        /// What it reads, such as its table's space name, which a tick that waited for it names.
+        detail: []const u8 = "",
         done: std.Io.Event = .unset,
     };
 
@@ -220,6 +223,8 @@ pub const Keeper = struct {
     /// No thread: its owner calls `step`, and whoever waits for it steps it.
     stepped: bool = false,
     thread_id: std.atomic.Value(std.Thread.Id) = .init(0),
+    /// What its thread slept on, while it runs.
+    thread_waits: std.atomic.Value(?*const waits.Ledger) = .init(null),
     running: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
@@ -694,6 +699,8 @@ pub const Keeper = struct {
             return;
         }
         self.wake();
+        const named = waits.name(.keeper_room, "");
+        defer named.end();
         self.room_mutex.lockUncancelable(self.io);
         defer self.room_mutex.unlock(self.io);
         self.waiting_room.store(true, .seq_cst);
@@ -723,7 +730,7 @@ pub const Keeper = struct {
     /// Hands over rows of a table. They are copied, and go to the log and the table in this order.
     pub fn put(self: *Keeper, table: Table, writes: []const table_module.Write) storage.Error!void {
         for (writes) |entry| if (entry.key.len == 0 or entry.key.len > table_module.maximum_key) return error.InvalidArgument;
-        self.producing.lockUncancelable(self.io);
+        self.takeTurn();
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
         const number = try self.numberOf(table);
@@ -767,10 +774,22 @@ pub const Keeper = struct {
         return self.tables_count - 1;
     }
 
+    /// What the keeper's thread slept on so far, while it runs.
+    pub fn threadWaits(self: *const Keeper) ?*const waits.Ledger {
+        return self.thread_waits.load(.acquire);
+    }
+
+    /// The turn to hand over, its wait named while another thread has it.
+    fn takeTurn(self: *Keeper) void {
+        const named = waits.name(.keeper_turn, "");
+        defer named.end();
+        self.producing.lockUncancelable(self.io);
+    }
+
     /// Has the keeper do something, in its place, and waits for it.
     pub fn call(self: *Keeper, request: *Call) void {
         {
-            self.producing.lockUncancelable(self.io);
+            self.takeTurn();
             defer self.producing.unlock(self.io);
             const bytes = self.reserve(entry_bytes) catch {
                 // Failed: nothing is applied any more, and reading what there is does no harm.
@@ -785,12 +804,14 @@ pub const Keeper = struct {
             while (!request.done.isSet()) if (!self.step(std.math.maxInt(usize)) and !request.done.isSet()) @panic("keeper: a call nothing answers");
             return;
         }
+        const named = waits.name(.keeper_call, request.detail);
+        defer named.end();
         request.done.waitUncancelable(self.io);
     }
 
     fn journalCommit(context: *anyopaque, tick: u64) storage.Error!storage.CommitId {
         const self: *Keeper = @ptrCast(@alignCast(context));
-        self.producing.lockUncancelable(self.io);
+        self.takeTurn();
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
         if (tick < self.tick.load(.monotonic)) return error.InvalidArgument;
@@ -814,6 +835,8 @@ pub const Keeper = struct {
             }
             return;
         }
+        const named = waits.name(.keeper_sync, "");
+        defer named.end();
         self.synced_mutex.lockUncancelable(self.io);
         defer self.synced_mutex.unlock(self.io);
         while (self.synced.load(.acquire) < @backingInt(through)) {
@@ -839,6 +862,8 @@ pub const Keeper = struct {
         _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("keeper"), 0, 0, 0);
         self.thread_id.store(std.Thread.getCurrentId(), .release);
         defer self.thread_id.store(0, .release);
+        self.thread_waits.store(waits.mine(), .release);
+        defer self.thread_waits.store(null, .release);
         self.execute() catch |err| {
             self.fail(err);
             // Whoever waits for a call is answered all the same.

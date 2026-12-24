@@ -40,7 +40,13 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
         /// WAL's budget, or a row of it failing a check stops the server with its error, which exits
         /// the process non-zero, and a line naming the file for the operator to restore, free space
         /// for, give more pages, or keep as it is.
-        pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
+        pub fn run(memory: *lightning_rod.Memory, process_init: std.process.Init, options: Options, environment: anytype) !void {
+            // Each thread counts what it sleeps on, so that a tick that stood still says what it
+            // waited for.
+            var counting: storage.system.waits.Counting = undefined;
+            counting.init(process_init.io);
+            var init = process_init;
+            init.io = counting.io();
             var damage: storage.Damage = .{};
             // The tick under way when serving failed, none while the world opened.
             var tick: ?u64 = null;
@@ -142,11 +148,10 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 try maintenance.check();
                 if (process.keeper) |keeper| try keeper.check();
                 {
-                    const before = if (thread_times) |fd| host.timing.ThreadTimes.read(fd) else null;
+                    const keeper_waits = if (process.keeper) |keeper| keeper.threadWaits() else null;
+                    const watch = if (thread_times) |fd| host.timing.ThreadTimes.Watch.begin(fd, keeper_waits) else null;
                     const started = std.Io.Clock.now(.awake, init.io).nanoseconds;
-                    defer if (before) |times| if (host.timing.ThreadTimes.read(thread_times.?)) |after| {
-                        times.reportStall(after, simulation.completed_tick, @intCast(std.Io.Clock.now(.awake, init.io).nanoseconds - started));
-                    };
+                    defer if (watch) |watching| watching.end(thread_times.?, keeper_waits, simulation.completed_tick, @intCast(std.Io.Clock.now(.awake, init.io).nanoseconds - started));
                     const tick = simulation.server_tick.start();
                     defer tick.end();
                     simulation.tick(.now(init.io)) catch |err| {

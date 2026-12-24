@@ -772,7 +772,7 @@ pub const Table = struct {
                 }
             };
             var asked: Asked = .{ .table = self, .requests = requests, .lengths = lengths, .output = packed_output };
-            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run, .detail = self.space.store.spaceName(self.space.id) };
             keeper.call(&call);
             return asked.result;
         }
@@ -1472,7 +1472,7 @@ pub const Table = struct {
                 }
             };
             var asked: Asked = .{ .table = self, .scans = scans };
-            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run, .detail = self.space.store.spaceName(self.space.id) };
             keeper.call(&call);
             return asked.result;
         }
@@ -1499,7 +1499,7 @@ pub const Table = struct {
                 }
             };
             var asked: Asked = .{ .table = self, .cursor = cursor, .output = output };
-            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run, .detail = self.space.store.spaceName(self.space.id) };
             keeper.call(&call);
             return asked.result;
         }

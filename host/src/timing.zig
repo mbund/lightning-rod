@@ -1,4 +1,5 @@
 const std = @import("std");
+const waits = @import("storage").system.waits;
 
 pub const tick_ns = 50 * std.time.ns_per_ms;
 pub const shutdown_ns = 5 * std.time.ns_per_s;
@@ -226,11 +227,33 @@ pub const ThreadTimes = struct {
         return .{ .ran_ns = ran, .queued_ns = queued, .slept_ns = wall_ns -| ran -| queued };
     }
 
-    pub fn reportStall(before: ThreadTimes, after: ThreadTimes, tick: u64, wall_ns: u64) void {
-        const stalled = stall(before, after, wall_ns) orelse return;
-        const ms = std.time.ns_per_ms;
-        std.log.warn("event=tick_stalled tick={d} wall_ms={d} ran_ms={d} queued_ms={d} slept_ms={d}", .{ tick, wall_ns / ms, stalled.ran_ns / ms, stalled.queued_ns / ms, stalled.slept_ns / ms });
-    }
+    /// A tick watched from its start: its thread's times, and what it and the keeper's thread had
+    /// slept on so far. A tick that stood still logs what it slept on, the longest named wait and
+    /// what that named, and what the keeper slept on meanwhile.
+    pub const Watch = struct {
+        times: ThreadTimes,
+        waited: waits.Ledger.Snapshot,
+        keeper: ?waits.Ledger.Snapshot,
+
+        pub fn begin(fd: std.os.linux.fd_t, keeper: ?*const waits.Ledger) ?Watch {
+            const times = read(fd) orelse return null;
+            _ = waits.takeLongest();
+            return .{ .times = times, .waited = waits.mine().snapshot(), .keeper = if (keeper) |ledger| ledger.snapshot() else null };
+        }
+
+        pub fn end(self: Watch, fd: std.os.linux.fd_t, keeper: ?*const waits.Ledger, tick: u64, wall_ns: u64) void {
+            const after = read(fd) orelse return;
+            const stalled = stall(self.times, after, wall_ns) orelse return;
+            const waited = waits.mine().snapshot().since(self.waited);
+            const longest = waits.takeLongest();
+            const zero: waits.Ledger.Snapshot = .{ .ns = @splat(0) };
+            const keeper_waited = if (self.keeper) |then| if (keeper) |ledger| ledger.snapshot().since(then) else zero else zero;
+            const ms = std.time.ns_per_ms;
+            const uncounted = stalled.slept_ns -| waited.total();
+            const of = if (longest.detail.len == 0) "-" else longest.detail;
+            std.log.warn("event=tick_stalled tick={d} wall_ms={d} ran_ms={d} queued_ms={d} slept_ms={d} waited={f} uncounted_ms={d} longest={t} longest_ms={d} longest_of={s} keeper_waited={f}", .{ tick, wall_ns / ms, stalled.ran_ns / ms, stalled.queued_ns / ms, stalled.slept_ns / ms, waited, uncounted / ms, longest.wait, longest.ns / ms, of, keeper_waited });
+        }
+    };
 };
 
 test "a tick's thread times come from schedstat" {

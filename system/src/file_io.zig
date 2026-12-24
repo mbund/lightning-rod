@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
+const sleeps = @import("waits.zig");
 
 /// One batch owns its buffers until poll reports completion, including on failure.
 pub const FileBatch = struct {
@@ -291,6 +292,8 @@ pub const FileBatch = struct {
                 self.completeDue();
                 continue;
             }
+            const slept = sleeps.sleeping(.file);
+            defer slept.end();
             if (deadline) |until| {
                 const remaining = until.raw.nanoseconds - std.Io.Clock.now(until.clock, self.io).nanoseconds;
                 if (remaining <= 0) return error.Timeout;

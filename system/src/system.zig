@@ -1,6 +1,7 @@
 pub const FileBatch = @import("file_io.zig").FileBatch;
 pub const Memory = @import("memory.zig").Memory;
 pub const work = @import("work.zig");
+pub const waits = @import("waits.zig");
 pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
 /// Room a bound sizes, written only up to a high-water mark as it is used.
@@ -28,6 +29,7 @@ pub const model = @import("model.zig");
 
 test {
     _ = @import("work.zig");
+    _ = @import("waits.zig");
     _ = @import("batch_index.zig");
     _ = @import("pages.zig");
     _ = @import("sorted.zig");

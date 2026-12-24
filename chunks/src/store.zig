@@ -189,8 +189,16 @@ pub const Store = struct {
                 workspace.busy = true;
                 return .{ .owner = self, .workspace = workspace };
             };
-            self.available.waitUncancelable(self.io, &self.mutex);
+            self.awaitAvailable();
         }
+    }
+
+    /// Sleeps, under the mutex, until another thread frees what this one waits for: a workspace, a
+    /// group it fills, or room its leases pin.
+    fn awaitAvailable(self: *Store) void {
+        const named = storage.system.waits.name(.chunk_store, "");
+        defer named.end();
+        self.available.waitUncancelable(self.io, &self.mutex);
     }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, space: storage.Space, capacity: usize, registry: *metrics.Registry, table_resources: *records.Resources, options: Options) !Store {
@@ -1078,13 +1086,13 @@ pub const Store = struct {
                     if (self.bases.lookup.get(key)) |slot| if (self.mutating[slot]) break true;
                 } else false;
                 if (!blocked) break;
-                self.available.waitUncancelable(self.io, &self.mutex);
+                self.awaitAvailable();
             };
             const reservation = try self.bases.reserveMany(keys, held, &workspace.victims, self.bases.physical_capacity);
             switch (reservation) {
                 .blocked => {
                     if (!(self.readers > @intFromBool(!writer) or (!writer and self.writing))) return error.CachePinned;
-                    self.available.waitUncancelable(self.io, &self.mutex);
+                    self.awaitAvailable();
                     continue;
                 },
                 .ready => break,
@@ -1119,7 +1127,7 @@ pub const Store = struct {
             }
             if (loading == 0) {
                 if (!waiting) break;
-                self.available.waitUncancelable(self.io, &self.mutex);
+                self.awaitAvailable();
                 continue;
             }
             self.mutex.unlock(self.io);
@@ -1155,7 +1163,7 @@ pub const Store = struct {
                         },
                         .blocked => {
                             if (!(self.readers > @intFromBool(!writer) or (!writer and self.writing))) return error.CachePinned;
-                            self.available.waitUncancelable(self.io, &self.mutex);
+                            self.awaitAvailable();
                         },
                     }
                 }
@@ -1245,7 +1253,7 @@ pub const Store = struct {
     fn beginWrite(self: *Store) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.writing) self.available.waitUncancelable(self.io, &self.mutex);
+        while (self.writing) self.awaitAvailable();
         self.writing = true;
     }
 
@@ -1559,7 +1567,7 @@ pub const Store = struct {
                     .writeback => |dirty| try self.writeTilesLocked(dirty),
                     .blocked => {
                         if (self.readers == 0) return error.CachePinned;
-                        self.available.waitUncancelable(self.io, &self.mutex);
+                        self.awaitAvailable();
                     },
                 }
             }

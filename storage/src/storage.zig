@@ -1519,6 +1519,10 @@ pub const Store = struct {
             assert(kind == .read or self.writer == thread);
             return .{ .store = self, .kind = kind, .owns = false };
         }
+        // Another thread inside the store, as the keeper writing pages or maintenance copying them,
+        // holds this one until it leaves.
+        const named = system.waits.name(.store, @tagName(kind));
+        defer named.end();
         if (kind == .pages) self.resources.buffers_mutex.lockUncancelable(self.io);
         self.mutex.lockUncancelable(self.io);
         if (kind != .read) while (self.writer != 0) self.writer_available.waitUncancelable(self.io, &self.mutex);
