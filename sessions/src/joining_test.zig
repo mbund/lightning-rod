@@ -512,7 +512,7 @@ test "a player who comes back in the next tick, or the same, has what was last w
     }
 }
 
-test "a tick replayed has the rows of who joins in it" {
+test "a tick replayed asks for rows where the recorded one did, and has those of who joins in it" {
     var deterministic: system.DeterministicIo = try .init(testing.allocator, .{});
     defer deterministic.deinit();
     var again_deterministic: system.DeterministicIo = try .init(testing.allocator, .{});
@@ -529,23 +529,30 @@ test "a tick replayed has the rows of who joins in it" {
     try inputs.allocate(live.arena.allocator(), deterministic.io());
 
     const handle = try live.join(0, 7);
-    _ = try live.begin(false);
-    live.end();
-    live.workspaces.players.take();
-    inputs.begin(1, 0);
-    live.service.beginRecorded(&inputs);
-    try testing.expectEqual(1, live.service.input_events.len);
-    try live.expectRow(7, "seven");
-    try inputs.finish();
-    const record = try live.arena.allocator().dupe(u8, inputs.record());
-    live.end();
+    var kept: [2][]const u8 = undefined;
+    for (&kept, 1..) |*record, tick| {
+        live.workspaces.players.take();
+        inputs.begin(tick, 0);
+        live.service.beginRecorded(&inputs);
+        try testing.expectEqual(tick - 1, live.service.input_events.len);
+        if (tick == 2) try live.expectRow(7, "seven");
+        try inputs.finish();
+        record.* = try live.arena.allocator().dupe(u8, inputs.record());
+        live.end();
+        try testing.expectEqual(1, live.workspaces.players.asked);
+    }
 
-    // Nobody asked there: the record says who joins, and the tick has their rows as it runs.
-    try inputs.load(record);
-    worlds[1].workspaces.players.take();
-    worlds[1].service.beginRecorded(&inputs);
-    try testing.expectEqual(1, worlds[1].service.input_events.len);
-    try testing.expectEqual(handle, worlds[1].service.input_events[0].joined.handle);
-    try worlds[1].expectRow(7, "seven");
-    worlds[1].end();
+    // The first tick's record says whom it asked for, and the second's who joins.
+    for (kept, 1..) |record, tick| {
+        try inputs.load(record);
+        worlds[1].workspaces.players.take();
+        worlds[1].service.beginRecorded(&inputs);
+        try testing.expectEqual(tick - 1, worlds[1].service.input_events.len);
+        if (tick == 2) {
+            try testing.expectEqual(handle, worlds[1].service.input_events[0].joined.handle);
+            try worlds[1].expectRow(7, "seven");
+        }
+        worlds[1].end();
+        try testing.expectEqual(1, worlds[1].workspaces.players.asked);
+    }
 }
