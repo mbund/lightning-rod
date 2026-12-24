@@ -72,13 +72,12 @@ pub const Generation = struct {
     sequence: u64 = 0,
     last_player: usize = std.math.maxInt(usize),
     work_limits: work.Limits = default_work,
-    next_worker: usize = 0,
     ready_count: std.atomic.Value(usize) = .init(0),
     source: ?chunks.Source = null,
     /// Sections being generated, by a worker or by whoever waits.
     running_count: usize = 0,
-    /// The bells of the workers, no more than a server has.
-    workers: [Worker.count_max]?*Bell = @splat(null),
+    /// No more than a server has.
+    workers: [Worker.count_max]?*Worker = @splat(null),
     completion: std.Io.Condition = .init,
     completion_version: u64 = 0,
     /// Rung as sections are done.
@@ -521,15 +520,26 @@ pub const Generation = struct {
     }
 
     pub fn processOne(self: *Generation, io: std.Io) !bool {
-        return try self.process(io, false, 1, null) != 0;
+        return try self.process(io, .{ .maximum = 1 }) != 0;
     }
 
     pub fn processBatch(self: *Generation, io: std.Io) !usize {
-        return self.process(io, false, batch_max, null);
+        return self.process(io, .{});
     }
 
-    fn process(self: *Generation, io: std.Io, required_only: bool, maximum: usize, observed: ?u64) !usize {
-        assert(maximum > 0 and maximum <= batch_max);
+    const Take = struct {
+        required_only: bool = false,
+        maximum: usize = batch_max,
+        /// Nothing, if the queue is past this version.
+        observed: ?u64 = null,
+        /// Who takes, to be rung for the next section once there is nothing left.
+        worker: ?*Worker = null,
+    };
+
+    /// Generates several sections, each taken as it is begun: those not begun stay queued, for
+    /// whoever is free first. How many.
+    fn process(self: *Generation, io: std.Io, how: Take) !usize {
+        assert(how.maximum > 0 and how.maximum <= batch_max);
         var count: usize = 0;
         var generated: usize = 0;
         var timing: metrics.Span = .{};
@@ -541,41 +551,34 @@ pub const Generation = struct {
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (observed) |expected| if (self.completion_version != expected) return 0;
-        var workers: usize = 0;
-        for (self.workers) |bell| workers += @intFromBool(bell != null);
-        const share = std.math.divCeil(usize, self.queued_count, @max(workers, 1)) catch unreachable;
-        const allowance = self.work_limits.maximum(self.owner_count) catch unreachable;
-        const limit = @min(maximum, share, allowance.operations, allowance.bytes / section_bytes);
-        if (limit == 0) return 0;
-        var requests: [batch_max]chunks.Source.Request = undefined;
-        while (count < limit and self.queued_count != 0) {
-            const index = self.pick(required_only) orelse break;
+        if (how.observed) |expected| if (self.completion_version != expected) return 0;
+        if (how.worker) |worker| worker.idle = false;
+        const allowance = self.work_limits.maximum(@max(self.owner_count, 1)) catch unreachable;
+        const limit = @min(how.maximum, allowance.operations, allowance.bytes / section_bytes);
+        while (count < limit) : (count += 1) {
+            const index = self.pick(how.required_only) orelse {
+                if (how.worker) |worker| worker.idle = true;
+                break;
+            };
             const slot = &self.slots[index];
             self.dequeue(index);
             slot.state = .running;
             self.queued_count -= 1;
             self.running_count += 1;
             self.last_player = slot.priority.player;
-            requests[count] = .{ .section = slot.section, .output = slot.destination, .token = index };
-            count += 1;
-        }
-        if (count == 0) return 0;
-        self.mutex.unlock(self.io);
-        timing = self.duration.start();
-        cpu = self.cpu.start();
-        self.source.?.readMany(io, .{ .requests = requests[0..count], .owner = self });
-        self.mutex.lockUncancelable(self.io);
-        var canceled = false;
-        for (requests[0..count]) |request| {
-            assert(request.completed);
-            if (request.result) |_| {
-                generated += 1;
-            } else |err| if (err == error.Canceled) {
-                canceled = true;
+            var requests: [1]chunks.Source.Request = .{.{ .section = slot.section, .output = slot.destination, .token = index }};
+            self.mutex.unlock(self.io);
+            if (count == 0) {
+                timing = self.duration.start();
+                cpu = self.cpu.start();
             }
+            self.source.?.readMany(io, .{ .requests = &requests, .owner = self });
+            self.mutex.lockUncancelable(self.io);
+            assert(requests[0].completed);
+            if (requests[0].result) |_| {
+                generated += 1;
+            } else |err| if (err == error.Canceled) return err;
         }
-        if (canceled) return error.Canceled;
         return count;
     }
 
@@ -642,7 +645,7 @@ pub const Generation = struct {
     /// required is generated here if no worker took it yet. With none of it queued or under way, what
     /// the waiter needs wants a slot that streaming sections hold, so those are generated.
     pub fn wait(self: *Generation, io: std.Io, expected: u64) !void {
-        if (try self.process(io, true, batch_max, expected) != 0) return;
+        if (try self.process(io, .{ .required_only = true, .observed = expected }) != 0) return;
         while (true) {
             {
                 self.mutex.lockUncancelable(self.io);
@@ -654,39 +657,44 @@ pub const Generation = struct {
                 }
                 if (self.queued_count == 0) return error.GenerationStalled;
             }
-            _ = try self.process(io, false, batch_max, expected);
+            _ = try self.process(io, .{ .observed = expected });
         }
     }
 
-    /// Has a worker's bell rung for work until it unsubscribes. A batch is its share of what is queued.
-    fn subscribe(self: *Generation, bell: *Bell) void {
+    /// Has a worker rung for work until it unsubscribes.
+    fn subscribe(self: *Generation, worker: *Worker) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (&self.workers) |*slot| if (slot.* == null) {
-            slot.* = bell;
-            if (self.queued_count != 0) bell.set(self.io);
-            return;
-        };
-        unreachable;
+        const place = for (&self.workers) |*place| {
+            if (place.* == null) break place;
+        } else unreachable;
+        place.* = worker;
+        worker.idle = true;
+        self.signalWork();
     }
 
-    fn unsubscribe(self: *Generation, bell: *Bell) void {
+    fn unsubscribe(self: *Generation, worker: *Worker) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (&self.workers) |*slot| if (slot.* == bell) {
-            slot.* = null;
+        for (&self.workers) |*place| if (place.* == worker) {
+            place.* = null;
         };
+        // What it was rung for is another's now.
+        self.signalWork();
     }
 
+    /// Rings an idle worker for each section queued. One that is busy looks again before it sleeps,
+    /// so a section with nobody rung for it is taken by whoever is done first.
     fn signalWork(self: *Generation) void {
         var left = self.queued_count;
-        for (0..self.workers.len) |offset| {
-            const bell = self.workers[(self.next_worker + offset) % self.workers.len] orelse continue;
-            if (left == 0) break;
-            bell.set(self.io);
+        for (self.workers) |place| {
+            if (left == 0) return;
+            const worker = place orelse continue;
+            if (!worker.idle) continue;
+            worker.idle = false;
+            worker.bell.set(self.io);
             left -= 1;
         }
-        self.next_worker = (self.next_worker + 1) % self.workers.len;
     }
 };
 
@@ -697,6 +705,8 @@ pub const Worker = struct {
     queue: *Generation,
     name: [15:0]u8 = @splat(0),
     bell: Bell = .{},
+    /// Found nothing queued, and not rung since. The queue's, under its mutex.
+    idle: bool = false,
 
     pub fn part(self: *Worker, index: usize) Part {
         _ = std.fmt.bufPrint(&self.name, "generation {d}", .{index}) catch unreachable;
@@ -705,17 +715,17 @@ pub const Worker = struct {
 
     /// One of the queue's workers until it ends, after which the queue knows nothing of it.
     fn begin(self: *Worker) !void {
-        self.queue.subscribe(&self.bell);
+        self.queue.subscribe(self);
     }
 
     fn end(self: *Worker) void {
-        self.queue.unsubscribe(&self.bell);
+        self.queue.unsubscribe(self);
     }
 
     /// At rest, what is queued stays so, for when it goes on, or for whoever waits.
     fn step(self: *Worker, turn: Part.Turn) !Next {
         if (turn.resting) return .{ .rested = true };
-        return .{ .worked = try self.queue.processBatch(self.queue.io) != 0 };
+        return .{ .worked = try self.queue.process(self.queue.io, .{ .worker = self }) != 0 };
     }
 };
 
@@ -880,6 +890,99 @@ const Workers = struct {
         return error.NotGenerated;
     }
 };
+
+/// Two workers stepped by hand, and what comes while the first section of a round is generated.
+const Stepped = struct {
+    queue: *Generation,
+    workers: [2]Worker,
+    /// Who generates, set by whoever steps it.
+    busy: [2]bool = @splat(false),
+    generated: [2]usize = @splat(0),
+    current: usize = 0,
+    buffers: [2][section_bytes]u8 = undefined,
+    /// The other worker begins only once the first is busy.
+    late: bool = false,
+    arrives: bool = false,
+    outcome: anyerror!void = error.NotGenerated,
+
+    /// A turn of a loop with this worker alone: stepped if it was rung, until it finds nothing.
+    fn turn(self: *Stepped, worker: usize) !void {
+        if (!self.workers[worker].bell.hear()) return;
+        const before = self.current;
+        defer self.current = before;
+        self.current = worker;
+        self.busy[worker] = true;
+        defer self.busy[worker] = false;
+        while ((try self.workers[worker].step(.{ .rung = true, .resting = false })).worked) {}
+    }
+
+    fn submit(self: *Stepped, x: usize) !void {
+        try std.testing.expectEqual(1, self.queue.submit(&.{.{ .section = testSection(@intCast(x)), .destination = &self.buffers[x], .token = x }}, .{}));
+    }
+
+    fn read(self: *Stepped, _: std.Io, batch: chunks.Source.Batch) void {
+        for (batch.requests, 0..) |*request, index| {
+            self.generated[self.current] += 1;
+            if (request.section.x == 0) self.outcome = self.meanwhile();
+            request.result = chunks.uniform(7, request.output);
+            batch.complete(batch.requests[index..][0..1]);
+        }
+    }
+
+    /// One worker is busy for as long as this takes, and the other sleeps.
+    fn meanwhile(self: *Stepped) !void {
+        const other = 1 - self.current;
+        assert(!self.busy[other]);
+        if (self.late) try self.workers[other].begin();
+        if (self.arrives) try self.submit(1);
+        try self.turn(other);
+        if (self.generated[other] != 1) return error.SectionWaitedForABusyWorker;
+    }
+};
+
+test "no section waits in line while a worker sleeps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var notified: Bell = .{};
+    // One comes while a worker is busy, whichever was rung last, and both are there before the
+    // second worker is.
+    for ([_]bool{ false, true }) |late| {
+        const queue = try Generation.init(arena.allocator(), std.testing.io, 2, &notified, &registry);
+        var stepped: Stepped = .{ .queue = queue, .workers = @splat(.{ .queue = queue }), .late = late, .arrives = !late };
+        queue.setSource(chunks.Source.init(&stepped, Stepped.read));
+        try stepped.workers[0].begin();
+        if (!late) try stepped.workers[1].begin();
+        for (0..if (late) 1 else Worker.count_max + 1) |_| {
+            stepped.generated = @splat(0);
+            try stepped.submit(0);
+            if (late) try stepped.submit(1);
+            for (0..2) |worker| try stepped.turn(worker);
+            try stepped.outcome;
+            for (0..2) |x| queue.release(queue.take(testSection(@intCast(x))) orelse return error.NotGenerated);
+        }
+        for (&stepped.workers) |*worker| worker.end();
+    }
+}
+
+test "a worker that ends leaves what it was rung for to one that sleeps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var notified: Bell = .{};
+    const queue = try Generation.init(arena.allocator(), std.testing.io, 1, &notified, &registry);
+    var workers: [2]Worker = @splat(.{ .queue = queue });
+    for (&workers) |*worker| try worker.begin();
+    var destination: [section_bytes]u8 = undefined;
+    try std.testing.expectEqual(1, queue.submit(&.{.{ .section = testSection(0), .destination = &destination, .token = 0 }}, .{}));
+    const rung: usize = @intFromBool(workers[1].bell.isSet());
+    try std.testing.expect(workers[rung].bell.isSet() and !workers[1 - rung].bell.isSet());
+    workers[rung].end();
+    try std.testing.expect(workers[1 - rung].bell.isSet());
+    workers[1 - rung].end();
+}
 
 test "workers generate at once, and what they made is kept as they stop and go on" {
     if (builtin.single_threaded) return error.SkipZigTest;
