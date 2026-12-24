@@ -657,6 +657,116 @@ fn expectSections(store: *ChunkStore, keys: *const [8][16]u8, model: *const [8][
     }
 }
 
+test "groups written together learn their lengths as each written alone would" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 9 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 64 });
+    defer registry.deinit();
+    // More groups than one read of their overlay rows takes: one store is given them a write
+    // each, the other all in one.
+    const groups = 40;
+    const Opener = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        registry: *metrics.Registry,
+
+        fn open(self: @This(), disk: *storage.Store, store: *ChunkStore, path: []const u8) !void {
+            disk.* = try storage.Store.init(self.allocator, self.io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 4096 });
+            store.* = try ChunkStore.init(self.allocator, self.io, try disk.openSpace("chunks"), groups, self.registry, try records.Resources.init(self.allocator, self.io, .{ .readers = 1 }), .{ .side = 2 });
+        }
+    };
+    const opener: Opener = .{ .allocator = arena.allocator(), .io = io, .registry = &registry };
+    const paths = [2][]const u8{ "alone/world", "together/world" };
+    var disks: [2]storage.Store = undefined;
+    var stores: [2]ChunkStore = undefined;
+    for (&disks, &stores, paths) |*disk, *store, path| try opener.open(disk, store, path);
+    defer for (&disks) |*disk| disk.deinit();
+    var commits: u64 = 0;
+    try std.testing.expect(stores[1].window >= groups and groups * stores[1].section_count > 192);
+    // Two sections of each group, the groups side by side along x. A batch writes one of each
+    // group's, so the length of the other's overlay row is the one learnt.
+    const written = 2 * groups;
+    const model = try arena.allocator().create([written][4096]u16);
+    const sections = try arena.allocator().create([written][8193]u8);
+    const outputs = try arena.allocator().create([written][8193]u8);
+    var keys: [written][16]u8 = undefined;
+    var writes: [written]records.Write = undefined;
+    for (&keys, model, sections, &writes, 0..) |*key, *states, *section, *write, index| {
+        key.* = keyFor(index % 2);
+        std.mem.writeInt(i32, key[4..8], @intCast(index), .big);
+        @memset(states, @intCast(index));
+        section[0..3].* = .{ 0, @intCast(index), 0 };
+        write.* = .{ .key = key, .value = section[0..3] };
+    }
+    var random: std.Random.DefaultPrng = .init(13);
+    var merges: [2]usize = .{ 0, 0 };
+    for (0..40) |round| {
+        const batch = if (round == 0) writes[0..] else writes[0..groups];
+        if (round != 0) for (batch, 0..) |*write, group| {
+            const index = 2 * group + round % 2;
+            const states = &model[index];
+            const section = &sections[index];
+            for (0..random.random().uintLessThan(usize, 24) + 1) |_| states[random.random().uintLessThan(usize, 4096)] = random.random().uintLessThan(u16, 300);
+            section[0] = 1;
+            for (states, 0..) |state, at| std.mem.writeInt(u16, section[1 + at * 2 ..][0..2], state, .little);
+            write.* = .{ .key = &keys[index], .value = section };
+        };
+        for (batch) |*write| try stores[0].putBatch(write[0..1]);
+        try stores[1].putBatch(batch);
+        commits += 1;
+        for (&disks) |*disk| try disk.waitDurable(try disk.commit(commits));
+        for (&keys) |*key| {
+            const group = try stores[0].groupKey(key);
+            var layouts: [2]*const @TypeOf(stores[0].layouts[0]) = undefined;
+            for (&layouts, &stores) |*layout, *store| layout.* = for (store.layouts) |*each| {
+                if (std.mem.eql(u8, &each.key, &group)) break each;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expect(layouts[1].overlays_known);
+            try std.testing.expectEqual(layouts[0].overlays_known, layouts[1].overlays_known);
+            try std.testing.expectEqual(layouts[0].stored, layouts[1].stored);
+            try std.testing.expectEqual(layouts[0].overlay_sum, layouts[1].overlay_sum);
+            try std.testing.expectEqualSlices(u16, layouts[0].overlay_lengths[0..8], layouts[1].overlay_lengths[0..8]);
+            try std.testing.expectEqual(layouts[0].due, layouts[1].due);
+        }
+        // Opened again with overlay rows in place, so the next write learns their lengths.
+        const reopened = round % 10 == 5;
+        if (reopened) {
+            commits += 1;
+            for (&disks, &stores, paths) |*disk, *store, path| {
+                try store.flush();
+                try disk.waitDurable(try disk.commit(commits));
+                disk.deinit();
+                try opener.open(disk, store, path);
+            }
+        }
+        for (&stores, &merges) |*store, *merged| {
+            try store.flush();
+            if (!reopened) {
+                while (try store.prepareMerge()) merged.* += try store.publishPrepared();
+            }
+            while (true) {
+                const published = try store.publishPrepared();
+                if (published == 0) break;
+                merged.* += published;
+            }
+            var requests: [written]records.Get = undefined;
+            var lengths: [written]?usize = undefined;
+            for (&requests, &keys, outputs) |*request, *key, *output| request.* = .{ .key = key, .destination = output };
+            try store.decodeBatch(&requests, &lengths);
+            for (outputs, lengths, model) |output, length, states| {
+                const view: chunks.View = if (length.? == 3) .{ .uniform = std.mem.readInt(u16, output[1..3], .little) } else .{ .dense = output[1..8193] };
+                for (states, 0..) |state, index| try std.testing.expectEqual(state, view.get(@intCast(index)));
+            }
+        }
+        try std.testing.expectEqual(merges[0], merges[1]);
+    }
+    try std.testing.expect(merges[1] > groups);
+}
+
 test "biomes survive block overlays eviction consolidation and reopening" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

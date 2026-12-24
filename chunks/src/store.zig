@@ -101,10 +101,14 @@ pub const Store = struct {
         load: LoadWorkspace,
         eviction: [192]GroupCache.Lease,
         base_writes: [192]records.Write,
-        /// The overlay rows a group written after its load is asked the lengths of.
-        length_section_keys: [maximum_sections][16]u8,
-        length_keys: [maximum_sections][]const u8,
-        lengths: [maximum_sections]?usize,
+        /// The groups of a write asked their lengths, their base rows, and the overlay rows of
+        /// as many of them as one read takes.
+        length_groups: [192]u16,
+        length_base_keys: [192][]const u8,
+        length_bases: [192]?usize,
+        length_section_keys: [192][16]u8,
+        length_keys: [192][]const u8,
+        lengths: [192]?usize,
         publication_keys: [maximum_sections][16]u8,
         removals: [maximum_sections]records.Write,
         revision_keys: [revision_batch_max][13]u8,
@@ -1432,42 +1436,78 @@ pub const Store = struct {
 
     /// The lengths a group about to be written needs to know when it is due, read once since its
     /// load: its overlay rows, and its base since its load or its last write. Under `mutex`, which
-    /// it lets go while it reads. The groups stay held and marked mutating meanwhile.
+    /// it lets go while it reads. The groups stay held and marked mutating meanwhile. The groups of
+    /// a write are asked together, since each read is a turn of the keeper.
     fn learnLengths(self: *Store, held: []const GroupCache.Lease) !void {
         std.debug.assert(self.writing);
-        for (held) |lease| {
+        const writer = self.writer;
+        std.debug.assert(held.len <= writer.length_groups.len);
+        var pending: usize = 0;
+        for (held, 0..) |lease, group| {
             const layout = &self.layouts[lease.index];
             if (layout.overlays_known and layout.stored != null) continue;
             const key = lease.key();
             if (key.len != layout.key.len) return error.Corrupt;
             @memcpy(&layout.key, key);
-            const sections = self.writer.length_section_keys[0..self.section_count];
-            const keys = self.writer.length_keys[0..self.section_count];
-            const lengths = self.writer.lengths[0..self.section_count];
-            self.sectionKeys(&layout.key, sections);
-            for (keys, sections) |*slice, *section| slice.* = section;
-            var stored: [1]?usize = undefined;
-            const read_overlays = !layout.overlays_known;
+            writer.length_groups[pending] = @intCast(group);
+            writer.length_base_keys[pending] = &layout.key;
+            pending += 1;
+        }
+        if (pending == 0) return;
+        const groups = writer.length_groups[0..pending];
+        const sections = self.section_count;
+        const per_read = writer.lengths.len / sections;
+        std.debug.assert(per_read != 0);
+        // Every base in the first read, with the overlays of as many groups as it takes, then the
+        // overlays of the rest as many groups a read.
+        var begin: usize = 0;
+        var first = true;
+        while (first or begin < pending) : (first = false) {
+            var end = begin;
+            var asked: usize = 0;
+            while (end < pending and asked < per_read) : (end += 1) {
+                const layout = &self.layouts[held[groups[end]].index];
+                if (layout.overlays_known) continue;
+                self.sectionKeys(&layout.key, writer.length_section_keys[asked * sections ..][0..sections]);
+                asked += 1;
+            }
+            if (asked == 0 and !first) {
+                begin = end;
+                continue;
+            }
+            const keys = writer.length_keys[0 .. asked * sections];
+            for (keys, writer.length_section_keys[0..keys.len]) |*slice, *key| slice.* = key;
+            const lengths = writer.lengths[0..keys.len];
             self.mutex.unlock(self.io);
             const result = blk: {
                 self.table_lock.lockSharedUncancelable(self.io);
                 defer self.table_lock.unlockShared(self.io);
-                if (read_overlays) self.overlays.lengthsBatch(keys, lengths) catch |err| break :blk err;
-                break :blk self.bases.backend.table.lengthsBatch(&.{&layout.key}, &stored);
+                if (asked != 0) self.overlays.lengthsBatch(keys, lengths) catch |err| break :blk err;
+                if (first) self.bases.backend.table.lengthsBatch(writer.length_base_keys[0..pending], writer.length_bases[0..pending]) catch |err| break :blk err;
+                break :blk {};
             };
             self.mutex.lockUncancelable(self.io);
             try result;
-            if (read_overlays) {
+            var slot: usize = 0;
+            for (groups[begin..end]) |group| {
+                const layout = &self.layouts[held[group].index];
+                if (layout.overlays_known) continue;
                 layout.overlay_sum = 0;
-                for (layout.overlay_lengths[0..self.section_count], lengths) |*length, found| {
+                for (layout.overlay_lengths[0..sections], lengths[slot * sections ..][0..sections]) |*length, found| {
                     const bytes = found orelse 0;
                     if (bytes > overlay_bytes) return error.Corrupt;
                     length.* = @intCast(bytes);
                     layout.overlay_sum += bytes;
                 }
                 layout.overlays_known = true;
+                slot += 1;
             }
-            layout.stored = stored[0] orelse 0;
+            std.debug.assert(slot == asked);
+            begin = end;
+        }
+        for (groups, writer.length_bases[0..pending]) |group, stored| {
+            const layout = &self.layouts[held[group].index];
+            layout.stored = stored orelse 0;
             layout.due = isDue(layout);
         }
     }
