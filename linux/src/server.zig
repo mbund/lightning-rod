@@ -132,12 +132,21 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             defer network.stop();
             try process.ready();
             var schedule: host.timing.Schedule = .init(std.Io.Clock.now(.awake, init.io).nanoseconds);
+            const thread_times = host.timing.ThreadTimes.open();
+            defer if (thread_times) |fd| {
+                _ = std.os.linux.close(fd);
+            };
             while (!process.interrupted.requested()) {
                 try network.check();
                 try background.check();
                 try maintenance.check();
                 if (process.keeper) |keeper| try keeper.check();
                 {
+                    const before = if (thread_times) |fd| host.timing.ThreadTimes.read(fd) else null;
+                    const started = std.Io.Clock.now(.awake, init.io).nanoseconds;
+                    defer if (before) |times| if (host.timing.ThreadTimes.read(thread_times.?)) |after| {
+                        times.reportStall(after, simulation.completed_tick, @intCast(std.Io.Clock.now(.awake, init.io).nanoseconds - started));
+                    };
                     const tick = simulation.server_tick.start();
                     defer tick.end();
                     simulation.tick(.now(init.io)) catch |err| {

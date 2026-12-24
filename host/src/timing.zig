@@ -188,6 +188,69 @@ test "a sprint or a reload starts the schedule again from then" {
     try std.testing.expectEqual(0, run.skips);
 }
 
+/// The tick thread as the kernel counts it, from /proc/thread-self/schedstat: time it ran and time
+/// it waited for a CPU. What a tick took besides is time it slept, on a lock, a thread or the disk.
+pub const ThreadTimes = struct {
+    ran_ns: u64,
+    queued_ns: u64,
+
+    /// Opened on the thread it counts. Null where the kernel keeps no schedstat.
+    pub fn open() ?std.os.linux.fd_t {
+        const fd = std.os.linux.open("/proc/thread-self/schedstat", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(fd) != .SUCCESS) return null;
+        return @intCast(fd);
+    }
+
+    pub fn read(fd: std.os.linux.fd_t) ?ThreadTimes {
+        var buffer: [96]u8 = undefined;
+        const length = std.os.linux.pread(fd, &buffer, buffer.len, 0);
+        if (std.os.linux.errno(length) != .SUCCESS) return null;
+        return parse(buffer[0..length]);
+    }
+
+    fn parse(text: []const u8) ?ThreadTimes {
+        var fields = std.mem.tokenizeAny(u8, text, " \n");
+        const ran = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
+        const queued = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
+        return .{ .ran_ns = ran, .queued_ns = queued };
+    }
+
+    pub const Stall = struct { ran_ns: u64, queued_ns: u64, slept_ns: u64 };
+
+    /// A tick that stood still for longer than a whole tick: what it waited for says whether the
+    /// machine had no CPU for it or it slept on something.
+    pub fn stall(before: ThreadTimes, after: ThreadTimes, wall_ns: u64) ?Stall {
+        const ran = after.ran_ns -| before.ran_ns;
+        if (wall_ns -| ran <= tick_ns) return null;
+        const queued = after.queued_ns -| before.queued_ns;
+        return .{ .ran_ns = ran, .queued_ns = queued, .slept_ns = wall_ns -| ran -| queued };
+    }
+
+    pub fn reportStall(before: ThreadTimes, after: ThreadTimes, tick: u64, wall_ns: u64) void {
+        const stalled = stall(before, after, wall_ns) orelse return;
+        const ms = std.time.ns_per_ms;
+        std.log.warn("event=tick_stalled tick={d} wall_ms={d} ran_ms={d} queued_ms={d} slept_ms={d}", .{ tick, wall_ns / ms, stalled.ran_ns / ms, stalled.queued_ns / ms, stalled.slept_ns / ms });
+    }
+};
+
+test "a tick's thread times come from schedstat" {
+    try std.testing.expectEqual(ThreadTimes{ .ran_ns = 1234, .queued_ns = 56 }, ThreadTimes.parse("1234 56 7\n").?);
+    try std.testing.expectEqual(null, ThreadTimes.parse("1234\n"));
+    const ms = std.time.ns_per_ms;
+    const before: ThreadTimes = .{ .ran_ns = 1000 * ms, .queued_ns = 100 * ms };
+    // A long tick that ran all along is no stall, nor one that stood still for at most a tick.
+    try std.testing.expectEqual(null, ThreadTimes.stall(before, .{ .ran_ns = 1200 * ms, .queued_ns = 100 * ms }, 200 * ms));
+    try std.testing.expectEqual(null, ThreadTimes.stall(before, .{ .ran_ns = 1010 * ms, .queued_ns = 100 * ms }, 60 * ms));
+    try std.testing.expectEqual(ThreadTimes.Stall{ .ran_ns = 10 * ms, .queued_ns = 30 * ms, .slept_ns = 80 * ms }, ThreadTimes.stall(before, .{ .ran_ns = 1010 * ms, .queued_ns = 130 * ms }, 120 * ms).?);
+    const fd = ThreadTimes.open() orelse return error.SkipZigTest;
+    defer _ = std.os.linux.close(fd);
+    const first = ThreadTimes.read(fd).?;
+    var spin: u64 = 0;
+    for (0..1_000_000) |index| spin +%= index *% index;
+    std.mem.doNotOptimizeAway(spin);
+    try std.testing.expect(ThreadTimes.read(fd).?.ran_ns > first.ran_ns);
+}
+
 pub fn shutdownDeadline(io: std.Io) std.Io.Clock.Timestamp {
     return .{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + shutdown_ns } };
 }
