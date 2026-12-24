@@ -519,6 +519,8 @@ pub const Lighting = struct {
     /// Solves for nothing: none of the tile's frames kept, or its frames were all still current, as
     /// no block of its window changed since they were kept. Terrain thread, read once it is stopped.
     tiles_wasted: u64 = 0,
+    /// Frames made from handed light and the frame kept for the same blocks, nothing copied or baked.
+    frames_spliced: u64 = 0,
     /// The tick's: light in memory, for edits and gameplay.
     memory: ?*MemoryLight = null,
     config: Configuration,
@@ -618,6 +620,7 @@ pub const Lighting = struct {
         if (self.held) |held| switch (held) {
             .tile => {},
             .handed => |copied| _ = self.memory.?.releaseHanded(copied.handed.stamp),
+            .spliced => {},
         };
         self.held = null;
         if (self.memory) |memory| memory.changeRules();
@@ -823,6 +826,9 @@ pub const Lighting = struct {
         tile: struct { world: u32, x: i32, z: i32, solved: bool = false },
         /// The blocks around a column copied, to frame the light it was handed as it went.
         handed: struct { handed: memory_light.Handed, light: memory_light.Sections },
+        /// A frame made for handed light from the frame kept for its blocks, its light alone new:
+        /// done, waiting to be published.
+        spliced: struct { column: chunks.Light.Column, kept: bool },
     };
 
     /// What publishing what the window held ended with.
@@ -868,7 +874,7 @@ pub const Lighting = struct {
     pub fn solveTile(self: *Lighting) !bool {
         const held = if (self.held) |*held| switch (held.*) {
             .tile => |*copied| copied,
-            .handed => return false,
+            .handed, .spliced => return false,
         } else return false;
         if (held.solved) return false;
         try self.tiles.solve(std.math.maxInt(u32));
@@ -906,6 +912,12 @@ pub const Lighting = struct {
         const terrain = self.deps.chunks;
         assert(terrain.ownsCurrentThread());
         try terrain.writeBox(key.world, .{ key.x - 1, key.z - 1 }, .{ key.x + 1, key.z + 1 });
+        // Only its light changed since its frame was kept, by an edit beside: that frame is made
+        // again with the light handed, its blocks neither copied nor baked.
+        if (try self.spliceHanded(handed, &light, dimension)) |kept| {
+            self.held = .{ .spliced = .{ .column = .{ .world = key.world, .x = key.x, .z = key.z }, .kept = kept } };
+            return .copied;
+        }
         if (!try self.tiles.prepareInputsMode(terrain, key.world, key.x, key.z, dimension, .{}, .around)) return .waiting;
         self.held = .{ .handed = .{ .handed = handed, .light = light } };
         return .copied;
@@ -958,6 +970,10 @@ pub const Lighting = struct {
                 }
                 _ = self.tiles_kept.fetchAdd(1, .release);
                 return .{ .tile = .kept };
+            },
+            .spliced => |done| {
+                self.held = null;
+                return .{ .handed = .{ .column = done.column, .kept = done.kept } };
             },
             .handed => |*handed| {
                 self.held = null;
@@ -1253,15 +1269,57 @@ pub const Lighting = struct {
             }
         }
         try frame.heightmap(&heights);
-        for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..region.count + 2) |section| {
-            if (light) |held| switch (held.light[index][section]) {
-                .uniform => |level| @memset(frame.section(), @as(u8, level) * 17),
-                .dense => |levels| @memcpy(frame.section(), levels),
-            } else workspace.engine.packSection(layer, workspace.targetSection(section), frame.section());
+        if (light) |held| return try frameLight(frame, held, region.count);
+        for ([_]lighting.Layer{ .block, .sky }) |layer| for (0..region.count + 2) |section| {
+            workspace.engine.packSection(layer, workspace.targetSection(section), frame.section());
             try frame.commitSection();
         };
         _ = try frame.finish();
         return true;
+    }
+
+    /// Ends a frame with light held in memory, both layers.
+    fn frameLight(frame: *chunks.Light.Workspace, held: *const lighting.world_light.Sections, count: usize) !bool {
+        for (0..2) |index| for (0..count + 2) |section| switch (held.light[index][section]) {
+            .uniform => |level| frame.uniformSection(level),
+            .dense => |levels| {
+                @memcpy(frame.section(), levels);
+                try frame.commitSection();
+            },
+        };
+        _ = try frame.finish();
+        return true;
+    }
+
+    /// The frame for handed light of a column whose own blocks are those its kept frame was made
+    /// of, an edit beside having changed only its light: the kept frame's bytes before its light,
+    /// with the revisions of now and the light handed. Nothing is copied or baked. Null if there is
+    /// no such frame, or something around it waits to be written. Terrain thread.
+    fn spliceHanded(self: *Lighting, handed: memory_light.Handed, light: *const memory_light.Sections, dimension: worlds.Worlds.Dimension) !?bool {
+        const memory = self.memory.?;
+        const key = handed.key;
+        const column: chunks.Light.Column = .{ .world = key.world, .x = key.x, .z = key.z };
+        const minimum = dimension.minimumSection();
+        const count = dimension.sectionCount();
+        var dependency: [1]chunks.Light.Dependencies = undefined;
+        try self.deps.chunks.lightDependencies(&.{.{ .column = column, .minimum = minimum, .count = count }}, &dependency);
+        if (!dependency[0].clean) return null;
+        const region: Workspace.Region = .{ .world = key.world, .x = key.x, .z = key.z, .minimum = minimum, .count = count, .skylight = dimension.skylight };
+        const previous = self.lastView((try self.readLast(&.{column}, region))[0]) orelse return null;
+        if (previous.header.revisions[4] != dependency[0].revisions[4] or !self.validFrame(&previous, region)) return null;
+        self.tile_workspace.beginFrom(&previous, dependency[0].revisions);
+        assert(try frameLight(&self.tile_workspace, light, count));
+        const frame = try self.tile_workspace.finish();
+        const released = memory.releaseHanded(handed.stamp);
+        if (released == .trailing) self.tile_workspace.markTrailing();
+        const kept = released != .stale and try self.deps.chunks.putLight(column, dependency[0].revisions, frame);
+        if (kept) {
+            self.handed_frames.add(1);
+            self.frames_spliced += 1;
+            if (released == .trailing) self.trailing_frames.add(1);
+            _ = self.tiles_kept.fetchAdd(1, .release);
+        }
+        return kept;
     }
 
     /// Simulation thread. Skylight is raw propagation light. Time and weather belong to the caller.

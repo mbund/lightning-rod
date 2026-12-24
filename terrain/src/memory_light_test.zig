@@ -413,9 +413,17 @@ test "the light of columns many players' edits left frames stale goes to frames 
     // Apart, each in its own columns.
     for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 0);
     try fixture.settle();
+    // A section first written changes what the frames beside it read: each is written once
+    // before, as a world's sections are.
+    for (0..players) |slot| {
+        const x: i32 = @intCast(slot * 10 * 16 + 8);
+        try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = 20, .z = 8 }, .state = state("minecraft:stone") }}, .{});
+    }
+    try fixture.settle();
     // Each lights the middle of its column, which leaves the frames of the nine around it stale.
     fixture.handed_count = 0;
     const handed = fixture.memory().counters.handed;
+    const spliced = fixture.service.frames_spliced;
     for (0..players) |slot| {
         const x: i32 = @intCast(slot * 10 * 16 + 8);
         try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = 20, .z = 8 }, .state = state("minecraft:glowstone") }}, .{});
@@ -438,7 +446,9 @@ test "the light of columns many players' edits left frames stale goes to frames 
             return error.TestUnexpectedResult;
         }
     };
-    // And each is the frame its tile solved from blocks makes.
+    // The eight around each edit had only their light changed: their frames are the frames kept,
+    // the light new, nothing baked. And each is the frame its tile solved from blocks makes.
+    try testing.expect(fixture.service.frames_spliced - spliced >= players * 8);
     try testing.expect(try fixture.expectHandedSolved(allocator, &read) >= players * 9);
     // All of them go in one tick: their frames are made already, and stay those of their blocks.
     for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);

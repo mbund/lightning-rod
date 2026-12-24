@@ -314,6 +314,8 @@ pub const View = struct {
     terrain: [maximum_sections]?prepared.Section.Encoded = @splat(null),
     heightmap: ?Heightmap = null,
     metadata: ?Metadata = null,
+    /// Where its light begins: what comes before is of its blocks alone.
+    light_offset: usize = 0,
 
     pub fn layer(self: *const View, index: usize, section: usize) Layer {
         assert(index < 2 and section < @as(usize, self.header.count) + 2);
@@ -584,10 +586,51 @@ pub const Workspace = struct {
         return &self.plane;
     }
 
+    /// Begins a frame as the bytes of `previous` before its light, with these revisions: its
+    /// blocks, biomes, heightmap and metadata are those `previous` was made of, as its column's
+    /// own blocks are. Its light follows, a section at a time.
+    pub fn beginFrom(self: *Workspace, previous: *const View, revisions: [9]u64) void {
+        const length = previous.light_offset;
+        assert(length >= header_bytes and length <= previous.bytes.len and length <= self.raw.len);
+        @memcpy(self.raw[0..length], previous.bytes[0..length]);
+        self.raw[41] &= ~flag_trailing;
+        self.header_offset = prefix_bytes + if (previous.metadata) |metadata_| 32 + metadata_.bytes.len else @as(usize, 0);
+        for (revisions, 0..) |revision, index| std.mem.writeInt(u64, self.raw[self.header_offset + 4 + index * 8 ..][0..8], revision, .little);
+        self.biome_count = 0;
+        self.dictionary_count = 0;
+        self.reference = null;
+        self.run = 0;
+        self.cursor = length;
+        self.sections = @as(usize, previous.header.count) + 2;
+        self.written = 0;
+        self.terrain_written = self.sections - 2;
+        self.heightmap_written = true;
+        self.reserved = false;
+    }
+
+    /// A light section of one level, which needs no plane.
+    pub fn uniformSection(self: *Workspace, level: u4) void {
+        _ = self.section();
+        self.raw[self.cursor] = level;
+        self.cursor += 1;
+        self.written += 1;
+        self.reserved = false;
+    }
+
+    fn uniformPlane(plane: *const [layer_bytes]u8) bool {
+        const Lanes = @Vector(64, u8);
+        const first: Lanes = @splat(plane[0]);
+        var at: usize = 0;
+        while (at < layer_bytes) : (at += 64) {
+            if (!@reduce(.And, @as(Lanes, plane[at..][0..64].*) == first)) return false;
+        }
+        return true;
+    }
+
     pub fn commitSection(self: *Workspace) !void {
         assert(self.reserved);
         const first = self.plane[0];
-        const uniform = first & 15 == first >> 4 and std.mem.allEqual(u8, &self.plane, first);
+        const uniform = first & 15 == first >> 4 and uniformPlane(&self.plane);
         self.raw[self.cursor] = if (uniform) first & 15 else 16;
         self.cursor += 1;
         if (!uniform) {
@@ -735,6 +778,7 @@ pub const Workspace = struct {
             view.heightmap = .{ .sections = sections, .packet = .{ .bytes = raw[cursor..][0..heightmap_length], .decoded = @intCast(prepared.Heightmap.kinds.len * (2 + prepared.Heightmap.wordCount(count) * 8)), .checksum = checksum } };
             cursor += heightmap_length;
         }
+        view.light_offset = cursor;
         for (0..2) |layer| for (0..@as(usize, count) + 2) |section_index| {
             if (cursor == raw.len) return error.Corrupt;
             const tag = raw[cursor];
