@@ -272,6 +272,13 @@ test "a tick's thread times come from schedstat" {
     while (ThreadTimes.read(fd).?.ran_ns == first.ran_ns) _ = std.os.linux.sched_yield();
 }
 
+/// What a stop does, in order: a stop that never ends says by its last line where it stood.
+pub const StopStage = enum { network, light_handover, terrain, maintenance, generation, simulation, keeper, metrics, stopped };
+
+pub fn stopping(stage: StopStage) void {
+    std.log.info("event=stop_stage stage={t}", .{stage});
+}
+
 pub fn shutdownDeadline(io: std.Io) std.Io.Clock.Timestamp {
     return .{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + shutdown_ns } };
 }

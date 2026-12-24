@@ -122,10 +122,16 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             const generation = try Generation.init(memory.allocator("generation"), init.io, simulation.get(Chunks).generation, options.generation_workers);
             defer generation.deinit();
             try generation.start();
-            defer generation.stop();
+            defer {
+                host.timing.stopping(.generation);
+                generation.stop();
+            }
             var maintenance: storage.Maintenance = .{ .store = process.store };
             try maintenance.start();
-            defer maintenance.stop();
+            defer {
+                host.timing.stopping(.maintenance);
+                maintenance.stop();
+            }
             // The process stops it after the simulation's last commit, which goes through it.
             if (process.keeper) |keeper| try keeper.start();
             var background: ThreadedTerrain = .{
@@ -133,7 +139,10 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 .io = init.io,
             };
             try background.start();
-            defer background.stop();
+            defer {
+                host.timing.stopping(.terrain);
+                background.stop();
+            }
             try network.start();
             defer network.stop();
             try process.ready();
@@ -217,7 +226,9 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             // A clean stop: the terrain thread makes the light the tick had in memory into frames,
             // so a start after it solves none, then the threads stop and the simulation's stop
             // commit takes what terrain wrote meanwhile, the keeper last, as the process stops it.
+            host.timing.stopping(.network);
             network.stop();
+            host.timing.stopping(.light_handover);
             if (!process.damaged()) background.leave(host.timing.shutdownDeadline(init.io)) catch |err| {
                 // A full disk or damage it met is named, and stops the server as in a tick.
                 if (process.damaged()) return err;

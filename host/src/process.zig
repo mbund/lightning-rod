@@ -175,16 +175,23 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
         pub fn stop(self: *Self) !void {
             if (self.damaged()) return error.StoreDamaged;
             if (self.simulation.state == .failed) return error.TickFailed;
-            if (self.simulation.state != .closed) try timing.closeSimulation(self.simulation, self.io);
+            if (self.simulation.state != .closed) {
+                timing.stopping(.simulation);
+                try timing.closeSimulation(self.simulation, self.io);
+            }
             if (self.keeper) |keeper| {
                 std.debug.assert(!keeper.rows_since_commit.load(.acquire));
+                if (keeper.running.load(.acquire)) timing.stopping(.keeper);
                 keeper.stop();
                 try keeper.check();
             }
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.exporter) |*value| value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
+            if (self.exporter) |*value| {
+                timing.stopping(.metrics);
+                value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
+            }
             // A stop not made yet is made now. Once it failed nothing more is written over a
             // damaged file or a full disk, nor after a failed tick, whose rows the keeper may hold
             // uncommitted: the store keeps its last commit.
@@ -205,6 +212,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.reloading.deinit();
             if (self.executable) |path| self.allocator.free(path);
             self.allocator.destroy(self);
+            timing.stopping(.stopped);
         }
 
         pub fn ready(self: *Self) !void {
