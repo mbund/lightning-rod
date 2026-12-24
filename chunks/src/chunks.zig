@@ -31,9 +31,6 @@ const Backend = struct {
     pub fn putBatch(self: *Backend, writes: []const records.Write) !void {
         try self.store.putBatch(writes);
     }
-    pub fn flush(self: *Backend) !void {
-        try self.store.flush();
-    }
     pub fn fail(self: *Backend) void {
         self.store.fail();
     }
@@ -271,9 +268,6 @@ pub const Source = struct {
     }
 };
 
-/// Writebacks one background preparation may make before it yields.
-const background_writeback_attempts = 4;
-
 pub const Chunks = struct {
     pub const id = "lightning_rod:chunks";
 
@@ -293,9 +287,8 @@ pub const Chunks = struct {
         simulation_sections: usize = 64,
         /// Clients that may register a budget.
         clients: usize = 32,
+        /// Storage groups held decoded, beside those of readers that reserve their own.
         cache_groups: usize = 8,
-        /// Maximum groups per storage read batch.
-        storage_batch_groups: usize = 8,
         generation_work: storage.system.work.Limits = Generation.default_work,
         /// Side length of each persisted base group, measured in sections.
         storage_group_side: u8 = 4,
@@ -458,12 +451,7 @@ pub const Chunks = struct {
     budgeted: usize,
     edit_sections: usize,
     mutex: std.Io.Mutex = .init,
-    writeback_mutex: std.Io.Mutex = .init,
-    /// A pass found the write held and left its publish: a checkpoint lets it go and wakes it.
-    publish_missed: std.atomic.Value(bool) = .init(false),
     available: std.Io.Condition = .init,
-    writing: []bool,
-    writing_count: usize = 0,
     checkpoint_leases: []Cache.Lease,
     /// Sections `writeBox` pins while it writes them.
     box_leases: []Cache.Lease,
@@ -518,7 +506,6 @@ pub const Chunks = struct {
             .edit_sections = configuration.edit_sections,
             .cache = try Cache.init(allocator, io, .{ .store = try ChunkStore.allocate(allocator, io, deps.storage, configuration.cache_groups, deps.metrics, deps.record_workspaces.resources, .{
                 .side = configuration.storage_group_side,
-                .batch_groups = configuration.storage_batch_groups,
             }) }, .{
                 .metrics = deps.metrics,
                 .metrics_namespace = "chunks.cache",
@@ -534,14 +521,12 @@ pub const Chunks = struct {
             .generating_owner = try allocator.alloc(u8, configuration.cache_sections),
             .generating_slots = try allocator.alloc(usize, configuration.cache_sections),
             .generating_positions = try allocator.alloc(u32, configuration.cache_sections),
-            .writing = try allocator.alloc(bool, configuration.cache_sections),
             .checkpoint_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
             .box_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
             .read_workspaces = try ReadWorkspace.init(allocator, deps.record_workspaces.resources.readers.slots.len, @min(192, configuration.cache_sections)),
         };
         @memset(self.generating, null);
         @memset(self.generating_owner, unowned);
-        @memset(self.writing, false);
         // Edits and the simulation are the first clients. Their budgets are part of `budgeted` already.
         self.clients[edits_client] = .{ .name = "edits", .budget = configuration.edit_sections };
         self.clients[simulation_client] = .{ .name = "simulation", .budget = configuration.simulation_sections };
@@ -925,15 +910,9 @@ pub const Chunks = struct {
                 var victims: [batch]Cache.Lease = undefined;
                 const reservation = try self.cache.reserveMany(slices[0..count], cached[0..count], &victims, self.cache.entries.len);
                 switch (reservation) {
-                    .blocked => |shortfall| {
-                        assert(shortfall > 0 and shortfall <= count);
-                        // Every lease and every section generated for a preparation counts against
-                        // a budget, and budgets fit the cache. Only the pins a write holds on
-                        // sections nobody leases are left, and the write ends on its own.
-                        assert(std.mem.indexOfScalar(bool, self.writing, true) != null);
-                        self.waitAvailableLocked();
-                        continue;
-                    },
+                    // Every lease and every section generated for a preparation counts against a
+                    // budget, and budgets fit the cache.
+                    .blocked => unreachable,
                     .ready => break,
                     .writeback => |held| try self.writebackLocked(held),
                 }
@@ -1060,14 +1039,12 @@ pub const Chunks = struct {
     }
 
     fn flushDirtyLocked(self: *Chunks) !void {
-        while (self.writing_count != 0) self.waitAvailableLocked();
         if (self.cache.failed) return error.FailedTransaction;
-        // Pin the dirty snapshot before releasing the cache lock for I/O.
-        // Background fills published later belong to the next checkpoint.
+        // Writing changes what is dirty, so it is pinned first.
         var count: usize = 0;
         for (self.cache.entries, 0..) |entry, index| {
             if (!entry.dirty) continue;
-            assert(!entry.editing and !entry.filling and !self.writing[index]);
+            assert(!entry.editing and !entry.filling);
             self.checkpoint_leases[count] = self.cache.pin(index);
             count += 1;
         }
@@ -1081,6 +1058,8 @@ pub const Chunks = struct {
         }
     }
 
+    /// Writes dirty sections and lets go of them. The store copies them and nobody waits for it, so
+    /// the lock is held throughout: whoever reads one from here on reads what is written.
     fn writebackLocked(self: *Chunks, held: []const Cache.Lease) !void {
         assert(held.len > 0 and held.len <= 192);
         // Raised under the cache lock, so an edit applied earlier reads a smaller mark.
@@ -1088,26 +1067,10 @@ pub const Chunks = struct {
         var writes: [192]records.Write = undefined;
         for (held, writes[0..held.len]) |lease, *write| {
             assert(lease.cache == &self.cache and self.cache.entries[lease.index].dirty);
-            assert(!self.writing[lease.index]);
-            self.writing[lease.index] = true;
-            self.writing_count += 1;
             write.* = .{ .key = lease.key(), .value = lease.read() };
         }
-        self.mutex.unlock(self.io);
-        const result: anyerror!void = blk: {
-            self.writeback_mutex.lockUncancelable(self.io);
-            defer self.writeback_mutex.unlock(self.io);
-            self.cache.writeBack(writes[0..held.len]) catch |err| {
-                self.cache.backend.fail();
-                break :blk err;
-            };
-            break :blk {};
-        };
-        self.mutex.lockUncancelable(self.io);
+        const result = self.cache.writeBack(writes[0..held.len]);
         for (held) |lease| {
-            assert(self.writing[lease.index] and self.writing_count > 0);
-            self.writing[lease.index] = false;
-            self.writing_count -= 1;
             if (result) |_| {
                 lease.markWritten();
             } else |_| {}
@@ -1116,6 +1079,7 @@ pub const Chunks = struct {
         self.available.broadcast(self.io);
         result catch |err| {
             std.log.warn("event=chunk_write_failed reason={t}", .{err});
+            self.cache.backend.fail();
             self.cache.failed = true;
             return err;
         };
@@ -1164,7 +1128,7 @@ pub const Chunks = struct {
         // One read of the sections around a section spans two storage groups per axis, or
         // three when a group is a single section.
         const side = self.cache.backend.store.side;
-        try self.cache.backend.store.reservePipeline(allocator, if (side == 1) 27 else 8);
+        try self.reserveGroups(allocator, if (side == 1) 27 else 8);
         const opened = try topology.Topology.init(allocator, self.io, counted, counted.fingerprint(identity), capacity, mask_capacity, self.ready());
         opened.next = self.topologies;
         self.topologies = opened;
@@ -1418,9 +1382,9 @@ pub const Chunks = struct {
         return true;
     }
 
-    pub const GroupWindow = ChunkStore.GroupWindow;
-    pub fn createGroupWindow(self: *Chunks, allocator: std.mem.Allocator, groups: usize) !*GroupWindow {
-        return self.cache.backend.store.createGroupWindow(allocator, groups);
+    /// Room for the storage groups one more reader reads over and over. Startup only.
+    pub fn reserveGroups(self: *Chunks, allocator: std.mem.Allocator, groups: usize) !void {
+        return self.cache.backend.store.reserveTiles(allocator, groups);
     }
 
     /// The sections of columns, classified and kept for those that were not. Edits not written are seen.
@@ -1564,29 +1528,18 @@ pub const Chunks = struct {
         // The batch pins its fresh sections until it returns, including while I/O releases the lock.
         state.held += fresh;
         defer state.held -= fresh;
-        // A writeback cleans its victims, so the reservation is tried again at once. Returning
-        // instead lets an edit dirty a victim before the next call, and a request as large as
-        // the background capacity then never finds every victim clean.
-        var attempt: usize = 0;
-        while (true) : (attempt += 1) {
+        while (true) {
             var victims: [192]Cache.Lease = undefined;
             switch (try self.cache.reserveMany(slices[0..count], leases[0..count], &victims, self.cache.entries.len)) {
-                // Budgets fit the cache, so only writes, loads and generation in flight block.
+                // Budgets fit the cache, so only loads and generation in flight block.
                 // The batch returns and tries again on the next wake.
                 .blocked => {
                     state.turned_away += 1;
                     return;
                 },
                 .ready => break,
-                .writeback => |held| {
-                    try self.writebackLocked(held);
-                    // Only edits made while the write released the lock dirty victims again.
-                    if (attempt + 1 == background_writeback_attempts) {
-                        state.turned_away += 1;
-                        self.ready().set(self.io);
-                        return;
-                    }
-                },
+                // Its victims are clean then, and the lock was held: it is tried again at once.
+                .writeback => |held| try self.writebackLocked(held),
             }
         }
         defer for (leases[0..count]) |lease| lease.release();
@@ -1790,9 +1743,8 @@ pub const Chunks = struct {
         assert(self.ownsCurrentThread() and minimum[0] <= maximum[0] and minimum[1] <= maximum[1]);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.writing_count != 0) self.waitAvailableLocked();
         if (self.cache.failed) return error.FailedTransaction;
-        // Writing releases the lock and changes what is dirty, so the box's entries are pinned first.
+        // Writing changes what is dirty, so the box's entries are pinned first.
         var count: usize = 0;
         for (self.cache.dirty_entries.values()) |index| {
             const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
@@ -1801,7 +1753,7 @@ pub const Chunks = struct {
             const z = std.mem.readInt(i32, key[8..12], .big);
             if (x < minimum[0] or x > maximum[0] or z < minimum[1] or z > maximum[1]) continue;
             const entry = self.cache.entries[index];
-            assert(!entry.editing and !entry.filling and !self.writing[index]);
+            assert(!entry.editing and !entry.filling);
             if (count == self.box_leases.len) break;
             self.box_leases[count] = self.cache.pin(index);
             count += 1;
@@ -1824,19 +1776,9 @@ pub const Chunks = struct {
         self.checkpointing = true;
         defer self.checkpointing = false;
         try self.flushDirtyLocked();
-        self.mutex.unlock(self.io);
-        var tiles = false;
-        const result = blk: {
-            self.writeback_mutex.lockUncancelable(self.io);
-            defer self.writeback_mutex.unlock(self.io);
-            tiles = self.cache.backend.store.dirtyTiles() != 0;
-            break :blk self.cache.backend.flush();
-        };
-        self.mutex.lockUncancelable(self.io);
-        try result;
-        // The terrain thread wakes for tiles written, or for a publish it left while this held the
-        // write: an idle tick wakes it for nothing. Columns written woke it as they were.
-        if (tiles or self.publish_missed.swap(false, .acq_rel)) self.ready().set(self.io);
+        // The terrain thread merges what was written since it last looked: an idle tick wakes it for
+        // nothing.
+        if (self.cache.backend.store.unmerged.load(.acquire)) self.ready().set(self.io);
     }
 
     pub fn attach(self: *Chunks) void {
@@ -1868,13 +1810,9 @@ pub const Chunks = struct {
         const collected = self.collectGenerated();
         self.mutex.unlock(self.io);
         try collected;
-        var progressed = try self.cache.backend.store.prepareMerge();
+        var progressed = try self.cache.backend.store.merge();
         progressed = try self.answerTopologies() or progressed;
         if (self.column_loader) |queue| progressed = queue.poll() or progressed;
-        if (self.writeback_mutex.tryLock()) {
-            defer self.writeback_mutex.unlock(self.io);
-            progressed = try self.cache.backend.store.publishPrepared() != 0 or progressed;
-        } else self.publish_missed.store(true, .release);
         if (progressed) self.ready().set(self.io);
         return progressed;
     }

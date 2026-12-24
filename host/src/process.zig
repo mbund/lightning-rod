@@ -188,7 +188,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 timing.stopping(.simulation);
                 try timing.closeSimulation(self.simulation, self.io);
             }
-            std.debug.assert(!self.keeper.rows_since_commit.load(.acquire));
+            std.debug.assert(!self.keeper.uncommitted());
             if (self.keeper.running.load(.acquire)) timing.stopping(.keeper);
             self.keeper.stop();
             try self.keeper.check();

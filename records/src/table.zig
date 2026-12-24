@@ -993,7 +993,7 @@ pub const Table = struct {
     }
     pub fn putBatch(self: Table, writes: []const Write) storage.Error!void {
         if (writes.len == 0) return;
-        if (Keeper.of(self)) |keeper| return keeper.put(self, writes);
+        if (Keeper.writerOf(self)) |keeper| return keeper.put(self, writes);
         const mutation = self.space.mutate();
         defer mutation.end();
         errdefer self.fail();

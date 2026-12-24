@@ -1,18 +1,15 @@
 const std = @import("std");
 const storage = @import("storage");
-const Reserved = storage.system.Reserved;
+const Bytes = storage.system.Reserved(u8);
 const records = @import("records");
 const metrics = @import("metrics");
 const zstandard = @import("zstandard");
 const deflate = @import("deflate");
 const encoding = @import("encoding.zig");
 const patch = @import("patch.zig");
-const compressed = @import("compressed.zig");
 const light = @import("light.zig");
 const delivery = @import("delivery.zig");
 const classification = @import("classification.zig");
-const Merger = @import("merge.zig").Merger;
-const GroupCache = records.CacheWithValues(compressed.Backend, records.PooledValues);
 
 const maximum_sections = 64;
 const Projection = enum { encoded, decoded, classification };
@@ -41,56 +38,30 @@ const OverlayHeader = packed struct(u8) {
     biomes: bool = false,
 };
 
+/// The chunk store: the world's sections, and what is made of them, which its cache file keeps.
+///
+/// The world's own tables, and the groups of them held decoded, are touched in steps alone, on the
+/// keeper's thread: see `step`. A step waits for nothing, and whoever asks for one waits for it or, as
+/// a write does, for nothing either. The cache's tables have locks of their own, which no step takes.
 pub const Store = struct {
-    pub const Options = struct { side: u8, batch_groups: usize = 8 };
-    /// Groups the merger prepares at once.
-    const prepared_groups = 2;
-    const LoadWorkspace = struct {
-        victims: [192]GroupCache.Lease,
-        keys: [192][]const u8,
-        fills: [192]GroupCache.Fill,
-        sizes: [192]?usize,
-    };
-    const ReadWorkspace = struct {
-        busy: bool = false,
-        input: [192][]const u8 = undefined,
-        batch: Batch = .{},
-        leases: [192]GroupCache.Lease = undefined,
-        values: [192]?[]const u8 = undefined,
-        overlays: [192]records.Get = undefined,
-        lengths: [192]?usize = undefined,
-        states: [4096]u16 = undefined,
-        biomes: [64]u16 = undefined,
-        patch_bytes: [patch.maximum]u8 = undefined,
-        raw: [section_bytes]u8 = undefined,
-        classification_keys: [192][classification.key_bytes]u8 = undefined,
-        classifications: []u8,
-        classification_raw: []u8,
-        load: LoadWorkspace = undefined,
-    };
-    const ReadLease = struct {
-        owner: *Store,
-        workspace: *ReadWorkspace,
-
-        fn end(self: ReadLease) void {
-            self.owner.mutex.lockUncancelable(self.owner.io);
-            defer self.owner.mutex.unlock(self.owner.io);
-            std.debug.assert(self.workspace.busy);
-            self.workspace.busy = false;
-            self.owner.available.broadcast(self.owner.io);
-        }
-    };
-    const WriteWorkspace = struct {
+    pub const Options = struct { side: u8 };
+    /// What steps work with.
+    const Workspace = struct {
         input: [192][]const u8,
         batch: Batch,
-        leases: [192]GroupCache.Lease,
-        /// Groups of the batch being written that someone else held when room for the
-        /// write was reserved. They are patched and never written in place.
-        borrowed: [192]bool,
-        overlays: [192]records.Write,
+        slots: [192]u16,
+        /// The tiles being read, and what each has.
+        loading: [192]u16,
+        loading_keys: [192][]const u8,
+        frames: [192]?[]const u8,
+        complete: [192]bool,
+        overlay_reads: [192]records.Get,
+        lengths: [192]?usize,
+        overlay_writes: [192]records.Write,
+        /// The sections of one group.
+        section_keys: [maximum_sections][16]u8,
+        section_slices: [maximum_sections][]const u8,
         parts: [maximum_sections][]const u8,
-        locations: [maximum_sections]Location,
-        replaced: [maximum_sections]bool,
         /// The neighbours whose frames each write of the batch changes, by `light.Column.neighbors` index.
         neighbours: [192]u9,
         before: [4096]u16,
@@ -98,49 +69,67 @@ pub const Store = struct {
         old_biomes: [64]u16,
         new_biomes: [64]u16,
         raw: [section_bytes]u8,
-        load: LoadWorkspace,
-        eviction: [192]GroupCache.Lease,
-        base_writes: [192]records.Write,
-        /// The groups of a write asked their lengths, their base rows, and the overlay rows of
-        /// as many of them as one read takes.
-        length_groups: [192]u16,
-        length_base_keys: [192][]const u8,
-        length_bases: [192]?usize,
-        length_section_keys: [192][16]u8,
-        length_keys: [192][]const u8,
-        lengths: [192]?usize,
-        publication_keys: [maximum_sections][16]u8,
-        removals: [maximum_sections]records.Write,
+        patch_bytes: [patch.maximum]u8,
         revision_keys: [revision_batch_max][13]u8,
         revision_writes: [revision_batch_max]records.Write,
         revision_values: [revision_batch_max][8]u8,
         revision_reads: [revision_batch_max]records.Get,
         revision_lengths: [revision_batch_max]?usize,
-        light_record: []u8,
-        classification_keys: [][classification.key_bytes]u8,
-        classification_headers: [][classification.Header.maximum_size]u8,
-        classification_decoded: []classification.Header,
-        classification_reads: []records.Get,
-        classification_lengths: []?usize,
-        classifications: []u8,
-        classification_writes: []records.Write,
-        classification_source: []u8,
-        classification_results: []encoding.Classification,
     };
-    read_workspaces: []ReadWorkspace,
-    writer: *WriteWorkspace,
-    bases: GroupCache,
-    layouts: []Layout,
-    layout_builds: u64 = 0,
+    /// What reading classifications works with, under `derived_mutex`.
+    const ReadWorkspace = struct {
+        overlays: [192]records.Get,
+        lengths: [192]?usize,
+        classification_keys: [192][classification.key_bytes]u8,
+        classifications: []u8,
+        classification_raw: []u8,
+        codec: zstandard.Decompressor,
+    };
+    /// What writing to the cache works with, under `derived_tables` held exclusively.
+    const WriteWorkspace = struct {
+        light_record: []u8,
+        classification_keys: [][classification.key_bytes]u8 = &.{},
+        classification_headers: [][classification.Header.maximum_size]u8 = &.{},
+        classification_decoded: []classification.Header = &.{},
+        classification_reads: []records.Get = &.{},
+        classification_lengths: []?usize = &.{},
+        classifications: []u8 = &.{},
+        classification_writes: []records.Write = &.{},
+        classification_source: []u8 = &.{},
+        classification_results: []encoding.Classification = &.{},
+    };
+
+    // The keeper's, in steps.
+    bases: records.Table,
+    overlays: records.Table,
+    revisions: records.Table,
+    /// What clients are sent of block entities, by position: see `blockEntityKey`.
+    block_entities: records.Table,
+    tiles: []Tile,
+    tile_bytes: []u8,
+    /// Counts the uses of the tiles.
+    uses: u64 = 0,
+    work: *Workspace,
+    compressor: zstandard.Compressor,
+    decompressor: zstandard.Decompressor,
+    /// A group as it is put together, and its row.
+    scratch: []u8,
+    frame: []u8,
+    /// Overlay rows of a window, or base rows as they are read.
+    rows: []u8,
+
     side: u8,
     section_count: usize,
     header_bytes: usize,
     group_bytes: usize,
-    overlays: records.Table,
+    /// Sections one step reads or writes at most.
+    window: usize,
+    /// Sections were written since `merge` last looked for a group to merge.
+    unmerged: std.atomic.Value(bool) = .init(false),
+    io: std.Io,
+
     lights: records.Table,
-    revisions: records.Table,
-    /// What clients are sent of block entities, by position: see `blockEntityKey`.
-    block_entities: records.Table,
+    classifications: records.Table,
     derived: *storage.DiskCache,
     derived_mutex: std.Io.Mutex = .init,
     /// A write of the derived cache found the disk full: the owner's next poll stops with it.
@@ -152,15 +141,17 @@ pub const Store = struct {
     /// The cache had no place for this store when it opened: its names were all taken, or
     /// it had been dropped. The store never reads or writes it.
     derived_unplaced: bool = false,
-    derived_resets: metrics.Counter,
-    derived_disables: metrics.Counter,
     derived_tables: std.Io.RwLock = .init,
-    classifications: records.Table,
     classification_indices: ?*classification.Index = null,
     classification_bytes: usize = 0,
-    window: usize,
-    merger: *Merger,
-    prepared: metrics.Counter,
+    classifying: *ReadWorkspace,
+    writer: *WriteWorkspace,
+
+    derived_resets: metrics.Counter,
+    derived_disables: metrics.Counter,
+    loads: metrics.Counter,
+    decoding: metrics.Timer,
+    decoded_bytes: metrics.Counter,
     merged: metrics.Counter,
     merge_cpu: metrics.Timer,
     classification_reading: metrics.Timer,
@@ -168,38 +159,6 @@ pub const Store = struct {
     light_reading: metrics.Timer,
     classification_decoded_bytes: metrics.Counter,
     classification_header_reads: metrics.Counter,
-    scratch: []u8,
-    io: std.Io,
-    mutex: std.Io.Mutex = .init,
-    // Table pages mutate in place. Cached bases remain independent of this lock.
-    table_lock: std.Io.RwLock = .init,
-    available: std.Io.Condition = .init,
-    readers: usize = 0,
-    writing: bool = false,
-    mutating: []bool,
-    pipeline_capacity: usize = 0,
-    pipeline_pins: usize = 0,
-    group_windows: ?*GroupWindow = null,
-
-    fn acquireRead(self: *Store) ReadLease {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        while (true) {
-            for (self.read_workspaces) |*workspace| if (!workspace.busy) {
-                workspace.busy = true;
-                return .{ .owner = self, .workspace = workspace };
-            };
-            self.awaitAvailable();
-        }
-    }
-
-    /// Sleeps, under the mutex, until another thread frees what this one waits for: a workspace, a
-    /// group it fills, or room its leases pin.
-    fn awaitAvailable(self: *Store) void {
-        const named = storage.system.waits.name(.chunk_store, "");
-        defer named.end();
-        self.available.waitUncancelable(self.io, &self.mutex);
-    }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, space: storage.Space, capacity: usize, registry: *metrics.Registry, table_resources: *records.Resources, options: Options) !Store {
         var self = try allocate(allocator, io, space, capacity, registry, table_resources, options);
@@ -208,7 +167,7 @@ pub const Store = struct {
     }
 
     pub fn open(self: *Store) !void {
-        const space = self.bases.backend.table.space;
+        const space = self.bases.space;
         const root = try space.getRoot() orelse blk: {
             var ids: [1]storage.PageId = undefined;
             try space.allocatePages(&ids);
@@ -223,15 +182,14 @@ pub const Store = struct {
         try space.readPages(&.{.{ .id = root, .destination = &page }});
         if (!std.mem.eql(u8, page[0..8], format_magic)) return error.UnsupportedFormat;
         if (page[group_side_offset] != self.side) return error.UnsupportedFormat;
-        self.bases.backend.table.directory = root;
+        self.bases.directory = root;
         self.overlays.directory = root;
         self.revisions.directory = root;
         self.block_entities.directory = root;
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, space: storage.Space, capacity: usize, registry: *metrics.Registry, table_resources: *records.Resources, options: Options) !Store {
-        if (capacity == 0 or options.batch_groups == 0 or options.batch_groups > 192 or (options.side != 1 and options.side != 2 and options.side != 4)) return error.InvalidArgument;
-        const batch_groups = @min(capacity, options.batch_groups);
+        if (capacity == 0 or (options.side != 1 and options.side != 2 and options.side != 4)) return error.InvalidArgument;
         const section_count = @as(usize, options.side) * options.side * options.side;
         const header = 8 + section_count * 2;
         const maximum = header + section_count * section_bytes;
@@ -256,58 +214,65 @@ pub const Store = struct {
         // Each has a reader of its own, so that neither waits for the disk read of the other.
         const derived_resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
         const source_identity = (try space.revision()).identity;
-        const layouts = try allocator.alloc(Layout, try records.PooledValues.slots(capacity));
-        errdefer allocator.free(layouts);
-        @memset(layouts, .{});
-        const scratch = try allocator.alloc(u8, maximum);
-        errdefer allocator.free(scratch);
+        const tiles = try allocator.alloc(Tile, capacity);
+        errdefer allocator.free(tiles);
+        @memset(tiles, .{});
+        // Buffers are written before they are read, so they are reserved, not filled.
+        const tile_bytes = try Bytes.places(allocator, try std.math.mul(usize, capacity, maximum));
+        errdefer Bytes.release(allocator, tile_bytes);
+        const scratch = try Bytes.places(allocator, maximum);
+        errdefer Bytes.release(allocator, scratch);
+        const stride = zstandard.bound(maximum);
+        const frame = try Bytes.places(allocator, stride);
+        errdefer Bytes.release(allocator, frame);
+        const window: usize = @min(192, capacity * section_count);
+        const rows = try Bytes.places(allocator, @max(window * overlay_bytes, stride));
+        errdefer Bytes.release(allocator, rows);
+        const work = try allocator.create(Workspace);
+        errdefer allocator.destroy(work);
         const writer = try allocator.create(WriteWorkspace);
         errdefer allocator.destroy(writer);
-        writer.classifications = &.{};
-        writer.classification_keys = &.{};
-        writer.classification_headers = &.{};
-        writer.classification_decoded = &.{};
-        writer.classification_reads = &.{};
-        writer.classification_lengths = &.{};
-        writer.classification_writes = &.{};
-        writer.classification_source = &.{};
-        writer.classification_results = &.{};
         // A record is written whole before it is put.
-        writer.light_record = try Reserved(u8).places(allocator, light.maximum_bytes + delivery.Column.header_size);
-        errdefer Reserved(u8).release(allocator, writer.light_record);
-        const read_workspaces = try allocator.alloc(ReadWorkspace, table_resources.readers.slots.len);
-        errdefer allocator.free(read_workspaces);
-        for (read_workspaces) |*workspace| {
-            workspace.busy = false;
-            workspace.classifications = &.{};
-            workspace.classification_raw = &.{};
-        }
-        const mutating = try allocator.alloc(bool, layouts.len);
-        errdefer allocator.free(mutating);
-        @memset(mutating, false);
-        const window: usize = @min(192, capacity * section_count, try std.math.mul(usize, zstandard.bound(maximum), batch_groups) / overlay_bytes);
-        std.debug.assert(window > 0);
+        writer.* = .{ .light_record = try Bytes.places(allocator, light.maximum_bytes + delivery.Column.header_size) };
+        errdefer Bytes.release(allocator, writer.light_record);
+        const classifying = try allocator.create(ReadWorkspace);
+        errdefer allocator.destroy(classifying);
+        classifying.codec = try .init(allocator);
+        errdefer classifying.codec.deinit();
+        classifying.classifications = &.{};
+        classifying.classification_raw = &.{};
+        var compressor = try zstandard.Compressor.init(allocator, maximum);
+        errdefer compressor.deinit();
+        var decompressor = try zstandard.Decompressor.init(allocator);
+        errdefer decompressor.deinit();
         var store: Store = .{
-            .prepared = try registry.counter(.{ .name = "chunks.merge.prepared", .description = "Prepared replacement chunk groups" }),
-            .merged = try registry.counter(.{ .name = "chunks.merge.published", .description = "Atomically published replacement chunk groups" }),
-            .merge_cpu = try registry.timer(.{ .name = "chunks.merge.cpu", .description = "Background chunk consolidation CPU time", .clock = .thread_cpu, .detailed = true }),
+            .merged = try registry.counter(.{ .name = "chunks.merge.published", .description = "Chunk groups merged with their overlays" }),
+            .merge_cpu = try registry.timer(.{ .name = "chunks.merge.cpu", .description = "Chunk consolidation CPU time", .clock = .thread_cpu, .detailed = true }),
+            .loads = try registry.counter(.{ .name = "chunks.bases.reads", .description = "Chunk groups read from storage and decoded" }),
+            .decoding = try registry.timer(.{ .name = "chunks.bases.decode.cpu", .description = "Decompress stored chunk groups after batched reads", .clock = .thread_cpu, .detailed = true }),
+            .decoded_bytes = try registry.counter(.{ .name = "chunks.bases.decoded_bytes", .description = "Decoded chunk group bytes including repeated cache fills", .unit = .bytes }),
             .classification_reading = try registry.timer(.{ .name = "chunks.classifications.read.cpu", .description = "Read baked classification headers and section records", .clock = .thread_cpu, .detailed = true }),
             .classification_decoding = try registry.timer(.{ .name = "chunks.classifications.decode.cpu", .description = "Decode prepared section classification records", .clock = .thread_cpu, .detailed = true }),
             .light_reading = try registry.timer(.{ .name = "chunks.light.read.cpu", .description = "Read stored lighting or bake dependency revisions", .clock = .thread_cpu, .detailed = true }),
             .classification_decoded_bytes = try registry.counter(.{ .name = "chunks.classifications.decoded_bytes", .description = "Decompressed prepared classification bytes", .unit = .bytes }),
             .classification_header_reads = try registry.counter(.{ .name = "chunks.classifications.header_reads", .description = "Classification column summaries read from the record index" }),
-            .merger = try Merger.init(allocator, maximum, section_count, @min(batch_groups, prepared_groups)),
             .side = options.side,
             .section_count = section_count,
-            .layouts = layouts,
+            .tiles = tiles,
+            .tile_bytes = tile_bytes,
             .header_bytes = header,
             .group_bytes = maximum,
             .io = io,
             .scratch = scratch,
+            .frame = frame,
+            .rows = rows,
+            .compressor = compressor,
+            .decompressor = decompressor,
+            .work = work,
             .writer = writer,
-            .read_workspaces = read_workspaces,
-            .mutating = mutating,
+            .classifying = classifying,
             .window = window,
+            .bases = .{ .space = space, .root_offset = base_root_offset, .resources = table_resources, .value_cache = .stream },
             .overlays = .{ .space = space, .root_offset = overlay_root_offset, .resources = table_resources },
             .revisions = .{ .space = space, .root_offset = revision_root_offset, .resources = table_resources },
             .block_entities = .{ .space = space, .root_offset = block_entity_root_offset, .resources = table_resources },
@@ -319,13 +284,6 @@ pub const Store = struct {
             // Tables of an unplaced store are never rooted, so the space they name is never used.
             .lights = .{ .space = cache_space orelse space, .directory = derived_unrooted, .root_offset = 32, .resources = derived_resources, .value_cache = .stream },
             .classifications = .{ .space = cache_space orelse space, .directory = derived_unrooted, .root_offset = classification_root_offset, .resources = derived_resources },
-            .bases = try GroupCache.init(allocator, io, try compressed.Backend.init(allocator, io, .{ .space = space, .root_offset = base_root_offset, .resources = table_resources, .value_cache = .stream }, .{ .maximum = maximum, .batch_groups = batch_groups, .read_bytes = window * overlay_bytes, .patch_bytes = window * overlay_bytes, .metrics = registry }), .{
-                .slots = capacity,
-                .key_bytes = 16,
-                .value_bytes = @max(maximum, zstandard.bound(maximum)),
-                .metrics = registry,
-                .metrics_namespace = "chunks.bases",
-            }),
         };
         store.rootDerived();
         return store;
@@ -343,7 +301,7 @@ pub const Store = struct {
         count: usize = 0,
         unique: usize = 0,
 
-        fn plan(self: *Batch, input: []const []const u8, capacity: usize, side: u8, comptime group_keys: usize) !void {
+        fn plan(self: *Batch, input: []const []const u8, capacity: usize, side: u8) !void {
             std.debug.assert(self.count == 0 and self.unique == 0);
             std.debug.assert(input.len > 0 and input.len <= self.addresses.len and capacity > 0);
             var buckets: [512]u16 = @splat(absent);
@@ -355,7 +313,6 @@ pub const Store = struct {
                 }
                 const group: usize = if (buckets[bucket] == absent) self.unique else buckets[bucket];
                 if (group == self.unique and self.unique == capacity) break;
-                if (self.count + 1 + (self.unique + @intFromBool(group == self.unique)) * group_keys > self.keys.len) break;
                 self.addresses[self.count] = at;
                 if (group == self.unique) {
                     self.keys[group] = &self.addresses[self.count].key;
@@ -371,7 +328,7 @@ pub const Store = struct {
             std.debug.assert(self.count > 0 and self.unique <= capacity);
         }
     };
-    fn address(key: []const u8, side: u8) !Address {
+    pub fn address(key: []const u8, side: u8) !Address {
         if (key.len != 16) return error.InvalidArgument;
         const x = std.mem.readInt(i32, key[4..8], .big);
         const z = std.mem.readInt(i32, key[8..12], .big);
@@ -386,169 +343,51 @@ pub const Store = struct {
     }
 
     const Location = struct { begin: usize, end: usize };
-    const Layout = struct {
-        generation: u64 = 0,
-        revision: u64 = 0,
+    /// A group as its base row has it, decoded, with what a write of it needs to know.
+    const Tile = struct {
+        key: [16]u8 = undefined,
+        held: bool = false,
+        /// The use of the tiles it was last in: the lowest makes room.
+        used: u64 = 0,
+        /// The base's bytes, none for a group without one, whose overlays are patches of generation 1.
+        length: usize = 0,
+        generation: u64 = 1,
         locations: [maximum_sections]Location = undefined,
+        /// The bytes of its base row.
+        stored: usize = 0,
         /// The sections that may have an overlay row, a bit each: all of them once the group is
-        /// loaded, then as written since. It outlives edits in place.
+        /// loaded, then as written since.
         overlaid: u64 = std.math.maxInt(u64),
-        /// Bytes of its row in the bases table, of each section's overlay row and their sum, read
-        /// once the group is first written after a load. The base is read again after each write of it.
-        stored: ?usize = null,
+        /// The bytes of each section's overlay row, and their sum, read once it is first written.
         overlay_lengths: [maximum_sections]u16 = undefined,
         overlay_sum: usize = 0,
         overlays_known: bool = false,
-        /// Its overlays reached its stored base: the merger folds them in next. Lost with the load,
-        /// and marked again when it is loaded and written.
+        /// Its overlays reached its stored base: it is merged next. Lost as it makes room, and marked
+        /// again when it is loaded and written.
         due: bool = false,
-        key: [16]u8 = undefined,
     };
-    fn locate(self: *const Store, bytes: ?[]const u8, locations: []Location) !void {
-        std.debug.assert(locations.len == self.section_count);
-        const value = bytes orelse {
-            @memset(locations, .{ .begin = self.header_bytes, .end = self.header_bytes });
-            return;
-        };
-        if (value.len < self.header_bytes or value.len > self.group_bytes or std.mem.readInt(u64, value[0..8], .little) == 0) return error.Corrupt;
-        var total = self.header_bytes;
-        for (locations, 0..) |*location, index| {
-            const length = std.mem.readInt(u16, value[8 + index * 2 ..][0..2], .little);
-            if (length > section_bytes or length > value.len - total) return error.Corrupt;
-            if (length != 0 and !encoding.valid(value[total..][0..length])) return error.Corrupt;
-            location.* = .{ .begin = total, .end = total + length };
-            total += length;
-        }
-        if (total != value.len) return error.Corrupt;
-    }
-
-    fn prepareLayouts(self: *Store, leases: []const GroupCache.Lease) !void {
-        for (leases) |lease| {
-            const layout = &self.layouts[lease.index];
-            const revision = lease.revision();
-            if (layout.generation == lease.generation and layout.revision == revision) continue;
-            const bytes = lease.read();
-            try self.locate(bytes, layout.locations[0..self.section_count]);
-            if (layout.generation != lease.generation) {
-                layout.overlaid = std.math.maxInt(u64);
-                layout.stored = null;
-                layout.overlays_known = false;
-                layout.due = false;
-            }
-            layout.generation = lease.generation;
-            layout.revision = revision;
-            self.layout_builds += 1;
-        }
-    }
 
     pub fn getBatch(self: *Store, requests: []const records.Get, lengths: []?usize) !void {
-        try self.readBatch(requests, lengths, .encoded, .{}, null);
+        try self.readBatch(requests, lengths, .encoded, .{});
     }
 
     pub fn decodeBatch(self: *Store, requests: []const records.Get, lengths: []?usize) !void {
-        try self.readBatch(requests, lengths, .decoded, .{}, null);
+        try self.readBatch(requests, lengths, .decoded, .{});
     }
 
-    /// Retains matching groups on first read until reset. Admission does not load terrain.
-    pub const GroupWindow = struct {
-        /// Section coordinates. Horizontal bounds are the containing storage group.
-        pub const Region = struct { world: u32, x: i32, z: i32, minimum: i32, count: usize };
-        owner: *Store,
-        leases: []GroupCache.Lease,
-        count: usize = 0,
-        bounds: ?Region = null,
-        next: ?*GroupWindow = null,
-
-        pub fn begin(self: *GroupWindow, region: Region) void {
-            const owner = self.owner;
-            owner.mutex.lockUncancelable(owner.io);
-            defer owner.mutex.unlock(owner.io);
-            self.resetLocked();
-            owner.available.broadcast(owner.io);
-            std.debug.assert(region.count > 0);
-            const last = std.math.cast(i32, @as(i64, region.minimum) + @as(i64, @intCast(region.count)) - 1) orelse unreachable;
-            const minimum = @divFloor(region.minimum, owner.side);
-            const count: usize = @intCast(@as(i64, @divFloor(last, owner.side)) - minimum + 1);
-            std.debug.assert(count <= self.leases.len);
-            self.bounds = .{ .world = region.world, .x = @divFloor(region.x, owner.side), .z = @divFloor(region.z, owner.side), .minimum = minimum, .count = count };
-        }
-
-        pub fn reset(self: *GroupWindow) void {
-            const owner = self.owner;
-            owner.mutex.lockUncancelable(owner.io);
-            defer owner.mutex.unlock(owner.io);
-            self.resetLocked();
-            owner.available.broadcast(owner.io);
-        }
-
-        fn resetLocked(self: *GroupWindow) void {
-            const owner = self.owner;
-            std.debug.assert(owner.pipeline_pins >= self.count);
-            for (self.leases[0..self.count]) |lease| lease.release();
-            owner.pipeline_pins -= self.count;
-            if (self.count != 0) {
-                std.debug.assert(owner.readers > 0);
-                owner.readers -= 1;
-            }
-            self.count = 0;
-            self.bounds = null;
-        }
-
-        fn retain(self: *GroupWindow, lease: GroupCache.Lease) void {
-            const bounds = self.bounds orelse return;
-            if (lease.read() == null) return;
-            const key = lease.key();
-            const y = std.mem.readInt(i32, key[12..16], .big);
-            if (std.mem.readInt(u32, key[0..4], .big) != bounds.world or
-                std.mem.readInt(i32, key[4..8], .big) != bounds.x or
-                std.mem.readInt(i32, key[8..12], .big) != bounds.z or
-                y < bounds.minimum or @as(i64, y) - bounds.minimum >= bounds.count) return;
-            for (self.leases[0..self.count]) |held| if (held.index == lease.index) {
-                std.debug.assert(held.generation == lease.generation);
-                return;
-            };
-            std.debug.assert(self.count < self.leases.len);
-            if (self.count == 0) self.owner.readers += 1;
-            self.leases[self.count] = lease.retain();
-            self.count += 1;
-            self.owner.pipeline_pins += 1;
-            std.debug.assert(self.owner.pipeline_pins <= self.owner.pipeline_capacity);
-        }
-    };
-
-    /// Initialization only. Capacity is measured in decoded storage groups.
-    pub fn createGroupWindow(self: *Store, allocator: std.mem.Allocator, capacity: usize) !*GroupWindow {
-        std.debug.assert(capacity > 0);
-        const leases = try allocator.alloc(GroupCache.Lease, capacity);
-        errdefer allocator.free(leases);
-        const window = try allocator.create(GroupWindow);
-        errdefer allocator.destroy(window);
-        try self.reservePipeline(allocator, capacity);
-        window.* = .{ .owner = self, .leases = leases, .next = self.group_windows };
-        self.group_windows = window;
-        return window;
-    }
-
-    /// Initialization only. Adds decoded storage groups beside the cache for one more reader
-    /// on the terrain thread, so the groups its other readers keep pinned never leave it
-    /// waiting on itself.
-    pub fn reservePipeline(self: *Store, allocator: std.mem.Allocator, groups: usize) !void {
-        std.debug.assert(self.readers == 0 and !self.writing and self.pipeline_pins == 0);
-        const capacity = try std.math.add(usize, self.pipeline_capacity, groups);
-        const physical = try std.math.add(usize, self.bases.capacity, capacity);
-        const layouts = try allocator.alloc(Layout, try records.PooledValues.slots(physical));
-        errdefer allocator.free(layouts);
-        @memset(layouts, .{});
-        const mutating = try allocator.alloc(bool, layouts.len);
-        errdefer allocator.free(mutating);
-        @memset(mutating, false);
-        try self.bases.reservePinned(allocator, self.io, capacity);
-        allocator.free(self.layouts);
-        allocator.free(self.mutating);
-        self.layouts = layouts;
-        self.mutating = mutating;
-        self.pipeline_capacity = capacity;
-        std.debug.assert(self.bases.physical_capacity == physical);
+    /// Initialization only. Tiles for one more reader, which reads that many groups over and over,
+    /// so none of what readers come back for makes room for the others.
+    pub fn reserveTiles(self: *Store, allocator: std.mem.Allocator, groups: usize) !void {
+        std.debug.assert(records.Keeper.of(self.bases) == null);
+        const count = try std.math.add(usize, self.tiles.len, groups);
+        const tiles = try allocator.alloc(Tile, count);
+        errdefer allocator.free(tiles);
+        @memset(tiles, .{});
+        const bytes = try Bytes.places(allocator, try std.math.mul(usize, count, self.group_bytes));
+        allocator.free(self.tiles);
+        Bytes.release(allocator, self.tile_bytes);
+        self.tiles = tiles;
+        self.tile_bytes = bytes;
     }
 
     pub const ClassificationRead = struct { key: []const u8, result: *encoding.Classification, prepared: ?*classification.Prepared = null, projection: classification.Projection = .full };
@@ -565,7 +404,7 @@ pub const Store = struct {
         }
         if (self.classification_indices == null) {
             const groups = self.window;
-            self.writer.classification_source = try Reserved(u8).places(allocator, self.window * section_bytes);
+            self.writer.classification_source = try Bytes.places(allocator, self.window * section_bytes);
             self.writer.classification_results = try allocator.alloc(encoding.Classification, self.window);
             self.writer.classification_keys = try allocator.alloc([classification.key_bytes]u8, groups + self.window);
             self.writer.classification_headers = try allocator.alloc([classification.Header.maximum_size]u8, groups);
@@ -578,23 +417,19 @@ pub const Store = struct {
         const compressor = try allocator.create(zstandard.Compressor);
         compressor.* = try .init(allocator, raw_bytes);
         const encoder = try compressor.borrow(raw_bytes);
-        std.debug.assert(encoder.owner != &self.bases.backend.compressor);
         const stride = @max(classification.Header.size(if (codec) |extra| extra.prefix_bytes else 0), try std.math.add(usize, 1, zstandard.bound(raw_bytes)));
+        const workspace = self.classifying;
         if (stride > self.classification_bytes) {
-            const capacity = try std.math.mul(usize, 192, stride);
             // Buffers each read or write fills before it reads them: what they held is not kept.
-            Reserved(u8).release(allocator, self.writer.classifications);
-            self.writer.classifications = try Reserved(u8).places(allocator, try std.math.mul(usize, self.window, stride));
-            for (self.read_workspaces) |*workspace| {
-                Reserved(u8).release(allocator, workspace.classifications);
-                workspace.classifications = try Reserved(u8).places(allocator, capacity);
-            }
+            Bytes.release(allocator, self.writer.classifications);
+            self.writer.classifications = try Bytes.places(allocator, try std.math.mul(usize, self.window, stride));
+            Bytes.release(allocator, workspace.classifications);
+            workspace.classifications = try Bytes.places(allocator, try std.math.mul(usize, 192, stride));
             self.classification_bytes = stride;
         }
-        for (self.read_workspaces) |*workspace| {
-            if (workspace.classification_raw.len >= raw_bytes) continue;
-            Reserved(u8).release(allocator, workspace.classification_raw);
-            workspace.classification_raw = try Reserved(u8).places(allocator, raw_bytes);
+        if (workspace.classification_raw.len < raw_bytes) {
+            Bytes.release(allocator, workspace.classification_raw);
+            workspace.classification_raw = try Bytes.places(allocator, raw_bytes);
         }
         const scratch = try allocator.alloc(u8, raw_bytes);
         errdefer allocator.free(scratch);
@@ -732,9 +567,7 @@ pub const Store = struct {
             }
             return;
         };
-        const read_lease = self.acquireRead();
-        defer read_lease.end();
-        const workspace = read_lease.workspace;
+        const workspace = self.classifying;
         const prefix: usize = if (index.codec) |codec| codec.prefix_bytes else 0;
         var mapping: [classification.column_batch_max][32]u8 = undefined;
         var batch: classification.Header.Batch = .{};
@@ -821,14 +654,10 @@ pub const Store = struct {
     }
 
     fn classifyIndexed(self: *Store, reads: []const ClassificationRead, index: *const classification.Index) !void {
-        const read_lease = self.acquireRead();
-        const workspace = read_lease.workspace;
+        const workspace = self.classifying;
         var missing: [192]ClassificationRead = undefined;
         var count: usize = 0;
         {
-            defer read_lease.end();
-            var decoder: ?compressed.Backend.ReadLease = null;
-            defer if (decoder) |held| held.end();
             var begin: usize = 0;
             while (begin < reads.len) {
                 const offered = @min(reads.len - begin, workspace.overlays.len / 2);
@@ -901,8 +730,7 @@ pub const Store = struct {
                     if (record[0] > 1) return error.Corrupt;
                     var raw: []const u8 = record[1..];
                     if (record[0] == 1) {
-                        if (decoder == null) decoder = self.bases.backend.borrowRead();
-                        raw = try decoder.?.decode(raw, workspace.classification_raw);
+                        raw = try workspace.codec.decode(raw, workspace.classification_raw);
                         self.classification_decoded_bytes.add(raw.len);
                     }
                     read.result.* = try index.decode(&workspace.classification_keys[out], raw, read.prepared);
@@ -925,654 +753,402 @@ pub const Store = struct {
         for (reads, requests[0..reads.len]) |read, *request| {
             request.* = .{ .key = read.key, .destination = &.{} };
         }
-        try self.readBatch(requests[0..reads.len], lengths[0..reads.len], .classification, .{ .table = properties, .selected = selected, .reads = reads }, null);
+        try self.readBatch(requests[0..reads.len], lengths[0..reads.len], .classification, .{ .table = properties, .selected = selected, .reads = reads });
     }
 
-    fn readBatch(self: *Store, requests: []const records.Get, lengths: []?usize, comptime projection: Projection, properties: Properties, snapshot: ?*Snapshot) !void {
+    /// Has the store do something where its tables are, and waits for it: on the keeper's thread, in
+    /// its place among what is handed over, or here while no keeper runs. Whoever asks holds no lock
+    /// a step takes.
+    fn step(self: *Store, comptime Asked: type, asked: *Asked) void {
+        const keeper = records.Keeper.of(self.bases) orelse return asked.run();
+        const Adapter = struct {
+            fn run(context: *anyopaque) void {
+                const typed: *Asked = @ptrCast(@alignCast(context));
+                typed.run();
+            }
+        };
+        var call: records.Keeper.Call = .{ .context = asked, .run = Adapter.run, .detail = "chunk store" };
+        keeper.call(&call);
+    }
+
+    /// A step for as many as its window takes at a time, so whoever else waits has its turn between.
+    fn readBatch(self: *Store, requests: []const records.Get, lengths: []?usize, comptime projection: Projection, properties: Properties) !void {
         if (requests.len != lengths.len) return error.InvalidArgument;
-        const read_lease = self.acquireRead();
-        defer read_lease.end();
-        const workspace = read_lease.workspace;
+        const Read = struct {
+            store: *Store,
+            requests: []const records.Get,
+            lengths: []?usize,
+            properties: Properties,
+            result: anyerror!usize = 0,
+
+            fn run(asked: *@This()) void {
+                asked.result = if (asked.store.readWindow(asked.requests, asked.lengths, projection, asked.properties)) |count| count else |err| if (err == error.Corrupt) asked.store.failStep(err) else err;
+            }
+        };
         var begin: usize = 0;
         while (begin < requests.len) {
-            const offered: usize = @min(self.window, requests.len - begin);
-            const input = &workspace.input;
-            for (requests[begin..][0..offered], input[0..offered]) |request, *key| key.* = request.key;
-            const batch = &workspace.batch;
-            batch.count = 0;
-            batch.unique = 0;
-            try batch.plan(input[0..offered], self.bases.capacity, self.side, 0);
-            const count = batch.count;
-            var window: Snapshot = if (snapshot) |value| .{ .generations = value.generations[begin..][0..count] } else undefined;
-            const projected: Properties = .{ .table = properties.table, .selected = properties.selected, .reads = if (projection == .classification) properties.reads[begin..][0..count] else &.{} };
-            self.readWindow(workspace, batch, requests[begin..][0..count], lengths[begin..][0..count], projection, projected, if (snapshot != null) &window else null) catch |err| switch (err) {
-                error.WritebackRequired => {
-                    try self.loadForEviction(batch.keys[0..batch.unique]);
-                    continue;
-                },
-                else => return err,
-            };
-            if (snapshot) |value| {
-                value.overlay_bytes += window.overlay_bytes;
-                value.overlaid |= window.overlaid << @intCast(begin);
-            }
-            begin += count;
+            var window = properties;
+            if (projection == .classification) window.reads = properties.reads[begin..];
+            var asked: Read = .{ .store = self, .requests = requests[begin..], .lengths = lengths[begin..], .properties = window };
+            self.step(Read, &asked);
+            begin += try asked.result;
         }
     }
 
-    fn readWindow(self: *Store, workspace: *ReadWorkspace, batch: *const Batch, requests: []const records.Get, lengths: []?usize, comptime projection: Projection, properties: Properties, snapshot: ?*Snapshot) !void {
-        std.debug.assert(workspace.busy);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.readers += 1;
-        defer {
-            std.debug.assert(self.readers > 0);
-            self.readers -= 1;
-            self.available.broadcast(self.io);
-        }
-        const leases = &workspace.leases;
-        const held = leases[0..batch.unique];
-        try self.loadTilesLocked(batch.keys[0..batch.unique], held, false, &workspace.load);
-        defer for (held) |lease| lease.release();
-        const values = &workspace.values;
-        for (held, values[0..held.len]) |lease, *value| value.* = lease.read();
-        self.mutex.unlock(self.io);
-        defer self.mutex.lockUncancelable(self.io);
-        const scratch = self.bases.backend.borrowRead();
-        defer scratch.end();
-        const overlay_reads = scratch.bytes();
-        std.debug.assert(overlay_reads.len >= requests.len * overlay_bytes);
-        const overlay_requests = &workspace.overlays;
-        const overlay_lengths = &workspace.lengths;
-        for (requests, overlay_requests[0..requests.len], 0..) |request, *read, index| read.* = .{
-            .key = request.key,
-            .destination = overlay_reads[index * overlay_bytes ..][0..overlay_bytes],
-        };
-        {
-            self.table_lock.lockSharedUncancelable(self.io);
-            defer self.table_lock.unlockShared(self.io);
-            try self.overlays.getBatch(overlay_requests[0..requests.len], overlay_lengths[0..requests.len]);
-        }
-        for (values[0..held.len], 0..) |bytes, group| {
-            const lease = held[group];
-            const layout = &self.layouts[lease.index];
-            std.debug.assert(layout.generation == lease.generation and layout.revision == lease.revision());
-            const locations = layout.locations[0..self.section_count];
-            var member = batch.first[group];
-            while (member != Batch.absent) {
-                const index: usize = member;
-                std.debug.assert(index < requests.len and batch.mapping[index] == group);
-                member = batch.next[index];
-                const request = requests[index];
-                const at = batch.addresses[index];
-                const length = &lengths[index];
-                const overlay_length = overlay_lengths[index];
-                if (snapshot) |value| {
-                    value.generations[index] = if (bytes) |base| std.mem.readInt(u64, base[0..8], .little) else 0;
-                    value.overlay_bytes += overlay_length orelse 0;
-                    std.debug.assert(index < 64);
-                    if (overlay_length != null) value.overlaid |= @as(u64, 1) << @intCast(index);
-                }
-                const location = locations[at.part];
-                const size = location.end - location.begin;
-                if (projection == .classification) {
-                    length.* = null;
-                    const classified = properties.reads[index];
-                    classified.result.* = .unavailable;
-                    if (size == 0 or overlay_length != null) continue;
-                    const encoded = bytes.?[location.begin..location.end];
-                    classified.result.* = .{ .known = try encoding.classify(encoded, properties.table, properties.selected) };
-                    length.* = 1;
-                    continue;
-                }
-                length.* = if (size == 0) null else size;
-                const overlay = if (overlay_length) |n| overlay_reads[index * overlay_bytes ..][0..n] else null;
-                if (overlay) |record| {
-                    if (record.len == 1 and record[0] == 0) {
-                        length.* = null;
-                        continue;
-                    }
-                    if (record.len < 2) return error.Corrupt;
-                    const header: OverlayHeader = @bitCast(record[0]);
-                    if (header.kind != .patch) return error.Corrupt;
-                    const states = &workspace.states;
-                    const biomes = &workspace.biomes;
-                    const has_biomes = if (size != 0) try decodeStates(bytes.?[location.begin..location.end], states, biomes, &workspace.raw) else empty: {
-                        @memset(states, 0);
-                        @memset(biomes, 0);
-                        break :empty false;
-                    };
-                    const payload = if (header.compressed) try scratch.decode(record[1..], &workspace.patch_bytes) else record[1..];
-                    const loaded = try patch.Patch.decode(payload, if (bytes) |base| std.mem.readInt(u64, base[0..8], .little) else 1, states, biomes);
-                    if (loaded.biomes and !header.biomes) return error.Corrupt;
-                    const raw = &workspace.raw;
-                    const offset: usize = if (has_biomes or header.biomes) encoding.biome_header_bytes else 0;
-                    if (offset != 0) {
-                        raw[0] = 3;
-                        for (biomes, 0..) |biome, i| std.mem.writeInt(u16, raw[1 + i * 2 ..][0..2], biome, .little);
-                    }
-                    raw[offset] = 1;
-                    for (states, 0..) |state, i| std.mem.writeInt(u16, raw[offset + 1 + i * 2 ..][0..2], state, .little);
-                    const result = raw[0 .. offset + encoding.dense_block_bytes];
-                    if (projection == .decoded) {
-                        if (request.destination.len < result.len) return error.BufferTooSmall;
-                        @memcpy(request.destination[0..result.len], result);
-                        length.* = result.len;
-                    } else {
-                        const encoded = try encoding.encode(result, request.destination);
-                        if (encoded.ptr != request.destination.ptr) {
-                            if (encoded.len > request.destination.len) return error.BufferTooSmall;
-                            @memcpy(request.destination[0..encoded.len], encoded);
-                        }
-                        length.* = encoded.len;
-                    }
-                } else if (size != 0) {
-                    const encoded = bytes.?[location.begin..location.end];
-                    if (projection == .decoded) {
-                        length.* = try encoding.decodeTo(encoded, request.destination);
-                    } else {
-                        if (size > request.destination.len) return error.BufferTooSmall;
-                        @memcpy(request.destination[0..size], encoded);
-                    }
-                }
-            }
-        }
+    // From here to `mergeDue`, what a step does.
+
+    /// Plans the first of `keys`, as many as the tiles have groups for.
+    fn planWindow(self: *Store, comptime Item: type, items: []const Item) !*const Batch {
+        const work = self.work;
+        const offered: usize = @min(self.window, items.len);
+        for (items[0..offered], work.input[0..offered]) |item, *key| key.* = item.key;
+        const batch = &work.batch;
+        batch.count = 0;
+        batch.unique = 0;
+        try batch.plan(work.input[0..offered], self.tiles.len, self.side);
+        return batch;
     }
 
-    fn loadTilesLocked(self: *Store, keys: []const []const u8, held: []GroupCache.Lease, comptime writer: bool, workspace: *LoadWorkspace) !void {
-        while (true) {
-            if (!writer) while (true) {
-                const blocked = for (keys) |key| {
-                    if (self.bases.lookup.get(key)) |slot| if (self.mutating[slot]) break true;
-                } else false;
-                if (!blocked) break;
-                self.awaitAvailable();
-            };
-            const reservation = try self.bases.reserveMany(keys, held, &workspace.victims, self.bases.physical_capacity);
-            switch (reservation) {
-                .blocked => {
-                    if (!(self.readers > @intFromBool(!writer) or (!writer and self.writing))) return error.CachePinned;
-                    self.awaitAvailable();
-                    continue;
-                },
-                .ready => break,
-                .writeback => |dirty| {
-                    if (!writer) {
-                        for (dirty) |lease| lease.release();
-                        return error.WritebackRequired;
-                    }
-                    try self.writeTilesLocked(dirty);
-                },
-            }
-        }
-        errdefer for (held) |lease| lease.release();
-        while (true) {
-            if (self.bases.failed) return error.FailedTransaction;
-            const keys_loading = &workspace.keys;
-            const fills = &workspace.fills;
-            const sizes = &workspace.sizes;
-            var loading: usize = 0;
-            var waiting = false;
-            for (held) |lease| {
-                if (loading == self.bases.backend.capacity) break;
-                const entry = &self.bases.entries[lease.index];
-                if (entry.loaded) continue;
-                if (entry.filling) {
-                    waiting = true;
-                    continue;
-                }
-                fills[loading] = lease.reserve();
-                keys_loading[loading] = lease.key();
-                loading += 1;
-            }
-            if (loading == 0) {
-                if (!waiting) break;
-                self.awaitAvailable();
+    /// Reads the first of the requests, and answers how many.
+    fn readWindow(self: *Store, requests: []const records.Get, lengths: []?usize, comptime projection: Projection, properties: Properties) !usize {
+        const work = self.work;
+        const batch = try self.planWindow(records.Get, requests);
+        const slots = self.loadTiles(batch.keys[0..batch.unique]) catch |err| return self.failStep(err);
+        const reads = work.overlay_reads[0..batch.count];
+        const overlay_lengths = work.lengths[0..batch.count];
+        for (requests[0..batch.count], reads, 0..) |request, *read, index| read.* = .{ .key = request.key, .destination = self.rows[index * overlay_bytes ..][0..overlay_bytes] };
+        try self.overlays.getBatch(reads, overlay_lengths);
+        for (requests[0..batch.count], lengths[0..batch.count], batch.addresses[0..batch.count], batch.mapping[0..batch.count], reads, overlay_lengths, 0..) |request, *length, at, group, read, overlay_length, index| {
+            const tile = &self.tiles[slots[group]];
+            if (projection == .classification) {
+                length.* = null;
+                const classified = properties.reads[index];
+                classified.result.* = .unavailable;
+                const encoded = self.baseSection(tile, at.part);
+                if (encoded.len == 0 or overlay_length != null) continue;
+                classified.result.* = .{ .known = try encoding.classify(encoded, properties.table, properties.selected) };
+                length.* = 1;
                 continue;
             }
-            self.mutex.unlock(self.io);
-            const source = self.bases.backend.borrowRead();
-            defer source.end();
-            const result = blk: {
-                self.table_lock.lockSharedUncancelable(self.io);
-                defer self.table_lock.unlockShared(self.io);
-                break :blk source.readFrames(keys_loading[0..loading], sizes[0..loading]);
-            };
-            self.mutex.lockUncancelable(self.io);
-            var published = false;
-            defer if (!published) {
-                for (fills[0..loading]) |fill| fill.cancel();
-                self.available.broadcast(self.io);
-            };
-            result catch |err| {
-                self.bases.failed = true;
-                return err;
-            };
-            for (fills[0..loading], sizes[0..loading], 0..) |*fill, size, index| {
-                const length = size orelse continue;
-                const required = try zstandard.decodedBound(source.frame(index, length), self.group_bytes);
-                while (true) {
-                    switch (try fill.prepare(required, &workspace.victims)) {
-                        .ready => break,
-                        .writeback => |dirty| {
-                            if (!writer) {
-                                for (dirty) |lease| lease.release();
-                                return error.WritebackRequired;
-                            }
-                            try self.writeTilesLocked(dirty);
-                        },
-                        .blocked => {
-                            if (!(self.readers > @intFromBool(!writer) or (!writer and self.writing))) return error.CachePinned;
-                            self.awaitAvailable();
-                        },
-                    }
-                }
-            }
-            self.mutex.unlock(self.io);
-            const decoded = decode: {
-                const timing = self.bases.backend.decoding.start();
-                defer timing.end();
-                var decoded_bytes: usize = 0;
-                for (fills[0..loading], sizes[0..loading], 0..) |fill, *size, index| {
-                    const length = size.* orelse continue;
-                    const bytes = source.decode(source.frame(index, length), fill.bytes) catch |err| break :decode err;
-                    size.* = bytes.len;
-                    decoded_bytes += bytes.len;
-                }
-                self.bases.backend.decoded_bytes.add(decoded_bytes);
-                break :decode @as(anyerror!void, {});
-            };
-            self.mutex.lockUncancelable(self.io);
-            decoded catch |err| {
-                self.bases.failed = true;
-                return err;
-            };
-            var completed: usize = 0;
-            for (fills[0..loading], sizes[0..loading], 0..) |fill, length, index| {
-                if (source.completed(index)) {
-                    fill.load(length);
-                    completed += 1;
-                } else fill.cancel();
-            }
-            std.debug.assert(completed > 0 and completed <= loading);
-            published = true;
-            self.bases.metrics.reads.add(completed);
-            self.available.broadcast(self.io);
+            length.* = try self.readSection(tile, at.part, if (overlay_length) |n| read.destination[0..n] else null, request.destination, projection == .decoded);
         }
-        self.prepareLayouts(held) catch |err| {
-            self.bases.failed = true;
-            return err;
+        return batch.count;
+    }
+
+    /// A section as its group's base has it, empty where it has none.
+    fn baseSection(self: *const Store, tile: *const Tile, part: usize) []const u8 {
+        const location = tile.locations[part];
+        return self.tileBytes(tile)[location.begin..location.end];
+    }
+
+    /// A section as its base and its overlay row make it, written to `destination`. Its length, none
+    /// for a section that is not there.
+    fn readSection(self: *Store, tile: *const Tile, part: usize, overlay: ?[]const u8, destination: []u8, decoded: bool) !?usize {
+        const base = self.baseSection(tile, part);
+        const record = overlay orelse {
+            if (base.len == 0) return null;
+            if (decoded) return try encoding.decodeTo(base, destination);
+            if (base.len > destination.len) return error.BufferTooSmall;
+            @memcpy(destination[0..base.len], base);
+            return base.len;
         };
-        var cursor = self.group_windows;
-        while (cursor) |window| : (cursor = window.next) {
-            for (held) |lease| window.retain(lease);
-        }
-    }
-
-    fn writeTilesLocked(self: *Store, held: []const GroupCache.Lease) !void {
-        std.debug.assert(self.writing);
-        const writes = &self.writer.base_writes;
-        for (held, writes[0..held.len]) |lease, *write| {
-            std.debug.assert(self.writing and self.bases.entries[lease.index].dirty);
-            write.* = .{ .key = lease.key(), .value = lease.read() };
-        }
-        self.mutex.unlock(self.io);
-        const result = blk: {
-            self.table_lock.lockUncancelable(self.io);
-            defer self.table_lock.unlock(self.io);
-            break :blk self.bases.writeBack(writes[0..held.len]);
+        if (record.len == 1 and record[0] == 0) return null;
+        if (record.len < 2) return error.Corrupt;
+        const header: OverlayHeader = @bitCast(record[0]);
+        if (header.kind != .patch) return error.Corrupt;
+        const work = self.work;
+        const states = &work.after;
+        const biomes = &work.new_biomes;
+        const has_biomes = if (base.len != 0) try decodeStates(base, states, biomes, &work.raw) else empty: {
+            @memset(states, 0);
+            @memset(biomes, 0);
+            break :empty false;
         };
-        self.mutex.lockUncancelable(self.io);
-        for (held) |lease| {
-            if (result) |_| {
-                lease.markWritten();
-                // Its stored bytes changed: read again before it is next written.
-                self.layouts[lease.index].stored = null;
-            } else |_| {}
-            lease.release();
+        const payload = if (header.compressed) try self.decompressor.decode(record[1..], &work.patch_bytes) else record[1..];
+        const loaded = try patch.Patch.decode(payload, tile.generation, states, biomes);
+        if (loaded.biomes and !header.biomes) return error.Corrupt;
+        const raw = &work.raw;
+        const offset: usize = if (has_biomes or header.biomes) encoding.biome_header_bytes else 0;
+        if (offset != 0) {
+            raw[0] = 3;
+            for (biomes, 0..) |biome, i| std.mem.writeInt(u16, raw[1 + i * 2 ..][0..2], biome, .little);
         }
-        self.available.broadcast(self.io);
-        result catch |err| {
-            self.bases.failed = true;
-            self.bases.backend.fail();
-            return err;
-        };
-    }
-
-    fn loadForEviction(self: *Store, keys: []const []const u8) !void {
-        self.beginWrite();
-        defer self.endWrite();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const held = &self.writer.eviction;
-        try self.loadTilesLocked(keys, held[0..keys.len], true, &self.writer.load);
-        for (held[0..keys.len]) |lease| lease.release();
-        self.available.broadcast(self.io);
-    }
-
-    fn beginWrite(self: *Store) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        while (self.writing) self.awaitAvailable();
-        self.writing = true;
-    }
-
-    fn endWrite(self: *Store) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        std.debug.assert(self.writing);
-        self.writing = false;
-        self.available.broadcast(self.io);
-    }
-
-    pub fn putBatch(self: *Store, writes: []const records.Write) !void {
-        if (writes.len == 0) return;
-        self.beginWrite();
-        defer self.endWrite();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        errdefer self.fail();
-        var begin: usize = 0;
-        while (begin < writes.len) {
-            const offered: usize = @min(self.window, writes.len - begin);
-            const input = &self.writer.input;
-            for (writes[begin..][0..offered], input[0..offered]) |write, *key| key.* = write.key;
-            const batch = &self.writer.batch;
-            batch.count = 0;
-            batch.unique = 0;
-            try batch.plan(input[0..offered], self.bases.capacity, self.side, 0);
-            const count = batch.count;
-            self.merger.invalidate(batch.keys[0..batch.unique]);
-            const leases = &self.writer.leases;
-            const held = leases[0..batch.unique];
-            try self.loadTilesLocked(batch.keys[0..batch.unique], held, true, &self.writer.load);
-            for (held) |lease| self.mutating[lease.index] = true;
-            defer {
-                for (held) |lease| {
-                    self.mutating[lease.index] = false;
-                    lease.release();
-                }
-                self.available.broadcast(self.io);
-            }
-            try self.reserveBaseWrites(writes[begin..][0..count], batch, held);
-            try self.learnLengths(held);
-            const staging = self.bases.backend.beginStaging(.patches);
-            defer staging.end();
-            std.debug.assert(staging.bytes.len >= count * overlay_bytes);
-            const overlay_writes = &self.writer.overlays;
-            var overlay_count: usize = 0;
-            @memset(self.writer.neighbours[0..count], 0);
-            for (leases[0..batch.unique], 0..) |lease, group| {
-                const old = lease.read();
-                const base_generation = if (old) |bytes| std.mem.readInt(u64, bytes[0..8], .little) else 1;
-                const parts = &self.writer.parts;
-                const locations = &self.writer.locations;
-                const replaced = &self.writer.replaced;
-                @memset(replaced, false);
-                const layout = &self.layouts[lease.index];
-                std.debug.assert(layout.generation == lease.generation and layout.revision == lease.revision());
-                // Overlays never reach their base unmarked.
-                std.debug.assert(layout.due or layout.overlay_sum == 0 or layout.overlay_sum < layout.stored.?);
-                @memcpy(locations[0..self.section_count], layout.locations[0..self.section_count]);
-                for (parts[0..self.section_count], locations[0..self.section_count]) |*part, location| {
-                    part.* = if (old) |bytes| bytes[location.begin..location.end] else &.{};
-                }
-                var member = batch.first[group];
-                while (member != Batch.absent) {
-                    std.debug.assert(member < count and batch.mapping[member] == group);
-                    const member_index = member;
-                    const write = writes[begin + member];
-                    const target = batch.addresses[member];
-                    member = batch.next[member];
-                    const value = write.value orelse &.{};
-                    if (value.len > section_bytes or (value.len != 0 and !encoding.valid(value))) return error.InvalidArgument;
-                    const original = parts[target.part];
-                    // A section made or taken away changes what every neighbour reads of it.
-                    self.writer.neighbours[member_index] = every_neighbour;
-                    const output = staging.bytes[overlay_count * overlay_bytes ..][0..overlay_bytes];
-                    overlay_writes[overlay_count] = .{ .key = write.key, .value = null };
-                    // A borrowed group stays immutable. Missing sections can be patched from zero.
-                    // Whether it is borrowed was settled when room was reserved. The other
-                    // holder may have let go since, and a group that was not given room then
-                    // must not grow now.
-                    if (original.len != 0 or self.writer.borrowed[group]) {
-                        if (value.len == 0) {
-                            output[0] = 0;
-                            overlay_writes[overlay_count].value = output[0..1];
-                        } else {
-                            const before = &self.writer.before;
-                            const after = &self.writer.after;
-                            const old_biomes = &self.writer.old_biomes;
-                            const new_biomes = &self.writer.new_biomes;
-                            const old_has_biomes = if (original.len != 0) try decodeStates(original, before, old_biomes, &self.writer.raw) else empty: {
-                                @memset(before, 0);
-                                @memset(old_biomes, 0);
-                                break :empty false;
-                            };
-                            const new_has_biomes = try decodeStates(value, after, new_biomes, &self.writer.raw);
-                            var changes: patch.Patch = .{};
-                            for (before, after, 0..) |a, b, index| {
-                                if (a == b) continue;
-                                changes.words[index / 64] |= @as(u64, 1) << @intCast(index % 64);
-                                changes.count += 1;
-                            }
-                            changes.biomes = new_has_biomes and (!old_has_biomes or !std.mem.eql(u16, old_biomes, new_biomes));
-                            self.writer.neighbours[member_index] = if (original.len == 0) every_neighbour else changedNeighbours(&changes);
-                            if (changes.count != 0 or changes.biomes or original.len == 0) {
-                                var header: OverlayHeader = .{ .kind = .patch, .biomes = new_has_biomes };
-                                const encoded = try changes.encode(after, new_biomes, base_generation, self.scratch);
-                                var payload = encoded;
-                                if (changes.preferCompression()) {
-                                    const compressed_patch = self.bases.backend.compressor.encode(encoded, output[1..]) catch |err| switch (err) {
-                                        error.BufferTooSmall => null,
-                                        else => return err,
-                                    };
-                                    if (compressed_patch) |compressed_value| if (compressed_value.len < encoded.len) {
-                                        header.compressed = true;
-                                        payload = compressed_value;
-                                    };
-                                }
-                                output[0] = @bitCast(header);
-                                if (payload.ptr != output[1..].ptr) @memcpy(output[1..][0..payload.len], payload);
-                                overlay_writes[overlay_count].value = output[0 .. 1 + payload.len];
-                            }
-                        }
-                    } else {
-                        parts[target.part] = value;
-                        replaced[target.part] = true;
-                    }
-                    // A section that has no overlay row needs no row taken out.
-                    const bit = @as(u64, 1) << @intCast(target.part);
-                    if (overlay_writes[overlay_count].value == null) {
-                        if (layout.overlaid & bit == 0) continue;
-                        layout.overlaid &= ~bit;
-                    } else layout.overlaid |= bit;
-                    setOverlayLength(layout, target.part, if (overlay_writes[overlay_count].value) |row| row.len else 0);
-                    overlay_count += 1;
-                }
-                layout.due = isDue(layout);
-                var length: usize = self.header_bytes;
-                var changed = false;
-                var resized = false;
-                for (parts[0..self.section_count], locations[0..self.section_count]) |part, location| {
-                    const previous = if (old) |bytes| bytes[location.begin..location.end] else &.{};
-                    length += part.len;
-                    changed = changed or !std.mem.eql(u8, previous, part);
-                    resized = resized or part.len != previous.len;
-                }
-                if (!changed) continue;
-                std.debug.assert(self.bases.entries[lease.index].pins == 1);
-                if (length == self.header_bytes) {
-                    lease.remove();
-                    continue;
-                }
-                if (resized) {
-                    for (parts[0..self.section_count], locations[0..self.section_count], replaced[0..self.section_count]) |*part, location, replacement| {
-                        if (replacement) continue;
-                        const preserved = self.scratch[location.begin..location.end];
-                        @memcpy(preserved, part.*);
-                        part.* = preserved;
-                    }
-                }
-                std.debug.assert(length <= self.bases.value_storage.buffer(self.bases.values, self.bases.value_bytes, lease.index).len);
-                const bytes = lease.edit();
-                std.mem.writeInt(u64, bytes[0..8], base_generation, .little);
-                var offset: usize = self.header_bytes;
-                for (parts[0..self.section_count], replaced[0..self.section_count], 0..) |part, replacement, section| {
-                    if (resized or replacement) @memcpy(bytes[offset..][0..part.len], part);
-                    std.mem.writeInt(u16, bytes[8 + section * 2 ..][0..2], @intCast(part.len), .little);
-                    offset += part.len;
-                }
-                std.debug.assert(offset == length);
-                lease.commit(length);
-            }
-            self.mutex.unlock(self.io);
-            const overlay_result = blk: {
-                self.table_lock.lockUncancelable(self.io);
-                defer self.table_lock.unlock(self.io);
-                const mutation = self.overlays.space.mutate();
-                defer mutation.end();
-                self.overlays.putBatch(overlay_writes[0..overlay_count]) catch |err| break :blk err;
-                self.updateRevisions(writes[begin..][0..count], self.writer.neighbours[0..count]) catch |err| break :blk err;
-                break :blk {};
-            };
-            self.mutex.lockUncancelable(self.io);
-            try overlay_result;
-            begin += count;
+        raw[offset] = 1;
+        for (states, 0..) |state, i| std.mem.writeInt(u16, raw[offset + 1 + i * 2 ..][0..2], state, .little);
+        const whole = raw[0 .. offset + encoding.dense_block_bytes];
+        const result = if (decoded) whole else try encoding.encode(whole, destination);
+        if (result.ptr != destination.ptr) {
+            if (result.len > destination.len) return error.BufferTooSmall;
+            @memcpy(destination[0..result.len], result);
         }
+        return result.len;
     }
 
-    /// The lengths a group about to be written needs to know when it is due, read once since its
-    /// load: its overlay rows, and its base since its load or its last write. Under `mutex`, which
-    /// it lets go while it reads. The groups stay held and marked mutating meanwhile. The groups of
-    /// a write are asked together, since each read is a turn of the keeper.
-    fn learnLengths(self: *Store, held: []const GroupCache.Lease) !void {
-        std.debug.assert(self.writing);
-        const writer = self.writer;
-        std.debug.assert(held.len <= writer.length_groups.len);
+    fn tileBytes(self: *const Store, tile: *const Tile) []u8 {
+        const index = tile - self.tiles.ptr;
+        return self.tile_bytes[index * self.group_bytes ..][0..self.group_bytes];
+    }
+
+    /// The tiles of groups, by key, read where they are not held: in place of those used longest ago.
+    /// They stay until the next time.
+    fn loadTiles(self: *Store, keys: []const []const u8) ![]const u16 {
+        std.debug.assert(keys.len <= self.tiles.len);
+        const work = self.work;
+        const slots = work.slots[0..keys.len];
+        const missing = std.math.maxInt(u16);
+        self.uses += 1;
+        for (keys, slots) |key, *slot| slot.* = for (self.tiles, 0..) |*tile, index| {
+            if (!tile.held or !std.mem.eql(u8, &tile.key, key)) continue;
+            tile.used = self.uses;
+            break @intCast(index);
+        } else missing;
         var pending: usize = 0;
-        for (held, 0..) |lease, group| {
-            const layout = &self.layouts[lease.index];
-            if (layout.overlays_known and layout.stored != null) continue;
-            const key = lease.key();
-            if (key.len != layout.key.len) return error.Corrupt;
-            @memcpy(&layout.key, key);
-            writer.length_groups[pending] = @intCast(group);
-            writer.length_base_keys[pending] = &layout.key;
+        for (keys, slots) |key, *slot| {
+            if (slot.* != missing) continue;
+            var oldest: usize = 0;
+            for (self.tiles, 0..) |tile, index| {
+                if (tile.used < self.tiles[oldest].used) oldest = index;
+            }
+            const tile = &self.tiles[oldest];
+            std.debug.assert(tile.used != self.uses);
+            tile.held = false;
+            tile.used = self.uses;
+            @memcpy(&tile.key, key);
+            slot.* = @intCast(oldest);
+            work.loading[pending] = @intCast(oldest);
             pending += 1;
         }
-        if (pending == 0) return;
-        const groups = writer.length_groups[0..pending];
-        const sections = self.section_count;
-        const per_read = writer.lengths.len / sections;
-        std.debug.assert(per_read != 0);
-        // Every base in the first read, with the overlays of as many groups as it takes, then the
-        // overlays of the rest as many groups a read.
-        var begin: usize = 0;
-        var first = true;
-        while (first or begin < pending) : (first = false) {
-            var end = begin;
-            var asked: usize = 0;
-            while (end < pending and asked < per_read) : (end += 1) {
-                const layout = &self.layouts[held[groups[end]].index];
-                if (layout.overlays_known) continue;
-                self.sectionKeys(&layout.key, writer.length_section_keys[asked * sections ..][0..sections]);
-                asked += 1;
-            }
-            if (asked == 0 and !first) {
-                begin = end;
-                continue;
-            }
-            const keys = writer.length_keys[0 .. asked * sections];
-            for (keys, writer.length_section_keys[0..keys.len]) |*slice, *key| slice.* = key;
-            const lengths = writer.lengths[0..keys.len];
-            self.mutex.unlock(self.io);
-            const result = blk: {
-                self.table_lock.lockSharedUncancelable(self.io);
-                defer self.table_lock.unlockShared(self.io);
-                if (asked != 0) self.overlays.lengthsBatch(keys, lengths) catch |err| break :blk err;
-                if (first) self.bases.backend.table.lengthsBatch(writer.length_base_keys[0..pending], writer.length_bases[0..pending]) catch |err| break :blk err;
-                break :blk {};
-            };
-            self.mutex.lockUncancelable(self.io);
-            try result;
-            var slot: usize = 0;
-            for (groups[begin..end]) |group| {
-                const layout = &self.layouts[held[group].index];
-                if (layout.overlays_known) continue;
-                layout.overlay_sum = 0;
-                for (layout.overlay_lengths[0..sections], lengths[slot * sections ..][0..sections]) |*length, found| {
-                    const bytes = found orelse 0;
-                    if (bytes > overlay_bytes) return error.Corrupt;
-                    length.* = @intCast(bytes);
-                    layout.overlay_sum += bytes;
+        if (pending == 0) return slots;
+        self.loads.add(pending);
+        while (pending != 0) {
+            for (work.loading[0..pending], work.loading_keys[0..pending]) |slot, *key| key.* = &self.tiles[slot].key;
+            var output: records.PackedRead = .{ .bytes = self.rows, .values = work.frames[0..pending], .complete = work.complete[0..pending] };
+            try self.bases.getPacked(work.loading_keys[0..pending], &output);
+            const timing = self.decoding.start();
+            defer timing.end();
+            var left: usize = 0;
+            for (0..pending) |index| {
+                const slot = work.loading[index];
+                if (work.complete[index]) {
+                    try self.fillTile(&self.tiles[slot], work.frames[index]);
+                } else {
+                    work.loading[left] = slot;
+                    left += 1;
                 }
-                layout.overlays_known = true;
-                slot += 1;
             }
-            std.debug.assert(slot == asked);
-            begin = end;
+            // The first of a read always has room, unless it is larger than any group makes.
+            if (left == pending) return error.Corrupt;
+            pending = left;
         }
-        for (groups, writer.length_bases[0..pending]) |group, stored| {
-            const layout = &self.layouts[held[group].index];
-            layout.stored = stored orelse 0;
-            layout.due = isDue(layout);
+        return slots;
+    }
+
+    fn fillTile(self: *Store, tile: *Tile, frame: ?[]const u8) !void {
+        const length = if (frame) |bytes| (try self.decompressor.decode(bytes, self.tileBytes(tile))).len else 0;
+        self.decoded_bytes.add(length);
+        try self.locate(tile, length);
+        tile.stored = if (frame) |bytes| bytes.len else 0;
+        tile.overlaid = std.math.maxInt(u64);
+        tile.overlays_known = false;
+        tile.due = false;
+        tile.held = true;
+    }
+
+    /// Takes in where the sections of the group lie in its tile's bytes.
+    fn locate(self: *const Store, tile: *Tile, length: usize) !void {
+        const locations = tile.locations[0..self.section_count];
+        tile.length = length;
+        if (length == 0) {
+            tile.generation = 1;
+            @memset(locations, .{ .begin = self.header_bytes, .end = self.header_bytes });
+            return;
         }
+        const bytes = self.tileBytes(tile)[0..length];
+        if (length < self.header_bytes) return error.Corrupt;
+        tile.generation = std.mem.readInt(u64, bytes[0..8], .little);
+        if (tile.generation == 0) return error.Corrupt;
+        var total = self.header_bytes;
+        for (locations, 0..) |*location, index| {
+            const size = std.mem.readInt(u16, bytes[8 + index * 2 ..][0..2], .little);
+            if (size > section_bytes or size > length - total) return error.Corrupt;
+            if (size != 0 and !encoding.valid(bytes[total..][0..size])) return error.Corrupt;
+            location.* = .{ .begin = total, .end = total + size };
+            total += size;
+        }
+        if (total != length) return error.Corrupt;
     }
 
-    /// A group is merged once the bytes of its overlay rows reach the stored bytes of its base:
-    /// until then a write costs less than a merge, and after it a merge costs no more than the next
-    /// write would.
-    fn isDue(layout: *const Layout) bool {
-        return layout.overlay_sum != 0 and layout.overlay_sum >= layout.stored.?;
+    /// Writes a group's base, whole, or takes it out, and has its tile hold it.
+    fn putBase(self: *Store, tile: *Tile, bytes: []const u8) !void {
+        const frame = if (bytes.len == 0) null else try self.compressor.encode(bytes, self.frame);
+        try self.bases.putBatch(&.{.{ .key = &tile.key, .value = frame }});
+        @memcpy(self.tileBytes(tile)[0..bytes.len], bytes);
+        try self.locate(tile, bytes.len);
+        tile.stored = if (frame) |encoded| encoded.len else 0;
     }
 
-    fn setOverlayLength(layout: *Layout, part: usize, length: usize) void {
-        std.debug.assert(layout.overlays_known and length <= overlay_bytes);
-        layout.overlay_sum -= layout.overlay_lengths[part];
-        layout.overlay_lengths[part] = @intCast(length);
-        layout.overlay_sum += length;
+    /// Writes sections, a null value taking one out. They are copied and nobody waits: whatever is
+    /// read after sees them. One that is no section is a bug of whoever made it, who is told here:
+    /// none of them is written, and no step sees it.
+    pub fn putBatch(self: *Store, writes: []const records.Write) !void {
+        if (writes.len == 0) return;
+        for (writes) |entry| {
+            if (entry.key.len != 16) return error.InvalidArgument;
+            const value = entry.value orelse continue;
+            if (value.len == 0 or (value.len <= section_bytes and encoding.valid(value))) continue;
+            const column = sectionColumn(entry.key);
+            std.log.warn("event=chunk_section_invalid world={d} x={d} y={d} z={d} bytes={d}", .{ column.world, column.x, std.mem.readInt(i32, entry.key[12..16], .big), column.z, value.len });
+            return error.InvalidArgument;
+        }
+        const Adapter = struct {
+            fn run(context: *anyopaque, handed: []const records.Write) anyerror!void {
+                const store: *Store = @ptrCast(@alignCast(context));
+                return store.writeAll(handed);
+            }
+        };
+        if (records.Keeper.of(self.bases)) |keeper| {
+            try keeper.hand(.{ .context = self, .run = Adapter.run }, writes);
+        } else try self.writeAll(writes);
+        self.unmerged.store(true, .release);
     }
 
-    fn reserveBaseWrites(self: *Store, writes: []const records.Write, batch: *const Batch, held: []const GroupCache.Lease) !void {
-        std.debug.assert(self.writing);
-        // Every group is judged before any wait. A wait lets other holders release, and
-        // a group passed over here would then look free to write in place.
-        for (held, self.writer.borrowed[0..held.len]) |lease, *borrowed| borrowed.* = self.bases.entries[lease.index].pins != 1;
-        for (held, 0..) |lease, group| {
-            if (self.writer.borrowed[group]) continue;
-            const old = lease.read();
-            const locations = self.layouts[lease.index].locations[0..self.section_count];
-            var length = if (old) |bytes| bytes.len else self.header_bytes;
-            var added: u64 = 0;
+    fn writeAll(self: *Store, writes: []const records.Write) !void {
+        var begin: usize = 0;
+        while (begin < writes.len) begin += self.writeWindow(writes[begin..]) catch |err| return self.failStep(err);
+    }
+
+    /// Writes the first of the writes, and answers how many. A section its group has not goes into
+    /// the group's base, any other into its overlay row, as what differs from the base.
+    fn writeWindow(self: *Store, all: []const records.Write) !usize {
+        const work = self.work;
+        const batch = try self.planWindow(records.Write, all);
+        const writes = all[0..batch.count];
+        const slots = try self.loadTiles(batch.keys[0..batch.unique]);
+        const overlay_writes = &work.overlay_writes;
+        var overlay_count: usize = 0;
+        for (slots, 0..) |slot, group| {
+            const tile = &self.tiles[slot];
+            try self.learnOverlays(tile);
+            // Overlays never reach their base unmarked.
+            std.debug.assert(tile.due or tile.overlay_sum == 0 or tile.overlay_sum < tile.stored);
+            const parts = work.parts[0..self.section_count];
+            for (parts, 0..) |*part, index| part.* = self.baseSection(tile, index);
+            var grown = false;
             var member = batch.first[group];
             while (member != Batch.absent) {
-                const position = member;
-                member = batch.next[position];
-                const value = writes[position].value orelse continue;
-                if (value.len == 0) continue;
-                if (value.len > section_bytes or !encoding.valid(value)) return error.InvalidArgument;
-                const part = batch.addresses[position].part;
-                const bit = @as(u64, 1) << @intCast(part);
-                if (added & bit != 0 or locations[part].begin != locations[part].end) continue;
-                length += value.len;
-                added |= bit;
-            }
-            if (added == 0) continue;
-            if (length <= self.bases.value_storage.buffer(self.bases.values, self.bases.value_bytes, lease.index).len) continue;
-            if (old) |bytes| @memcpy(self.scratch[0..bytes.len], bytes);
-            while (true) {
-                switch (try self.bases.reserveValue(lease, length, &self.writer.eviction)) {
-                    .ready => break,
-                    .writeback => |dirty| try self.writeTilesLocked(dirty),
-                    .blocked => {
-                        if (self.readers == 0) return error.CachePinned;
-                        self.awaitAvailable();
-                    },
+                std.debug.assert(member < batch.count and batch.mapping[member] == group);
+                const entry = writes[member];
+                const target = batch.addresses[member].part;
+                const neighbours = &work.neighbours[member];
+                member = batch.next[member];
+                const value = entry.value orelse &.{};
+                const original = parts[target];
+                // A section made or taken away changes what every neighbour reads of it.
+                neighbours.* = every_neighbour;
+                var row: ?[]const u8 = null;
+                if (original.len == 0) {
+                    parts[target] = value;
+                    grown = grown or value.len != 0;
+                } else {
+                    const output = self.rows[overlay_count * overlay_bytes ..][0..overlay_bytes];
+                    if (value.len == 0) {
+                        output[0] = 0;
+                        row = output[0..1];
+                    } else row = try self.overlayRow(original, value, tile.generation, output, neighbours);
                 }
+                // A section that has no overlay row needs no row taken out.
+                const bit = @as(u64, 1) << @intCast(target);
+                if (row == null) {
+                    if (tile.overlaid & bit == 0) continue;
+                    tile.overlaid &= ~bit;
+                } else tile.overlaid |= bit;
+                setOverlayLength(tile, target, if (row) |bytes| bytes.len else 0);
+                overlay_writes[overlay_count] = .{ .key = entry.key, .value = row };
+                overlay_count += 1;
             }
-            if (old) |bytes| @memcpy(self.bases.value_storage.buffer(self.bases.values, self.bases.value_bytes, lease.index)[0..bytes.len], self.scratch[0..bytes.len]);
+            if (grown) {
+                const bytes = self.scratch;
+                std.mem.writeInt(u64, bytes[0..8], tile.generation, .little);
+                var end = self.header_bytes;
+                for (parts, 0..) |part, index| {
+                    @memcpy(bytes[end..][0..part.len], part);
+                    std.mem.writeInt(u16, bytes[8 + index * 2 ..][0..2], @intCast(part.len), .little);
+                    end += part.len;
+                }
+                try self.putBase(tile, bytes[0..end]);
+            }
+            // A group is merged once the bytes of its overlay rows reach the stored bytes of its base:
+            // until then a write costs less than a merge, and after it a merge costs no more than the
+            // next write would.
+            tile.due = tile.overlay_sum != 0 and tile.overlay_sum >= tile.stored;
         }
+        try self.overlays.putBatch(overlay_writes[0..overlay_count]);
+        try self.updateRevisions(writes, work.neighbours[0..batch.count]);
+        return batch.count;
+    }
+
+    /// The overlay row that makes `value` of what the base has, in `output`, or none where they are
+    /// the same. Tells which neighbours the difference reaches.
+    fn overlayRow(self: *Store, original: []const u8, value: []const u8, generation: u64, output: *[overlay_bytes]u8, neighbours: *u9) !?[]const u8 {
+        const work = self.work;
+        const before = &work.before;
+        const after = &work.after;
+        const old_has_biomes = try decodeStates(original, before, &work.old_biomes, &work.raw);
+        const new_has_biomes = try decodeStates(value, after, &work.new_biomes, &work.raw);
+        var changes: patch.Patch = .{};
+        for (before, after, 0..) |a, b, index| {
+            if (a == b) continue;
+            changes.words[index / 64] |= @as(u64, 1) << @intCast(index % 64);
+            changes.count += 1;
+        }
+        changes.biomes = new_has_biomes and (!old_has_biomes or !std.mem.eql(u16, &work.old_biomes, &work.new_biomes));
+        neighbours.* = changedNeighbours(&changes);
+        if (changes.count == 0 and !changes.biomes) return null;
+        var header: OverlayHeader = .{ .kind = .patch, .biomes = new_has_biomes };
+        const encoded = try changes.encode(after, &work.new_biomes, generation, self.scratch);
+        var payload = encoded;
+        if (changes.preferCompression()) {
+            const smaller = self.compressor.encode(encoded, output[1..]) catch |err| switch (err) {
+                error.BufferTooSmall => null,
+                else => return err,
+            };
+            if (smaller) |bytes| if (bytes.len < encoded.len) {
+                header.compressed = true;
+                payload = bytes;
+            };
+        }
+        output[0] = @bitCast(header);
+        if (payload.ptr != output[1..].ptr) @memcpy(output[1..][0..payload.len], payload);
+        return output[0 .. 1 + payload.len];
+    }
+
+    /// What a group about to be written needs to know when it is due: the bytes of its overlay rows,
+    /// read once since its load.
+    fn learnOverlays(self: *Store, tile: *Tile) !void {
+        if (tile.overlays_known) return;
+        const work = self.work;
+        const keys = work.section_keys[0..self.section_count];
+        self.sectionKeys(&tile.key, keys);
+        const slices = work.section_slices[0..keys.len];
+        for (keys, slices) |*key, *slice| slice.* = key;
+        const lengths = work.lengths[0..keys.len];
+        try self.overlays.lengthsBatch(slices, lengths);
+        tile.overlay_sum = 0;
+        for (lengths, tile.overlay_lengths[0..keys.len]) |found, *length| {
+            const bytes = found orelse 0;
+            if (bytes > overlay_bytes) return error.Corrupt;
+            length.* = @intCast(bytes);
+            tile.overlay_sum += bytes;
+        }
+        tile.due = tile.overlay_sum != 0 and tile.overlay_sum >= tile.stored;
+        tile.overlays_known = true;
+    }
+
+    fn setOverlayLength(tile: *Tile, part: usize, length: usize) void {
+        std.debug.assert(tile.overlays_known and length <= overlay_bytes);
+        tile.overlay_sum -= tile.overlay_lengths[part];
+        tile.overlay_lengths[part] = @intCast(length);
+        tile.overlay_sum += length;
     }
 
     fn buildClassifications(self: *Store, reads: []const ClassificationRead, index: *const classification.Index) !void {
@@ -1704,8 +1280,6 @@ pub const Store = struct {
     }
 
     fn stampClassificationKeys(self: *Store, keys: [][classification.key_bytes]u8) !void {
-        self.table_lock.lockSharedUncancelable(self.io);
-        defer self.table_lock.unlockShared(self.io);
         std.debug.assert(keys.len <= records.Table.read_batch_size);
         var source: [192][13]u8 = undefined;
         var values: [192][8]u8 = undefined;
@@ -1856,11 +1430,11 @@ pub const Store = struct {
     /// section made, taken away or given other biomes changes what all eight read of it.
     fn updateRevisions(self: *Store, writes: []const records.Write, neighbours: []const u9) !void {
         std.debug.assert(writes.len == neighbours.len and writes.len <= records.Table.write_batch_size);
-        const keys = &self.writer.revision_keys;
-        const output = &self.writer.revision_writes;
-        const values = &self.writer.revision_values;
-        const reads = &self.writer.revision_reads;
-        const lengths = &self.writer.revision_lengths;
+        const keys = &self.work.revision_keys;
+        const output = &self.work.revision_writes;
+        const values = &self.work.revision_values;
+        const reads = &self.work.revision_reads;
+        const lengths = &self.work.revision_lengths;
         var buckets: [std.math.ceilPowerOfTwoAssert(usize, revision_batch_max * 2)]u16 = @splat(std.math.maxInt(u16));
         var count: usize = 0;
         for (writes, neighbours) |write, mask| {
@@ -1960,13 +1534,6 @@ pub const Store = struct {
 
     pub fn lightDependencies(self: *Store, input: []const light.Request, snapshots: []light.Dependencies) !void {
         std.debug.assert(input.len == snapshots.len and input.len <= light.dependency_batch_max);
-        self.table_lock.lockSharedUncancelable(self.io);
-        defer self.table_lock.unlockShared(self.io);
-        try self.readLightDependencies(input, snapshots);
-    }
-
-    fn readLightDependencies(self: *Store, input: []const light.Request, snapshots: []light.Dependencies) !void {
-        std.debug.assert(input.len == snapshots.len and input.len <= light.dependency_batch_max);
         var keys: [192][13]u8 = undefined;
         var values: [192][8]u8 = undefined;
         var reads: [192]records.Get = undefined;
@@ -2027,18 +1594,16 @@ pub const Store = struct {
             if (additional) |batch| batch.submitted = true;
             return;
         }
-        const read_lease = self.acquireRead();
-        defer read_lease.end();
-        const workspace = read_lease.workspace;
-        for (input, workspace.input[0..input.len], workspace.classification_keys[0..input.len]) |request, *key, *bytes| {
-            @memcpy(bytes[0..13], &request.column.key(.light));
-            key.* = bytes[0..13];
-        }
+        var column_keys: [records.Table.read_batch_size][13]u8 = undefined;
+        var keys: [records.Table.read_batch_size][]const u8 = undefined;
         var read_batch: records.PackedRead = .{ .bytes = output.bytes, .values = output.frames, .complete = output.complete, .prefix_bytes = light.maximum_bytes + delivery.Column.header_size };
         const destination = if (additional) |batch| batch.output else &read_batch;
         if (additional) |batch| {
             std.debug.assert(!batch.submitted);
-            for (batch.keys, workspace.input[0..extra]) |*key, *request| request.* = key;
+            for (batch.keys, keys[0..extra]) |*key, *asked| asked.* = key;
+        } else for (input, column_keys[0..input.len], keys[0..input.len]) |request, *key, *asked| {
+            key.* = request.column.key(.light);
+            asked.* = key;
         }
         const timing = self.light_reading.start();
         defer timing.end();
@@ -2049,7 +1614,7 @@ pub const Store = struct {
         if (!self.derivedCurrent(use)) {
             @memset(destination.values, null);
             @memset(destination.complete, true);
-        } else self.lights.getPacked(workspace.input[0..if (additional != null) extra else input.len], destination) catch |err| {
+        } else self.lights.getPacked(keys[0..if (additional != null) extra else input.len], destination) catch |err| {
             if (err == error.BufferTooSmall) return err;
             self.failDerived(use, err);
             @memset(destination.values, null);
@@ -2105,13 +1670,13 @@ pub const Store = struct {
     pub fn lightPrefixes(self: *Store, input: []const light.PrefixRequest, snapshots: []light.PrefixSnapshot) !void {
         std.debug.assert(input.len == snapshots.len and input.len <= light.prefix_batch_max);
         if (input.len == 0) return;
-        const read_lease = self.acquireRead();
-        defer read_lease.end();
-        const workspace = read_lease.workspace;
         const timing = self.light_reading.start();
         defer timing.end();
         self.derived_tables.lockSharedUncancelable(self.io);
         defer self.derived_tables.unlockShared(self.io);
+        var keys: [light.prefix_batch_max][21]u8 = undefined;
+        var reads: [light.prefix_batch_max]records.Get = undefined;
+        var lengths: [light.prefix_batch_max]?usize = undefined;
         var expected: [light.prefix_batch_max][9]u64 = undefined;
         var begin: usize = 0;
         while (begin < input.len) {
@@ -2121,21 +1686,21 @@ pub const Store = struct {
             for (input[begin..end], requests[0 .. end - begin]) |request, *query| query.* = .{ .column = request.column, .minimum = request.minimum, .count = request.count };
             try self.lightDependencies(requests[0 .. end - begin], dependencies[0 .. end - begin]);
             for (input[begin..end], dependencies[0 .. end - begin], begin..) |request, dependency, slot| {
-                @memcpy(workspace.classification_keys[slot][0..21], &metadataKey(request.column, dependency.revisions[4]));
+                keys[slot] = metadataKey(request.column, dependency.revisions[4]);
                 expected[slot] = dependency.revisions;
-                workspace.overlays[slot] = .{ .key = workspace.classification_keys[slot][0..21], .destination = request.destination };
+                reads[slot] = .{ .key = &keys[slot], .destination = request.destination };
             }
             begin = end;
         }
         const use = self.derived.use();
         defer use.end();
         if (!self.derivedCurrent(use)) {
-            @memset(workspace.lengths[0..input.len], null);
-        } else self.lights.prefixesBatch(workspace.overlays[0..input.len], workspace.lengths[0..input.len]) catch |err| {
+            @memset(lengths[0..input.len], null);
+        } else self.lights.prefixesBatch(reads[0..input.len], lengths[0..input.len]) catch |err| {
             self.failDerived(use, err);
-            @memset(workspace.lengths[0..input.len], null);
+            @memset(lengths[0..input.len], null);
         };
-        for (input, snapshots, workspace.lengths[0..input.len], expected[0..input.len]) |request, *snapshot, length, revisions| {
+        for (input, snapshots, lengths[0..input.len], expected[0..input.len]) |request, *snapshot, length, revisions| {
             snapshot.length = length;
             snapshot.current = false;
             const n = length orelse continue;
@@ -2271,8 +1836,6 @@ pub const Store = struct {
         var keys: [records.Table.read_batch_size][64]u8 = undefined;
         var entries: [records.Table.read_batch_size]records.ScanKey = undefined;
         for (keys[0..output.len], entries[0..output.len]) |*key, *entry| entry.* = .{ .key = key };
-        self.table_lock.lockSharedUncancelable(self.io);
-        defer self.table_lock.unlockShared(self.io);
         const result = try self.revisions.scanKeys(cursor, entries[0..output.len]);
         for (entries[0..result.count], output[0..result.count], 0..) |entry, *column, index| {
             if (entry.key_len != 13) return error.Corrupt;
@@ -2387,15 +1950,7 @@ pub const Store = struct {
         };
     }
 
-    /// What a snapshot read found beside the sections: each one's base generation, the bytes of
-    /// their overlays, and which of them, a bit a request, have an overlay row.
-    pub const Snapshot = struct { generations: []u64, overlay_bytes: usize = 0, overlaid: u64 = 0 };
-
-    pub fn groupKey(self: *const Store, key: []const u8) ![16]u8 {
-        return (try address(key, self.side)).key;
-    }
-
-    pub fn sectionKeys(self: *const Store, group: *const [16]u8, keys: [][16]u8) void {
+    fn sectionKeys(self: *const Store, group: *const [16]u8, keys: [][16]u8) void {
         std.debug.assert(keys.len == self.section_count);
         const side: i32 = self.side;
         for (keys, 0..) |*key, index| {
@@ -2406,82 +1961,64 @@ pub const Store = struct {
         }
     }
 
-    pub fn readSnapshot(self: *Store, requests: []const records.Get, lengths: []?usize, snapshot: *Snapshot) !void {
-        std.debug.assert(requests.len == snapshot.generations.len);
-        try self.readBatch(requests, lengths, .encoded, .{}, snapshot);
+    /// Merges one group whose overlays reached its base, if a write since the last time may have left
+    /// one: whether it did. One a step, as whoever waits for the store waits for it too.
+    pub fn merge(self: *Store) !bool {
+        if (!self.unmerged.swap(false, .acq_rel)) return false;
+        const Merge = struct {
+            store: *Store,
+            result: anyerror!bool = false,
+
+            fn run(asked: *@This()) void {
+                asked.result = if (asked.store.mergeDue()) |merged| merged else |err| asked.store.failStep(err);
+            }
+        };
+        var asked: Merge = .{ .store = self };
+        self.step(Merge, &asked);
+        const merged = try asked.result;
+        if (merged) self.unmerged.store(true, .release);
+        return merged;
     }
 
-    pub fn prepareMerge(self: *Store) !bool {
+    /// The sections of a due group with their overlays become its new base, and the rows of those
+    /// overlays go.
+    fn mergeDue(self: *Store) !bool {
         const timing = self.merge_cpu.start();
         defer timing.end();
-        return self.merger.prepare(self);
-    }
-
-    /// Publish one group without waiting for another mutation or borrowed base.
-    pub fn publishPrepared(self: *Store) !usize {
-        if (!self.mutex.tryLock()) return 0;
-        const index = select: {
-            if (!self.writing) for (self.merger.slots, 0..) |*slot, index| {
-                if (slot.state != .ready) continue;
-                if (slot.invalidated) {
-                    slot.state = .free;
-                    continue;
-                }
-                if (self.bases.lookup.get(&slot.key)) |cached| {
-                    const entry = &self.bases.entries[cached];
-                    if (entry.pins != 0 or entry.filling or entry.dirty or self.mutating[cached]) continue;
-                }
-                break :select index;
-            };
-            self.mutex.unlock(self.io);
-            return 0;
-        };
-        const selected = &self.merger.slots[index];
-        if (!self.table_lock.tryLock(self.io)) {
-            self.mutex.unlock(self.io);
-            return 0;
-        }
-        const mutation = self.overlays.space.tryMutate() orelse {
-            self.table_lock.unlock(self.io);
-            self.mutex.unlock(self.io);
-            return 0;
-        };
-        defer mutation.end();
-        self.writing = true;
-        selected.state = .publishing;
-        var held: ?GroupCache.Lease = null;
-        if (self.bases.lookup.get(&selected.key)) |cached| {
-            held = self.bases.pin(cached);
-            self.mutating[cached] = true;
-        }
-        self.mutex.unlock(self.io);
-        defer {
-            self.mutex.lockUncancelable(self.io);
-            std.debug.assert(selected.state == .publishing and !selected.invalidated);
-            if (held) |lease| {
-                self.mutating[lease.index] = false;
-                lease.release();
-            }
-            self.bases.invalidate(&selected.key);
-            selected.state = .free;
-            self.mutex.unlock(self.io);
-            self.table_lock.unlock(self.io);
-            self.endWrite();
-        }
-        errdefer self.fail();
-        const base: records.Write = .{ .key = &selected.key, .value = if (selected.length == 0) null else self.merger.frames[index * self.merger.stride ..][0..selected.length] };
-        const keys = self.writer.publication_keys[0..self.section_count];
-        const removals = self.writer.removals[0..self.section_count];
-        self.sectionKeys(&selected.key, keys);
+        const work = self.work;
+        const tile = for (self.tiles) |*tile| {
+            if (tile.held and tile.due) break tile;
+        } else return false;
+        const keys = work.section_keys[0..self.section_count];
+        self.sectionKeys(&tile.key, keys);
+        const reads = work.overlay_reads[0..keys.len];
+        const lengths = work.lengths[0..keys.len];
+        for (reads, keys, 0..) |*read, *key, part| read.* = .{ .key = key, .destination = self.rows[part * overlay_bytes ..][0..overlay_bytes] };
+        try self.overlays.getBatch(reads, lengths);
+        const generation = if (tile.length == 0) 0 else tile.generation;
+        if (generation == std.math.maxInt(u64)) return error.NoSpace;
+        const merged = self.scratch;
+        std.mem.writeInt(u64, merged[0..8], generation + 1, .little);
+        var end = self.header_bytes;
         var removed: usize = 0;
-        for (keys, 0..) |*key, section| if (selected.overlaid & (@as(u64, 1) << @intCast(section)) != 0) {
-            removals[removed] = .{ .key = key, .value = null };
+        for (lengths, reads, keys, 0..) |length, read, *key, part| {
+            const overlay = if (length) |n| read.destination[0..n] else null;
+            const size = try self.readSection(tile, part, overlay, merged[end..], false) orelse 0;
+            std.mem.writeInt(u16, merged[8 + part * 2 ..][0..2], @intCast(size), .little);
+            end += size;
+            if (overlay == null) continue;
+            work.overlay_writes[removed] = .{ .key = key, .value = null };
             removed += 1;
-        };
-        try self.bases.backend.table.putBatch(&.{base});
-        try self.overlays.putBatch(removals[0..removed]);
+        }
+        try self.putBase(tile, if (end == self.header_bytes) &.{} else merged[0..end]);
+        try self.overlays.putBatch(work.overlay_writes[0..removed]);
+        tile.overlaid = 0;
+        @memset(&tile.overlay_lengths, 0);
+        tile.overlay_sum = 0;
+        tile.overlays_known = true;
+        tile.due = false;
         self.merged.add(1);
-        return 1;
+        return true;
     }
 
     pub const block_entity_key_bytes = 17;
@@ -2500,42 +2037,25 @@ pub const Store = struct {
 
     /// Writes what clients are sent of block entities, a null value removing it, in order.
     pub fn putBlockEntities(self: *Store, writes: []const records.Write) !void {
-        self.table_lock.lockUncancelable(self.io);
-        defer self.table_lock.unlock(self.io);
         try self.block_entities.putBatch(writes);
     }
 
     /// Reads what clients are sent of block entities into one buffer: a value is null where
     /// there is none, and not complete where the buffer had no room left for it.
     pub fn blockEntities(self: *Store, keys: []const []const u8, output: *records.PackedRead) !void {
-        self.table_lock.lockSharedUncancelable(self.io);
-        defer self.table_lock.unlockShared(self.io);
         try self.block_entities.getPacked(keys, output);
     }
 
-    /// Tiles waiting to be written, which `flush` writes.
-    pub fn dirtyTiles(self: *Store) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.bases.dirty_entries.count;
-    }
-
-    pub fn flush(self: *Store) !void {
-        self.beginWrite();
-        defer self.endWrite();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.bases.failed) return error.FailedTransaction;
-        while (self.bases.dirty_entries.count != 0) {
-            const count = @min(self.bases.dirty_entries.count, self.bases.backend.capacity);
-            const leases = self.writer.eviction[0..count];
-            for (self.bases.dirty_entries.values()[0..count], leases) |slot, *lease| lease.* = self.bases.pin(slot);
-            try self.writeTilesLocked(leases);
-        }
-    }
-
     pub fn fail(self: *Store) void {
-        self.bases.backend.fail();
+        self.bases.fail();
+    }
+
+    /// In a step: the keeper fails with the reason too, or the next to hand it anything would hear
+    /// only that something did.
+    fn failStep(self: *Store, err: anyerror) anyerror {
+        self.fail();
+        if (records.Keeper.writerOf(self.bases)) |keeper| keeper.failWork(err);
+        return err;
     }
 };
 

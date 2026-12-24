@@ -129,12 +129,14 @@ pub const Keeper = struct {
     const control_magic = "LRKEEP01";
     const tables_max = 256;
     const entry_bytes = 16;
+    /// Before a hand's rows: whose they are, and the table number rows begin with, here of none.
+    const hand_header_bytes = @sizeOf(Hand) + 4;
     /// Those of players and of columns, for each simulation the store holds.
     const askers_max = 64;
     /// Rows applied by one call of the table.
     const apply_max = 1024;
 
-    const EntryKind = enum(u32) { skip, rows, commit, call, ask };
+    const EntryKind = enum(u32) { skip, rows, commit, call, ask, hand };
     const Roll = enum { none, waiting, ending, naming };
     const Entry = extern struct { length: u32, kind: u32, argument: u64 };
 
@@ -146,6 +148,17 @@ pub const Keeper = struct {
         detail: []const u8 = "",
         done: std.Io.Event = .unset,
     };
+
+    /// Who is handed rows to work into its tables itself, in their place among all that is handed
+    /// over: what it writes is logged and applied there, in the commit of the rows around it, and
+    /// its failure is the keeper's. Nobody waits for it. Its context lives as long as the keeper runs.
+    pub const Hand = struct {
+        context: *anyopaque,
+        /// On the keeper's thread, with the rows as they were handed over together.
+        run: *const fn (*anyopaque, []const table_module.Write) anyerror!void,
+    };
+    /// Rows of one entry a hand is given at most.
+    const hand_max = Table.write_batch_size;
 
     /// Where the log is as of the store's last commit.
     const Control = struct {
@@ -179,6 +192,9 @@ pub const Keeper = struct {
     room: std.Io.Condition = .init,
     waiting_room: std.atomic.Value(bool) = .init(false),
 
+    /// Numbering tables and counting what each was handed, from producers and from work handed
+    /// over as it writes, never held while anything is waited for.
+    tables_mutex: std.Io.Mutex = .init,
     /// Every table seen, by the number its rows carry.
     tables: [tables_max]Table = undefined,
     tables_count: usize = 0,
@@ -193,6 +209,9 @@ pub const Keeper = struct {
     commits: std.atomic.Value(u64) = .init(0),
     tick: std.atomic.Value(u64),
     rows_since_commit: std.atomic.Value(bool) = .init(false),
+    /// The commit the last rows written by work the keeper ran are part of: the next it logs. Whether that
+    /// is handed over yet is not the work's to know.
+    lent_commit: std.atomic.Value(u64) = .init(0),
     /// Commits in the log, those durable, and those the sync under way covers. A commit is durable
     /// once synced, or once the commits before it are if it needs no sync of its own.
     logged: u64 = 0,
@@ -238,11 +257,18 @@ pub const Keeper = struct {
     /// The log's syncs, through the store's way of doing I/O.
     syncs: storage.system.FileBatch = undefined,
     scratch: [apply_max]table_module.Write = undefined,
+    /// Someone's work runs in a step, a call or a hand: what it writes is logged and applied at once.
+    lending: bool = false,
+    /// Why applying what it wrote failed, which it was told only as a failed transaction.
+    lent_failure: ?anyerror = null,
+    /// Rows that work writes, laid out as the log has them, and those a hand is given.
+    lent_rows: []align(8) u8,
+    hand_writes: [hand_max]table_module.Write = undefined,
 
     counters: Counters = .{},
     /// Rows went in since the last commit, as the keeper applied them.
     rows_in_commit: bool = false,
-    /// Each table's rows as handed over, under `producing`.
+    /// Each table's rows as handed over, under `tables_mutex`.
     handed: [tables_max]Handed = @splat(.{}),
     /// Auditing: the keeper's own count, and what it was at the last commit, under `audit_mutex`.
     audit: ?*AuditState = null,
@@ -322,6 +348,7 @@ pub const Keeper = struct {
             .journal = .{ .context = self, .owned = owned, .commit = journalCommit, .wait = journalWait, .state = journalState },
             // Entries are written into the ring before they are read, so its room is reserved.
             .ring = try Ring.places(allocator, configuration.ring_bytes),
+            .lent_rows = try Ring.places(allocator, configuration.ring_bytes / 2),
             .tick = .init(tick),
             .durable_tick = .init(tick),
             .last_tick = tick,
@@ -352,6 +379,7 @@ pub const Keeper = struct {
         self.log.deinit(self.allocator);
         if (self.owns_resources) self.resources.deinit();
         Ring.release(self.allocator, self.ring);
+        Ring.release(self.allocator, self.lent_rows);
         const allocator = self.allocator;
         if (self.audit) |audit| {
             Reserved(u8).release(allocator, audit.value);
@@ -362,8 +390,8 @@ pub const Keeper = struct {
 
     /// The tables handed rows so far, by number, with what each was handed.
     pub fn handedTables(self: *Keeper, output: []Handed) []Handed {
-        self.producing.lockUncancelable(self.io);
-        defer self.producing.unlock(self.io);
+        self.tables_mutex.lockUncancelable(self.io);
+        defer self.tables_mutex.unlock(self.io);
         const count = @min(output.len, self.tables_count);
         @memcpy(output[0..count], self.handed[0..count]);
         return output[0..count];
@@ -567,6 +595,13 @@ pub const Keeper = struct {
         if (self.failed.load(.acquire)) return self.failure.?;
     }
 
+    /// Why what gave `err` failed: whoever hands rows to a failed keeper is told only that the
+    /// transaction did, and the keeper knows what of.
+    pub fn causeOf(self: *const Keeper, err: anyerror) anyerror {
+        if (err == error.FailedTransaction) self.check() catch |cause| return cause;
+        return err;
+    }
+
     /// What a failed write or sync of the log gives: a full disk names its segment. The store names
     /// its own files.
     fn logFailure(self: *Keeper, err: anyerror) anyerror {
@@ -629,18 +664,33 @@ pub const Keeper = struct {
         return @ptrCast(@alignCast(journal.context));
     }
 
+    /// Whether someone's work runs in a step on this thread.
+    fn lentHere(self: *const Keeper) bool {
+        return self.thread_id.load(.acquire) == std.Thread.getCurrentId() and self.lending;
+    }
+
+    /// The keeper a table's rows go to from this thread: as `of`, and the keeper itself while it
+    /// runs someone's work, so that what that writes is logged in its place.
+    pub fn writerOf(table: Table) ?*Keeper {
+        const journal = table.space.store.journal orelse return null;
+        const self: *Keeper = @ptrCast(@alignCast(journal.context));
+        if (journal.owned(journal.context) and !self.lending) return null;
+        return self;
+    }
+
     pub fn wake(self: *Keeper) void {
         if (self.bell) |bell| bell.set(self.io);
     }
 
     /// Room for an entry of `length` bytes, waited for while the ring is full. Entries lie in one
-    /// piece: one that would not fit before the ring's end begins at its start.
-    fn reserve(self: *Keeper, length: usize) storage.Error![]align(8) u8 {
+    /// piece: one that would not fit before the ring's end begins at its start. A failed keeper makes
+    /// room too, as it still takes entries to answer calls.
+    fn reserve(self: *Keeper, length: usize) []align(8) u8 {
         assert(length % 8 == 0 and length <= self.ring.len / 2);
         const at: usize = @intCast(self.write % self.ring.len);
         const left = self.ring.len - at;
         const skipped = if (left < length) left else 0;
-        try self.awaitRoom(skipped + length);
+        self.awaitRoom(skipped + length);
         if (skipped > 0) {
             std.mem.writeInt(u32, self.ring[at..][0..4], @intCast(skipped), .little);
             std.mem.writeInt(u32, self.ring[at + 4 ..][0..4], @backingInt(EntryKind.skip), .little);
@@ -651,15 +701,13 @@ pub const Keeper = struct {
         return @alignCast(self.ring[begin..][0..length]);
     }
 
-    fn awaitRoom(self: *Keeper, length: usize) storage.Error!void {
+    fn awaitRoom(self: *Keeper, length: usize) void {
         if (self.write + length - self.read.load(.acquire) <= self.ring.len) return;
         // All that is written is the keeper's to read: it is what makes room.
         self.published.store(self.write, .release);
         if (!self.apart) {
-            while (self.write + length - self.read.load(.acquire) > self.ring.len) {
-                if (self.failed.load(.acquire)) return error.FailedTransaction;
-                if (!self.step(std.math.maxInt(usize))) @panic("keeper: no room and nothing to take");
-            }
+            _ = self.step(std.math.maxInt(usize));
+            if (self.write + length - self.read.load(.acquire) > self.ring.len) @panic("keeper: no room and nothing to take");
             return;
         }
         self.wake();
@@ -669,10 +717,7 @@ pub const Keeper = struct {
         defer self.room_mutex.unlock(self.io);
         self.waiting_room.store(true, .seq_cst);
         defer self.waiting_room.store(false, .release);
-        while (self.write + length - self.read.load(.seq_cst) > self.ring.len) {
-            if (self.failed.load(.acquire)) return error.FailedTransaction;
-            self.room.waitUncancelable(self.io, &self.room_mutex);
-        }
+        while (self.write + length - self.read.load(.seq_cst) > self.ring.len) self.room.waitUncancelable(self.io, &self.room_mutex);
     }
 
     fn freeRoom(self: *Keeper) void {
@@ -694,9 +739,37 @@ pub const Keeper = struct {
     /// Hands over rows of a table. They are copied, and go to the log and the table in this order.
     pub fn put(self: *Keeper, table: Table, writes: []const table_module.Write) storage.Error!void {
         for (writes) |entry| if (entry.key.len == 0 or entry.key.len > table_module.maximum_key) return error.InvalidArgument;
+        if (self.lentHere()) return self.putLent(table, writes);
         self.takeTurn();
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
+        const number = try self.numbered(table, writes);
+        var begin: usize = 0;
+        while (begin < writes.len) {
+            const piece = pieceOf(writes[begin..], apply_max, self.ring.len / 8);
+            const length = std.mem.alignForward(usize, entry_bytes + 4 + piece.bytes, 8);
+            if (length > self.ring.len / 2) return error.NoSpace;
+            const bytes = self.reserve(length);
+            @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = @intCast(length), .kind = @backingInt(EntryKind.rows), .argument = 4 + piece.bytes };
+            std.mem.writeInt(u32, bytes[entry_bytes..][0..4], @intCast(number), .little);
+            var at: usize = entry_bytes + 4;
+            for (writes[begin..][0..piece.rows]) |entry| at += log_module.Rows.write(bytes[at..], entry.key, entry.value);
+            assert(at == entry_bytes + 4 + piece.bytes);
+            begin += piece.rows;
+        }
+        self.rows_since_commit.store(true, .release);
+        self.publish(false);
+    }
+
+    /// Whether rows were handed over, or written by work it ran, that no commit handed over covers.
+    pub fn uncommitted(self: *const Keeper) bool {
+        return self.rows_since_commit.load(.acquire) or self.lent_commit.load(.acquire) > self.commits.load(.acquire);
+    }
+
+    /// The table's number, with what it is handed counted.
+    fn numbered(self: *Keeper, table: Table, writes: []const table_module.Write) storage.Error!usize {
+        self.tables_mutex.lockUncancelable(self.io);
+        defer self.tables_mutex.unlock(self.io);
         const number = try self.numberOf(table);
         const handed = &self.handed[number];
         for (writes) |entry| {
@@ -706,28 +779,75 @@ pub const Keeper = struct {
             handed.bytes += bytes;
             handed.sizes[Handed.sizeClass(bytes)] += 1;
         }
-        const largest = self.ring.len / 8;
+        return number;
+    }
+
+    /// Rows written by someone's work as it runs in a step: logged and applied at once, in its place.
+    fn putLent(self: *Keeper, table: Table, writes: []const table_module.Write) storage.Error!void {
+        if (self.failed.load(.acquire) or self.lent_failure != null) return error.FailedTransaction;
+        const number = try self.numbered(table, writes);
+        // Applying them is the keeper's own work.
+        self.lending = false;
+        defer self.lending = true;
+        self.lent_commit.store(self.logged + 1, .release);
         var begin: usize = 0;
         while (begin < writes.len) {
-            var end = begin;
-            var size: usize = 0;
-            while (end < writes.len and end - begin < apply_max) : (end += 1) {
-                const row = log_module.Rows.size(writes[end].key, writes[end].value);
-                if (end > begin and size + row > largest) break;
-                size += row;
-            }
-            const length = std.mem.alignForward(usize, entry_bytes + 4 + size, 8);
+            const piece = pieceOf(writes[begin..], apply_max, self.lent_rows.len - 4);
+            if (4 + piece.bytes > self.lent_rows.len) return error.NoSpace;
+            std.mem.writeInt(u32, self.lent_rows[0..4], @intCast(number), .little);
+            var at: usize = 4;
+            for (writes[begin..][0..piece.rows]) |entry| at += log_module.Rows.write(self.lent_rows[at..], entry.key, entry.value);
+            assert(at == 4 + piece.bytes);
+            self.apply(self.lent_rows[0..at]) catch |err| {
+                self.lent_failure = err;
+                return error.FailedTransaction;
+            };
+            begin += piece.rows;
+        }
+    }
+
+    /// Work it runs found something it cannot go on from: the keeper fails with the first reason once
+    /// that work ends.
+    pub fn failWork(self: *Keeper, err: anyerror) void {
+        assert(self.lentHere());
+        if (self.lent_failure == null) self.lent_failure = err;
+    }
+
+    /// Hands rows to whoever works them into its tables. They are copied, and it gets them in this
+    /// order, in their place among what is handed over. Nobody waits for it.
+    pub fn hand(self: *Keeper, whose: Hand, writes: []const table_module.Write) storage.Error!void {
+        for (writes) |entry| if (entry.key.len == 0 or entry.key.len > table_module.maximum_key) return error.InvalidArgument;
+        self.takeTurn();
+        defer self.producing.unlock(self.io);
+        if (self.failed.load(.acquire)) return error.FailedTransaction;
+        var begin: usize = 0;
+        while (begin < writes.len) {
+            const piece = pieceOf(writes[begin..], hand_max, self.ring.len / 8);
+            const length = std.mem.alignForward(usize, entry_bytes + hand_header_bytes + piece.bytes, 8);
             if (length > self.ring.len / 2) return error.NoSpace;
-            const bytes = try self.reserve(length);
-            @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = @intCast(length), .kind = @backingInt(EntryKind.rows), .argument = 4 + size };
-            std.mem.writeInt(u32, bytes[entry_bytes..][0..4], @intCast(number), .little);
-            var at: usize = entry_bytes + 4;
-            for (writes[begin..end]) |entry| at += log_module.Rows.write(bytes[at..], entry.key, entry.value);
-            assert(at == entry_bytes + 4 + size);
-            begin = end;
+            const bytes = self.reserve(length);
+            @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = @intCast(length), .kind = @backingInt(EntryKind.hand), .argument = 4 + piece.bytes };
+            @as(*Hand, @ptrCast(@alignCast(bytes[entry_bytes..].ptr))).* = whose;
+            std.mem.writeInt(u32, bytes[entry_bytes + @sizeOf(Hand) ..][0..4], 0, .little);
+            var at: usize = entry_bytes + hand_header_bytes;
+            for (writes[begin..][0..piece.rows]) |entry| at += log_module.Rows.write(bytes[at..], entry.key, entry.value);
+            assert(at == entry_bytes + hand_header_bytes + piece.bytes);
+            begin += piece.rows;
         }
         self.rows_since_commit.store(true, .release);
         self.publish(false);
+    }
+
+    /// The first of the rows that go together: at most `rows_max`, and past one no more than `bytes_max`.
+    fn pieceOf(writes: []const table_module.Write, rows_max: usize, bytes_max: usize) struct { rows: usize, bytes: usize } {
+        var end: usize = 0;
+        var size: usize = 0;
+        while (end < writes.len and end < rows_max) : (end += 1) {
+            const row = log_module.Rows.size(writes[end].key, writes[end].value);
+            if (end > 0 and size + row > bytes_max) break;
+            size += row;
+        }
+        return .{ .rows = end, .bytes = size };
     }
 
     fn numberOf(self: *Keeper, table: Table) storage.Error!usize {
@@ -755,11 +875,7 @@ pub const Keeper = struct {
         {
             self.takeTurn();
             defer self.producing.unlock(self.io);
-            const bytes = self.reserve(entry_bytes) catch {
-                // Failed: nothing is applied any more, and reading what there is does no harm.
-                self.woken = self.write;
-                return request.run(request.context);
-            };
+            const bytes = self.reserve(entry_bytes);
             @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = entry_bytes, .kind = @backingInt(EntryKind.call), .argument = @intFromPtr(request) };
             self.publish(true);
         }
@@ -780,7 +896,7 @@ pub const Keeper = struct {
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
         const length = entry_bytes + 8;
-        const bytes = try self.reserve(length);
+        const bytes = self.reserve(length);
         @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = length, .kind = @backingInt(EntryKind.ask), .argument = @intFromPtr(arrivals) };
         std.mem.writeInt(u64, bytes[entry_bytes..][0..8], through, .little);
         self.publish(true);
@@ -799,7 +915,7 @@ pub const Keeper = struct {
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
         if (tick < self.tick.load(.monotonic)) return error.InvalidArgument;
-        const bytes = try self.reserve(entry_bytes);
+        const bytes = self.reserve(entry_bytes);
         @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = entry_bytes, .kind = @backingInt(EntryKind.commit), .argument = tick };
         self.tick.store(tick, .release);
         self.rows_since_commit.store(false, .release);
@@ -836,7 +952,7 @@ pub const Keeper = struct {
 
     fn journalState(context: *anyopaque) storage.Journal.State {
         const self: *Keeper = @ptrCast(@alignCast(context));
-        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire) };
+        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.uncommitted() };
     }
 
     // The keeper's work.
@@ -926,7 +1042,10 @@ pub const Keeper = struct {
 
     fn answer(self: *Keeper, argument: u64) void {
         const request: *Call = @ptrFromInt(argument);
+        assert(!self.lending);
+        self.lending = true;
         request.run(request.context);
+        self.lending = false;
         // Its memory is the waiter's again from here.
         request.done.set(self.io);
     }
@@ -952,10 +1071,25 @@ pub const Keeper = struct {
                         self.askers_count += 1;
                     }
                 },
+                .hand => try self.runHand(entry),
             }
             self.advance(entry.length);
+            // A call told its caller already, so it is behind before the keeper fails of it.
+            if (self.lent_failure) |err| return err;
         }
         return true;
+    }
+
+    fn runHand(self: *Keeper, entry: Taken) !void {
+        const bytes = self.ring[entry.at + entry_bytes ..];
+        const whose: *const Hand = @ptrCast(@alignCast(bytes.ptr));
+        var rows = log_module.Rows.init(bytes[@sizeOf(Hand)..][0..@intCast(entry.argument)]).?;
+        var count: usize = 0;
+        while (try rows.next()) |row| : (count += 1) self.hand_writes[count] = .{ .key = row.key, .value = row.value };
+        assert(!self.lending);
+        self.lending = true;
+        defer self.lending = false;
+        whose.run(whose.context, self.hand_writes[0..count]) catch |err| return self.lent_failure orelse err;
     }
 
     fn apply(self: *Keeper, bytes: []const u8) !void {

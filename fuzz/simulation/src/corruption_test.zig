@@ -246,6 +246,9 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     // Folded into the database, the WAL left with its header alone, the world is read from the
     // database's pages.
     var control: u64 = undefined;
+    // The first bytes of a stored chunk group.
+    var group: [64]u8 = undefined;
+    var group_len: usize = 0;
     {
         var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .checkpoint_bytes = header_bytes });
         defer store.deinit();
@@ -255,6 +258,19 @@ test "a damaged world file stops the server, named, with nothing written, and a 
         }
         const space = try store.openSpace(lightning_rod.records.Keeper.space_name);
         control = @backingInt((try space.getRoot()).?);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const records = lightning_rod.records;
+        const chunks = try store.openSpace("lightning_rod:chunks");
+        // The chunk store's groups are the first table of its directory page, past the page's name.
+        const groups: records.Table = .{ .space = chunks, .directory = (try chunks.getRoot()).?, .root_offset = 8, .resources = try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }) };
+        var key: [64]u8 = undefined;
+        var after: [64]u8 = undefined;
+        var cursor: records.ScanCursor = .{ .after = &after };
+        var first: [1]records.ScanEntry = .{.{ .key = &key, .value = try arena.allocator().alloc(u8, 1 << 20) }};
+        try std.testing.expectEqual(@as(usize, 1), (try groups.scan(&cursor, &first)).count);
+        group_len = @min(group.len, first[0].value_len);
+        @memcpy(group[0..group_len], first[0].value[0..group_len]);
     }
     var folded = try Files.read(allocator, io);
     defer folded.deinit(allocator);
@@ -264,4 +280,23 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     try expectRefused(allocator, deterministic.disk, "world", 60, "world", null);
     // The keeper's control page, the first page of a table opening reads.
     try expectRefused(allocator, deterministic.disk, "world", control * 4096 + 64, "world", null);
+
+    // A chunk group's page, which opening does not read: the server starts, and stops with the file
+    // named once terrain reads the group, which without its cache it does for the player's view.
+    {
+        const at = std.mem.indexOf(u8, folded.find("world").?, group[0..group_len]) orelse return error.GroupNotFound;
+        var copy: DeterministicIo = try .init(allocator, .{ .seed = 4, .disk = deterministic.disk.image(.{ .mode = .persist, .power = false }) });
+        defer copy.deinit();
+        try flip(copy.io(), "world", at);
+        try flip(copy.io(), "world.cache", 100);
+        var damage: storage.Damage = .{};
+        var running: Server = undefined;
+        try running.open(allocator, copy.io(), setup(&damage), 1, .idle, path, .fresh, false);
+        defer running.crash();
+        const failed = for (0..40) |index| {
+            tick(&running, &counters, index) catch |err| break err;
+        } else return error.TestNothingFailed;
+        try std.testing.expectEqual(error.Corrupt, running.keeper.causeOf(failed));
+        try std.testing.expectEqualStrings("world", damage.name() orelse return error.TestNothingNamed);
+    }
 }

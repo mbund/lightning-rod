@@ -4,6 +4,7 @@ const chunks = @import("chunks.zig");
 const metrics = @import("metrics");
 const records = @import("records");
 const DeterministicIo = storage.system.DeterministicIo;
+const Kept = @import("kept.zig").Kept;
 
 test {
     _ = @import("prepared.zig");
@@ -74,8 +75,13 @@ test "simulation reads and edits progress without the attached background thread
     defer arena.deinit();
     var registry = try metrics.Registry.init(allocator, io, .{});
     defer registry.deinit();
+    // Several threads read the store, so a keeper has it.
+    var kept: Kept = undefined;
+    try kept.open(arena.allocator(), &store);
+    defer kept.close();
     const space = try store.openSpace(chunks.Chunks.id);
     const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 3, .cache_groups = 2 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
+    try kept.start();
     const reader = try terrain.client(.{ .name = "test", .sections = @min(192, terrain.unbudgeted()) });
     var source: Source = .{ .caller = std.Thread.getCurrentId() };
     terrain.setSource(chunks.Source.init(&source, Source.read));
@@ -207,7 +213,7 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
             terrain.releaseMany(leases[range[0]..range[1]]);
         }
         if (fail) {
-            terrain.cache.backend.store.bases.failed = true;
+            terrain.cache.backend.store.fail();
             try std.testing.expectError(error.FailedTransaction, terrain.checkpoint(space));
         } else {
             try terrain.checkpoint(space);
@@ -218,9 +224,7 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
             try std.testing.expectEqual(@as(u16, 3), try reader.getBlock(0, .{ .x = 0, .y = 0, .z = 0 }));
         }
         try std.testing.expectEqual(@as(usize, 0), terrain.cache.pinned_entries);
-        try std.testing.expectEqual(@as(usize, 0), terrain.writing_count);
         try std.testing.expect(!terrain.checkpointing);
-        for (terrain.writing) |writing| try std.testing.expect(!writing);
     }
 }
 

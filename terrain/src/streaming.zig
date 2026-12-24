@@ -941,7 +941,6 @@ pub const Streaming = struct {
     recipients: []sessions.Handle,
     tile_observers: []usize,
     tile: ?Tile = null,
-    group_window: *chunks.Chunks.GroupWindow,
     tile_watch: *chunks.Watch,
     tile_revisions: []u64,
     sent: []u64,
@@ -995,7 +994,7 @@ pub const Streaming = struct {
         const metadata = try prepareMetadata(allocator, deps.chunks);
         if (config.occlusion) deps.lighting.includeClassification(metadata);
         const group_side: usize = deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side;
-        const group_window = try deps.chunks.createGroupWindow(allocator, (section_views.maximum_sections + 2 * (group_side - 1)) / group_side);
+        try deps.chunks.reserveGroups(allocator, (section_views.maximum_sections + 2 * (group_side - 1)) / group_side);
         const self = try allocator.create(Streaming);
         const streams = try allocator.alloc(Stream, deps.players.records.len);
         const senders = try allocator.alloc(Sender, deps.players.records.len);
@@ -1158,7 +1157,6 @@ pub const Streaming = struct {
             .biomes = try allocator.alloc(?u16, streams.len),
             .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
             .tile_observers = try allocator.alloc(usize, streams.len),
-            .group_window = group_window,
             .tile_watch = try chunks.Watch.init(allocator, deps.chunks, group_side * group_side * section_views.maximum_sections),
             .tile_revisions = try allocator.alloc(u64, group_side * group_side * section_views.maximum_sections),
             .sent = sent,
@@ -3585,7 +3583,6 @@ pub const Streaming = struct {
             .minimum = .{ .x = group.minimum.x, .y = dimension.minimumSection(), .z = group.minimum.z },
             .maximum = .{ .x = group.minimum.x + group.side - 1, .y = dimension.minimumSection() + @as(i32, @intCast(dimension.sectionCount())) - 1, .z = group.minimum.z + group.side - 1 },
         }, self.tile_revisions);
-        self.group_window.begin(.{ .world = column.world, .x = group.minimum.x, .z = group.minimum.z, .minimum = dimension.minimumSection(), .count = dimension.sectionCount() });
         self.tile = .{ .world = column.world, .minimum = .{ .x = group.minimum.x, .z = group.minimum.z }, .side = group.side, .audience = self.observers_index.window(.{ .world = column.world, .x = group.minimum.x, .z = group.minimum.z }, self.deliveryRadius() + group.side - 1, self.tile_observers) };
     }
 
@@ -3612,7 +3609,6 @@ pub const Streaming = struct {
     }
 
     pub fn releaseTile(self: *Streaming) void {
-        if (self.tile != null) self.group_window.reset();
         self.tile = null;
     }
 

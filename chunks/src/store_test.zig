@@ -8,6 +8,7 @@ const SimulatedDisk = storage.system.SimulatedDisk;
 const chunks = @import("chunks.zig");
 const encoding = @import("encoding.zig");
 const ChunkStore = @import("store.zig").Store;
+const Kept = @import("kept.zig").Kept;
 
 fn lightSnapshot(store: *ChunkStore, column: light.Column, destination: ?[]u8, revisions: *[9]u64) !?usize {
     const input = [_]light.Request{.{ .column = column, .minimum = 0, .count = 1 }};
@@ -100,7 +101,6 @@ test "a damaged cache is emptied in place and serves again until damage keeps re
         const reads = [_]ChunkStore.ClassificationRead{.{ .key = &key, .result = &result }};
         if (phase == 0) {
             try store.putBatch(&.{.{ .key = &key, .value = &value }});
-            try store.flush();
             try database.waitDurable(try database.commit(1));
         }
         if (phase == 2) {
@@ -123,10 +123,10 @@ test "a damaged cache is emptied in place and serves again until damage keeps re
         try std.testing.expect(try store.putLight(column, @splat(0), encoded));
         try expectLightFrame(&store, column, encoded);
         // The cache answers from its own records again.
-        const loaded = store.bases.metrics.reads.value();
+        const loaded = store.loads.value();
         try store.classify(&reads, index.properties, 1);
         try std.testing.expectEqualDeep(try encoding.classify(&value, &properties, 1), result.known);
-        try std.testing.expectEqual(loaded, store.bases.metrics.reads.value());
+        try std.testing.expectEqual(loaded, store.loads.value());
         if (phase != 2) continue;
 
         for (1..storage.DiskCache.resets_max) |round| {
@@ -216,7 +216,6 @@ test "a frame replaced without reading is answered while its revisions are curre
     const center = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
     const neighbor = chunks.encodeKey(.{ .world = 0, .x = 1, .y = 0, .z = 0 });
     try store.putBatch(&.{.{ .key = &center, .value = &.{ 0, 1, 0 } }});
-    try store.flush();
     var revisions: [9]u64 = undefined;
     _ = try lightSnapshot(&store, column, null, &revisions);
     try std.testing.expect(try store.putLight(column, revisions, try savedLight(&workspace, "first", revisions)));
@@ -226,7 +225,6 @@ test "a frame replaced without reading is answered while its revisions are curre
     try expectLightPrefix(&store, column, try savedLight(&workspace, "second", revisions));
     // An edit beside since its revisions were read: kept, but not answered as current.
     try store.putBatch(&.{.{ .key = &neighbor, .value = &.{ 0, 2, 0 } }});
-    try store.flush();
     try std.testing.expect(try store.replaceLight(column, revisions, try savedLight(&workspace, "third", revisions)));
     try expectLightFrame(&store, column, null);
 }
@@ -254,7 +252,6 @@ test "lighting dependencies recover with terrain and distinguish neighboring fro
         const distant = chunks.encodeKey(.{ .world = 0, .x = 8, .y = 0, .z = 8 });
         if (phase == 0) {
             try store.putBatch(&.{.{ .key = &center, .value = &.{ 0, 1, 0 } }});
-            try store.flush();
             _ = try lightSnapshot(&store, column, null, &expected);
             try std.testing.expect(expected[4] != 0 and expected[5] == 0);
             try std.testing.expect(try store.putLight(column, expected, try savedLight(&light_workspace, "saved-light", expected)));
@@ -282,7 +279,6 @@ test "lighting dependencies recover with terrain and distinguish neighboring fro
             if (phase < 3) {
                 try std.testing.expectEqualSlices(u64, &expected, &revisions);
                 try store.putBatch(&.{.{ .key = &neighbor, .value = &.{ 0, 2, 0 } }});
-                try store.flush();
                 const previous_revisions = revisions;
                 try std.testing.expect(try lightSnapshot(&store, column, &frame, &revisions) == null);
                 try expectLightPrefix(&store, column, null);
@@ -296,7 +292,6 @@ test "lighting dependencies recover with terrain and distinguish neighboring fro
                 expected = revisions;
                 try std.testing.expect(try store.putLight(column, expected, try savedLight(&light_workspace, "updated-light", expected)));
                 try store.putBatch(&.{.{ .key = &distant, .value = &.{ 0, 3, 0 } }});
-                try store.flush();
                 const updated_length = (try lightSnapshot(&store, column, &frame, &revisions)).?;
                 try std.testing.expectEqualSlices(u8, try savedLight(&light_workspace, "updated-light", expected), frame[0..updated_length]);
                 try std.testing.expectEqualSlices(u64, &expected, &revisions);
@@ -337,28 +332,23 @@ test "a block changed on a face changes the revision of the column across it, an
     const west = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
     const east = chunks.encodeKey(.{ .world = 0, .x = 1, .y = 0, .z = 0 });
     try store.putBatch(&.{.{ .key = &west, .value = sectionWith(null, &buffer) }});
-    try store.flush();
     const alone = try revisionsOf(&store, 0);
     try std.testing.expectEqual(@as(u64, 0), alone[5]);
     // A first section beside a column changes it, as its hull reads it.
     try store.putBatch(&.{.{ .key = &east, .value = sectionWith(null, &buffer) }});
-    try store.flush();
     const beside = try revisionsOf(&store, 0);
     try std.testing.expect(beside[4] != alone[4] and beside[5] != 0);
     // A block inside the east column leaves the west column's blocks as they were, its light not.
     try store.putBatch(&.{.{ .key = &east, .value = sectionWith(5 * 16 + 5, &buffer) }});
-    try store.flush();
     const inside = try revisionsOf(&store, 0);
     try std.testing.expectEqual(beside[4], inside[4]);
     try std.testing.expect(inside[5] != beside[5]);
     // A block on the east column's far face reaches the column past it, not this one.
     try store.putBatch(&.{.{ .key = &east, .value = sectionWith(5 * 16 + 15, &buffer) }});
-    try store.flush();
     const far = try revisionsOf(&store, 0);
     try std.testing.expectEqual(inside[4], far[4]);
     // A block on the face toward the west column changes it.
     try store.putBatch(&.{.{ .key = &east, .value = sectionWith(7 * 256 + 9 * 16, &buffer) }});
-    try store.flush();
     const facing = try revisionsOf(&store, 0);
     try std.testing.expect(facing[4] != far[4] and facing[5] != far[5]);
     // Only the two columns written are saved, whatever the writes beside others recorded.
@@ -409,7 +399,8 @@ fn change(store: *storage.Store, tick: u64) !void {
         write.* = .{ .key = key, .value = valueFor(tick, id, value) };
     }
     try chunks_store.putBatch(&writes);
-    try chunks_store.flush();
+    // A merge is part of the save its writes are in.
+    while (try chunks_store.merge()) {}
     _ = try store.commit(tick);
 }
 
@@ -435,9 +426,9 @@ fn verify(store: *storage.Store, tick: u64) !void {
     var classification_reads: [count]ChunkStore.ClassificationRead = undefined;
     for (&classification_reads, &keys, &classifications) |*read, *key, *result| read.* = .{ .key = key, .result = result };
     try chunks_store.classify(&classification_reads, properties, 1);
-    const decoded_before = chunks_store.bases.metrics.reads.value();
+    const decoded_before = chunks_store.loads.value();
     try chunks_store.classify(&classification_reads, properties, 1);
-    try std.testing.expectEqual(decoded_before, chunks_store.bases.metrics.reads.value());
+    try std.testing.expectEqual(decoded_before, chunks_store.loads.value());
     var buffer: [8193]u8 = undefined;
     for (values, lengths, 0..) |value, length, id| {
         const expected = valueFor(tick, count - 1 - id, &buffer);
@@ -448,7 +439,6 @@ fn verify(store: *storage.Store, tick: u64) !void {
         } else try std.testing.expect(classifications[id] == .unavailable);
     }
     const before = store.wal_bytes.value();
-    try chunks_store.flush();
     try std.testing.expectEqual(before, store.wal_bytes.value());
 }
 
@@ -456,15 +446,6 @@ fn scenario(store: *storage.Store, acknowledged: *u64) !void {
     try change(store, 2);
     try store.waitDurable(store.lastCommit());
     acknowledged.* = 2;
-    {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var registry = try metrics.Registry.init(std.testing.allocator, store.io, .{ .capacity = 32 });
-        defer registry.deinit();
-        var chunks_store = try ChunkStore.init(arena.allocator(), store.io, try store.openSpace(chunks.Chunks.id), 2, &registry, try records.Resources.init(arena.allocator(), store.io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
-        while (try chunks_store.prepareMerge()) {}
-        _ = try chunks_store.publishPrepared();
-    }
     try change(store, 3);
 }
 
@@ -555,65 +536,6 @@ test "interleaved duplicate base group writes preserve the final caller value ac
     }
 }
 
-/// A dense section of seeded noise: every cell patched, and too noisy to compress, so its overlay
-/// outweighs any base of a few uniform sections.
-fn noise(seed: u64, output: *[8193]u8) []const u8 {
-    var random: std.Random.DefaultPrng = .init(seed);
-    output[0] = 1;
-    for (0..4096) |index| std.mem.writeInt(u16, output[1 + index * 2 ..][0..2], random.random().int(u16), .little);
-    return output;
-}
-
-test "prepared consolidation skips pinned bases and rejects edits after its snapshot" {
-    const allocator = std.testing.allocator;
-    var deterministic: DeterministicIo = try .init(allocator, .{});
-    defer deterministic.deinit();
-    const io = deterministic.io();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "prepared/world", .io_mode = .standard, .maximum_wal_pages = 1024 });
-    defer disk.deinit();
-    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
-    defer registry.deinit();
-    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1 }), .{ .side = 2 });
-    var buffer: [8193]u8 = undefined;
-    // Each group's base is one uniform section, then noise outweighs it.
-    for ([_]usize{ 0, 4 }, 1..) |id, tick| {
-        const key = keyFor(id);
-        try store.putBatch(&.{.{ .key = &key, .value = &.{ 0, 1, 0 } }});
-        try store.flush();
-        try disk.waitDurable(try disk.commit(tick));
-    }
-    const key = keyFor(0);
-    try store.putBatch(&.{.{ .key = &key, .value = noise(1, &buffer) }});
-    try store.flush();
-    try disk.waitDurable(try disk.commit(3));
-    try std.testing.expect(try store.prepareMerge());
-    while (try store.prepareMerge()) {}
-    const group = try store.groupKey(&key);
-    const held = try store.bases.acquire(&group);
-    try std.testing.expectEqual(@as(usize, 0), try store.publishPrepared());
-    held.release();
-    try std.testing.expectEqual(@as(usize, 1), try store.publishPrepared());
-    try disk.waitDurable(try disk.commit(4));
-    var output: [8193]u8 = undefined;
-    var lengths: [1]?usize = undefined;
-    try store.decodeBatch(&.{.{ .key = &key, .destination = &output }}, &lengths);
-    try std.testing.expectEqualSlices(u8, noise(1, &buffer), output[0..lengths[0].?]);
-    // A write after the snapshot: what was prepared is not published.
-    const other = keyFor(4);
-    try store.putBatch(&.{.{ .key = &other, .value = noise(2, &buffer) }});
-    try store.flush();
-    try std.testing.expect(try store.prepareMerge());
-    try store.putBatch(&.{.{ .key = &other, .value = &.{ 0, 49, 0 } }});
-    try std.testing.expectEqual(@as(usize, 0), try store.publishPrepared());
-    try store.flush();
-    try disk.waitDurable(try disk.commit(5));
-    try store.decodeBatch(&.{.{ .key = &other, .destination = &output }}, &lengths);
-    const view: chunks.View = if (output[0] == 0) .{ .uniform = std.mem.readInt(u16, output[1..3], .little) } else .{ .dense = output[1..8193] };
-    for (0..4096) |index| try std.testing.expectEqual(@as(u16, 49), view.get(@intCast(index)));
-}
-
 test "a group merges exactly when its overlay rows reach its stored base, and reads the same across it" {
     const allocator = std.testing.allocator;
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 7 });
@@ -639,9 +561,8 @@ test "a group merges exactly when its overlay rows reach its stored base, and re
         @memset(states, @intCast(part));
         try store.putBatch(&.{.{ .key = key, .value = &.{ 0, @intCast(part), 0 } }});
     }
-    const group = try store.groupKey(&keys[0]);
-    for (keys[1..]) |key| try std.testing.expectEqualSlices(u8, &group, &try store.groupKey(&key));
-    try store.flush();
+    const group = (try ChunkStore.address(&keys[0], 2)).key;
+    for (keys[1..]) |key| try std.testing.expectEqualSlices(u8, &group, &(try ChunkStore.address(&key, 2)).key);
     try disk.waitDurable(try disk.commit(1));
     var random: std.Random.DefaultPrng = .init(11);
     var merges: usize = 0;
@@ -659,14 +580,14 @@ test "a group merges exactly when its overlay rows reach its stored base, and re
         var overlay_lengths: [sections]?usize = undefined;
         try store.overlays.lengthsBatch(&key_slices, &overlay_lengths);
         var stored: [1]?usize = undefined;
-        try store.bases.backend.table.lengthsBatch(&.{&group}, &stored);
+        try store.bases.lengthsBatch(&.{&group}, &stored);
         var overlays: usize = 0;
         for (overlay_lengths) |length| overlays += length orelse 0;
         const due = overlays != 0 and overlays >= stored[0].?;
         try expectSections(&store, &keys, &model);
-        try std.testing.expectEqual(due, try store.prepareMerge());
+        try std.testing.expectEqual(due, try store.merge());
         if (!due) continue;
-        try std.testing.expectEqual(@as(usize, 1), try store.publishPrepared());
+        try std.testing.expect(!try store.merge());
         merges += 1;
         try store.overlays.lengthsBatch(&key_slices, &overlay_lengths);
         for (overlay_lengths) |length| try std.testing.expectEqual(@as(?usize, null), length);
@@ -751,39 +672,29 @@ test "groups written together learn their lengths as each written alone would" {
         commits += 1;
         for (&disks) |*disk| try disk.waitDurable(try disk.commit(commits));
         for (&keys) |*key| {
-            const group = try stores[0].groupKey(key);
-            var layouts: [2]*const @TypeOf(stores[0].layouts[0]) = undefined;
-            for (&layouts, &stores) |*layout, *store| layout.* = for (store.layouts) |*each| {
-                if (std.mem.eql(u8, &each.key, &group)) break each;
+            const group = (try ChunkStore.address(key, 2)).key;
+            var tiles: [2]*const @TypeOf(stores[0].tiles[0]) = undefined;
+            for (&tiles, &stores) |*tile, *store| tile.* = for (store.tiles) |*each| {
+                if (each.held and std.mem.eql(u8, &each.key, &group)) break each;
             } else return error.TestUnexpectedResult;
-            try std.testing.expect(layouts[1].overlays_known);
-            try std.testing.expectEqual(layouts[0].overlays_known, layouts[1].overlays_known);
-            try std.testing.expectEqual(layouts[0].stored, layouts[1].stored);
-            try std.testing.expectEqual(layouts[0].overlay_sum, layouts[1].overlay_sum);
-            try std.testing.expectEqualSlices(u16, layouts[0].overlay_lengths[0..8], layouts[1].overlay_lengths[0..8]);
-            try std.testing.expectEqual(layouts[0].due, layouts[1].due);
+            try std.testing.expect(tiles[0].overlays_known and tiles[1].overlays_known);
+            try std.testing.expectEqual(tiles[0].stored, tiles[1].stored);
+            try std.testing.expectEqual(tiles[0].overlay_sum, tiles[1].overlay_sum);
+            try std.testing.expectEqualSlices(u16, tiles[0].overlay_lengths[0..8], tiles[1].overlay_lengths[0..8]);
+            try std.testing.expectEqual(tiles[0].due, tiles[1].due);
         }
         // Opened again with overlay rows in place, so the next write learns their lengths.
         const reopened = round % 10 == 5;
         if (reopened) {
             commits += 1;
             for (&disks, &stores, paths) |*disk, *store, path| {
-                try store.flush();
                 try disk.waitDurable(try disk.commit(commits));
                 disk.deinit();
                 try opener.open(disk, store, path);
             }
         }
         for (&stores, &merges) |*store, *merged| {
-            try store.flush();
-            if (!reopened) {
-                while (try store.prepareMerge()) merged.* += try store.publishPrepared();
-            }
-            while (true) {
-                const published = try store.publishPrepared();
-                if (published == 0) break;
-                merged.* += published;
-            }
+            while (try store.merge()) merged.* += 1;
             var requests: [written]records.Get = undefined;
             var lengths: [written]?usize = undefined;
             for (&requests, &keys, outputs) |*request, *key, *output| request.* = .{ .key = key, .destination = output };
@@ -796,6 +707,251 @@ test "groups written together learn their lengths as each written alone would" {
         try std.testing.expectEqual(merges[0], merges[1]);
     }
     try std.testing.expect(merges[1] > groups);
+}
+
+test "terrain reads whole ticks while the tick writes them on another thread" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "threads/world", .io_mode = .standard, .maximum_wal_pages = 4096 });
+    defer disk.deinit();
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+    defer registry.deinit();
+    var kept: Kept = undefined;
+    try kept.open(arena.allocator(), &disk);
+    defer kept.close();
+    // Room for three groups and two sets of two, so each reader's make room for the other's.
+    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 3, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+    try kept.start();
+    const sections = 4;
+    const rounds = 400;
+    const Section = struct {
+        fn keys(set: usize) [sections][16]u8 {
+            var result: [sections][16]u8 = undefined;
+            for (&result, 0..) |*key, index| {
+                key.* = @splat(0);
+                std.mem.writeInt(i32, key[4..8], @intCast(set * 4 + index), .big);
+            }
+            return result;
+        }
+
+        /// Uniform now and then, so a base and its overlay each outweigh the other in turn.
+        fn state(round: usize, index: usize) u16 {
+            return @intCast(round + if (round % 7 == 0) 0 else index * round % 5);
+        }
+
+        fn write(round: usize, output: *[8193]u8) []const u8 {
+            output[0] = 1;
+            for (0..4096) |index| std.mem.writeInt(u16, output[1 + index * 2 ..][0..2], state(round, index), .little);
+            if (round % 7 != 0) return output;
+            output[0] = 0;
+            return output[0..3];
+        }
+    };
+    const Reader = struct {
+        store: *ChunkStore,
+        keys: [sections][16]u8,
+        written: *std.atomic.Value(usize),
+        failure: ?anyerror = null,
+        reads: usize = 0,
+
+        fn run(self: *@This()) void {
+            self.work() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn work(self: *@This()) !void {
+            var outputs: [sections][8193]u8 = undefined;
+            var requests: [sections]records.Get = undefined;
+            var lengths: [sections]?usize = undefined;
+            for (&requests, &self.keys, &outputs) |*request, *key, *output| request.* = .{ .key = key, .destination = output };
+            var last: usize = 0;
+            while (last < rounds) : (self.reads += 1) {
+                const written = self.written.load(.acquire);
+                try self.store.decodeBatch(&requests, &lengths);
+                const round = std.mem.readInt(u16, outputs[0][1..3], .little);
+                // Never less than what was handed over before the read, nor than what was read.
+                try std.testing.expect(round >= written and round >= last);
+                last = round;
+                // All the sections of one tick.
+                for (outputs, lengths) |output, length| {
+                    const view: chunks.View = if (length.? == 3) .{ .uniform = std.mem.readInt(u16, output[1..3], .little) } else .{ .dense = output[1..8193] };
+                    for (0..4096) |index| try std.testing.expectEqual(Section.state(round, index), view.get(@intCast(index)));
+                }
+            }
+        }
+    };
+    var written: std.atomic.Value(usize) = .init(0);
+    var value: [8193]u8 = undefined;
+    var keys: [2][sections][16]u8 = .{ Section.keys(0), Section.keys(1) };
+    // The first round is there before anyone reads.
+    for (&keys) |*set| for (set) |*key| try store.putBatch(&.{.{ .key = key, .value = Section.write(0, &value) }});
+    var readers: [2]Reader = undefined;
+    var threads: [2]std.Thread = undefined;
+    for (&readers, &threads, keys) |*reader, *thread, set| {
+        reader.* = .{ .store = &store, .keys = set, .written = &written };
+        thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+    }
+    var failure: ?anyerror = null;
+    var merges: usize = 0;
+    for (1..rounds + 1) |round| {
+        const bytes = Section.write(round, &value);
+        for (&keys) |*set| {
+            var writes: [sections]records.Write = undefined;
+            for (&writes, set) |*write, *key| write.* = .{ .key = key, .value = bytes };
+            store.putBatch(&writes) catch |err| {
+                failure = err;
+            };
+        }
+        written.store(round, .release);
+        if (store.merge() catch false) merges += 1;
+        _ = disk.commit(round) catch |err| {
+            failure = err;
+        };
+    }
+    for (&threads) |thread| thread.join();
+    if (failure) |err| return err;
+    for (readers) |reader| if (reader.failure) |err| return err;
+    try disk.waitDurable(disk.lastCommit());
+    try kept.keeper.check();
+    try std.testing.expect(merges > 1 and store.loads.value() > 4);
+}
+
+test "a section no one could read is refused where it is made, and nothing is written" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "refused/world", .io_mode = .standard, .maximum_wal_pages = 1024 });
+    defer disk.deinit();
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+    defer registry.deinit();
+    var kept: Kept = undefined;
+    try kept.open(arena.allocator(), &disk);
+    defer kept.close();
+    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 2, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+    try kept.start();
+    const good = keyFor(0);
+    const bad = keyFor(1);
+    const long: [encoding.maximum_decoded_bytes + 1]u8 = @splat(1);
+    for ([_][]const u8{ &.{ 0, 1 }, &.{ 9, 1, 0 }, &long }) |value| {
+        try std.testing.expectError(error.InvalidArgument, store.putBatch(&.{ .{ .key = &good, .value = &.{ 0, 1, 0 } }, .{ .key = &bad, .value = value } }));
+    }
+    var output: [encoding.maximum_decoded_bytes]u8 = undefined;
+    var lengths: [1]?usize = undefined;
+    try store.decodeBatch(&.{.{ .key = &good, .destination = &output }}, &lengths);
+    try std.testing.expectEqual(@as(?usize, null), lengths[0]);
+    // The keeper goes on.
+    try store.putBatch(&.{.{ .key = &good, .value = &.{ 0, 1, 0 } }});
+    try disk.waitDurable(try disk.commit(1));
+    try kept.keeper.check();
+}
+
+test "the last of the writes of one section in a batch stays" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "repeated/world", .io_mode = .standard, .maximum_wal_pages = 1024 });
+    defer disk.deinit();
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+    defer registry.deinit();
+    var kept: Kept = undefined;
+    try kept.open(arena.allocator(), &disk);
+    defer kept.close();
+    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 2, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+    try kept.start();
+    const key = keyFor(0);
+    const Value = ?[]const u8;
+    const one: Value = &.{ 0, 1, 0 };
+    const two: Value = &.{ 0, 2, 0 };
+    // Made, changed, changed back to its base, taken out and made again, each twice in its batch.
+    for ([_][2]Value{ .{ one, two }, .{ one, two }, .{ two, one }, .{ one, null }, .{ null, two }, .{ null, null }, .{ null, one } }) |pair| {
+        try store.putBatch(&.{ .{ .key = &key, .value = pair[0] }, .{ .key = &key, .value = pair[1] } });
+        var output: [encoding.maximum_decoded_bytes]u8 = undefined;
+        var lengths: [1]?usize = undefined;
+        try store.getBatch(&.{.{ .key = &key, .destination = &output }}, &lengths);
+        if (pair[1]) |last| {
+            try std.testing.expectEqualSlices(u8, last, output[0 .. lengths[0] orelse return error.TestUnexpectedResult]);
+        } else try std.testing.expectEqual(@as(?usize, null), lengths[0]);
+    }
+}
+
+test "a group damaged on the disk stops the keeper with the reason, whoever comes to it first" {
+    const allocator = std.testing.allocator;
+    const Damaged = enum { page, row };
+    for (std.enums.values(Damaged)) |damaged| for ([_]bool{ false, true }) |writes| {
+        errdefer std.debug.print("damaged={t} found by a write={}\n", .{ damaged, writes });
+        var deterministic: DeterministicIo = try .init(allocator, .{ .threads = true });
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const key = keyFor(0);
+        const other = keyFor(1);
+        {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            // Folded into the database, whose pages are read only as they are needed.
+            var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 1024, .checkpoint_bytes = 64 });
+            defer disk.deinit();
+            var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+            defer registry.deinit();
+            var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+            try store.putBatch(&.{.{ .key = &key, .value = &.{ 0, 1, 0 } }});
+            const group = (try ChunkStore.address(&key, 2)).key;
+            var frame: [256]u8 = undefined;
+            const length = (try store.bases.get(&group, &frame)).?;
+            // A row that is whole on the disk and is no group.
+            if (damaged == .row) try store.bases.put(&group, "not a group");
+            try disk.waitDurable(try disk.commit(1));
+            while (try disk.pollMaintenance(disk.maintenanceBudget()) != .idle or disk.end != 64) {}
+            if (damaged == .page) {
+                const file = try std.Io.Dir.cwd().openFile(io, "world", .{ .mode = .read_write });
+                defer file.close(io);
+                const bytes = try arena.allocator().alloc(u8, @intCast((try file.stat(io)).size));
+                _ = try file.readPositionalAll(io, bytes, 0);
+                const at = std.mem.indexOf(u8, bytes, frame[0..length]) orelse return error.TestUnexpectedResult;
+                bytes[at] ^= 0xff;
+                try file.writePositionalAll(io, bytes[at..][0..1], at);
+            }
+        }
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var damage: storage.Damage = .{};
+        var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 1024, .damage = &damage });
+        defer disk.deinit();
+        var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+        defer registry.deinit();
+        var kept: Kept = undefined;
+        try kept.open(arena.allocator(), &disk);
+        defer kept.close();
+        var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+        try kept.start();
+        var output: [encoding.maximum_decoded_bytes]u8 = undefined;
+        var lengths: [1]?usize = undefined;
+        if (writes) {
+            try store.putBatch(&.{.{ .key = &other, .value = &.{ 0, 2, 0 } }});
+            const told = if (store.decodeBatch(&.{.{ .key = &other, .destination = &output }}, &lengths)) |_| return error.TestUnexpectedResult else |err| err;
+            // Whoever is told only that the transaction failed asks the keeper what of.
+            try std.testing.expectEqual(error.FailedTransaction, told);
+            try std.testing.expectEqual(error.Corrupt, kept.keeper.causeOf(told));
+        } else try std.testing.expectError(error.Corrupt, store.decodeBatch(&.{.{ .key = &key, .destination = &output }}, &lengths));
+        // The keeper has the first reason, and not that something failed before.
+        const commit_failure = if (disk.commit(8)) |commit| disk.waitDurable(commit) else |err| err;
+        try std.testing.expectError(error.FailedTransaction, commit_failure);
+        try std.testing.expectError(error.Corrupt, kept.keeper.check());
+        // A checksum that failed names its file. A row does not: the server names the world's file.
+        if (damaged == .page) try std.testing.expectEqualStrings("world", damage.name().?) else try std.testing.expectEqual(null, damage.name());
+        // Nothing more is committed over it.
+        if (disk.commit(9)) |commit| try std.testing.expectError(error.FailedTransaction, disk.waitDurable(commit)) else |err| try std.testing.expectEqual(error.FailedTransaction, err);
+    };
 }
 
 test "biomes survive block overlays eviction consolidation and reopening" {
@@ -820,14 +976,11 @@ test "biomes survive block overlays eviction consolidation and reopening" {
         defer registry.deinit();
         var store = try ChunkStore.init(allocator, io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(allocator, io, .{ .readers = 1 }), .{ .side = 4 });
         try store.putBatch(&.{.{ .key = &key, .value = &section }});
-        try store.flush();
         try disk.waitDurable(try disk.commit(1));
         std.mem.writeInt(u16, section[1..3], 41, .little);
         for (0..4096) |index| std.mem.writeInt(u16, section[encoding.biome_header_bytes + 1 + index * 2 ..][0..2], 65535, .little);
         try store.putBatch(&.{.{ .key = &key, .value = &section }});
-        try store.flush();
-        while (try store.prepareMerge()) {}
-        try std.testing.expectEqual(@as(usize, 1), try store.publishPrepared());
+        try std.testing.expect(try store.merge());
         try disk.waitDurable(try disk.commit(2));
     }
     var disk = try storage.Store.init(allocator, io, options);
@@ -902,7 +1055,6 @@ test "disposable projections rebuild after deletion without writing the authorit
         const index = try store.registerClassification(allocator, &properties, 1, .{ .identity = if (phase == 2) "test:projection:2" else "test:projection:1", .maximum = 1, .prefix_bytes = 1, .encode = Prefix.encode });
         if (phase == 0) {
             try store.putBatch(&.{.{ .key = &key, .value = &.{ 0, 1, 0 } }});
-            try store.flush();
             try database.waitDurable(try database.commit(1));
         }
         const before = database.wal_bytes.value();
@@ -914,9 +1066,9 @@ test "disposable projections rebuild after deletion without writing the authorit
         try store.classify(&reads, index.properties, 1);
         try std.testing.expectEqualDeep(try encoding.classify(&.{ 0, 1, 0 }, &properties, 1), result.known);
         try std.testing.expectEqual(@as(usize, 1), prepared.length);
-        const loaded = store.bases.metrics.reads.value();
+        const loaded = store.loads.value();
         try store.classify(&reads, index.properties, 1);
-        try std.testing.expectEqual(loaded, store.bases.metrics.reads.value());
+        try std.testing.expectEqual(loaded, store.loads.value());
         try std.testing.expectEqual(before, database.wal_bytes.value());
         try std.testing.expectEqual(commit, database.lastCommit());
         try std.testing.expectEqual(@as(u64, 1), database.lastTick());
@@ -950,12 +1102,10 @@ test "cache stamps distinguish divergent writes after an interrupted tick" {
         const index = try store.registerClassification(allocator, &properties, 1, null);
         if (phase == 0) {
             try store.putBatch(&.{.{ .key = &key, .value = &.{ 0, 0, 0 } }});
-            try store.flush();
             try database.waitDurable(try database.commit(1));
         } else try std.testing.expectEqual(@as(u64, 1), database.lastTick());
         const value = [_]u8{ 0, if (phase == 0) 1 else 2, 0 };
         try store.putBatch(&.{.{ .key = &key, .value = &value }});
-        try store.flush();
         var dependencies: [1]light.Dependencies = undefined;
         try store.lightDependencies(&.{.{ .column = .{ .world = 0, .x = 0, .z = 0 }, .minimum = 0, .count = 1 }}, &dependencies);
         if (phase == 0) abandoned = dependencies[0].revisions[4] else try std.testing.expect(abandoned != dependencies[0].revisions[4]);
@@ -1049,7 +1199,6 @@ test "a cache written under another fragment table is emptied when opened" {
                 try space.writePages(&.{.{ .id = root, .source = &page }});
                 // Published, as a build of another table would have left it.
                 try store.derived.publish();
-                try store.flush();
             },
             1 => {
                 try expectLightFrame(&store, column, null);

@@ -323,6 +323,167 @@ test "a tick whose pages would fill the WAL halts before its marker, and the sam
     try testing.expectEqual(null, try kept.get(keyOf(&key, before), &bytes));
 }
 
+/// Adds what it is handed to what the first table has, and keeps the same sums in the second.
+const Adder = struct {
+    tables: [2]records.Table,
+    /// The row it fails at, if any.
+    fails_at: ?usize = null,
+
+    fn hand(self: *Adder) Keeper.Hand {
+        return .{ .context = self, .run = run };
+    }
+
+    fn run(context: *anyopaque, writes: []const records.Write) anyerror!void {
+        const self: *Adder = @ptrCast(@alignCast(context));
+        for (writes) |entry| {
+            if (self.fails_at) |number| if (number == std.mem.readInt(u64, entry.key[0..8], .big)) return error.Refused;
+            var value: [8]u8 = @splat(0);
+            _ = try self.tables[0].get(entry.key, &value);
+            std.mem.writeInt(u64, &value, std.mem.readInt(u64, &value, .little) + std.mem.readInt(u64, entry.value.?[0..8], .little), .little);
+            for (self.tables) |table| try table.put(entry.key, &value);
+        }
+    }
+
+    fn sum(table: records.Table, number: usize) !u64 {
+        var key: [8]u8 = undefined;
+        var value: [8]u8 = @splat(0);
+        _ = try table.get(keyOf(&key, number), &value);
+        return std.mem.readInt(u64, &value, .little);
+    }
+};
+
+test "what a hand writes is in its place among rows and commits, and a copy of the files holds it whole" {
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    try world.open(io);
+    defer world.close();
+    var running: keeper_test_fixture.Apart = undefined;
+    try running.start(&world);
+    defer running.stop();
+    var adder: Adder = .{ .tables = world.tables };
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    var sums: [keys]u64 = @splat(0);
+    // As of each commit.
+    const ticks = 60;
+    const states = try testing.allocator.create([ticks + 1][keys]u64);
+    defer testing.allocator.destroy(states);
+    states[0] = sums;
+    for (1..ticks + 1) |tick| {
+        for (0..4) |_| {
+            // More rows than one entry holds, some of them of one key.
+            var key_bytes: [500][8]u8 = undefined;
+            var value_bytes: [500][8]u8 = undefined;
+            var writes: [500]records.Write = undefined;
+            for (&writes, &key_bytes, &value_bytes) |*entry, *key, *value| {
+                const number = random.uintLessThan(usize, keys);
+                const more = random.uintLessThan(u64, 100);
+                sums[number] += more;
+                std.mem.writeInt(u64, value, more, .little);
+                entry.* = .{ .key = keyOf(key, number), .value = value };
+            }
+            try world.keeper.hand(adder.hand(), &writes);
+            // Rows put between two hands are what the second adds to.
+            const number = random.uintLessThan(usize, keys);
+            sums[number] = tick;
+            var key: [8]u8 = undefined;
+            var value: [8]u8 = undefined;
+            std.mem.writeInt(u64, &value, tick, .little);
+            for (world.tables) |table| try table.put(keyOf(&key, number), &value);
+        }
+        _ = try world.store.commit(tick);
+        states[tick] = sums;
+        const number = random.uintLessThan(usize, keys);
+        for (world.tables) |table| try testing.expectEqual(sums[number], try Adder.sum(table, number));
+        if (tick % 15 != 0) continue;
+        var copies: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+        defer copies.deinit();
+        try copyFiles(io, copies.io());
+        var copy: World = undefined;
+        try copy.open(copies.io());
+        defer copy.close();
+        const held: usize = @intCast(copy.store.lastTick());
+        try testing.expect(held <= tick);
+        for (states[held], 0..) |wanted, at| for (copy.tables) |table| try testing.expectEqual(wanted, try Adder.sum(table, at));
+    }
+    running.stop();
+    world.keeper.stop();
+    try world.keeper.check();
+}
+
+test "rows written by work the keeper runs are uncommitted until the commit after that work is handed over" {
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    var world: World = undefined;
+    try world.open(deterministic.io());
+    defer world.close();
+    try world.keeper.start();
+    defer world.keeper.stop();
+    var adder: Adder = .{ .tables = world.tables };
+    var key: [8]u8 = undefined;
+    const value: [8]u8 = @splat(1);
+    const writes = [_]records.Write{.{ .key = keyOf(&key, 7), .value = &value }};
+    try testing.expect(!world.keeper.uncommitted());
+    try world.keeper.hand(adder.hand(), &writes);
+    try testing.expect(world.keeper.uncommitted());
+    // The work is still to be done as its commit is handed over, and is in it all the same.
+    _ = try world.store.commit(1);
+    try testing.expect(!world.keeper.uncommitted());
+    while (world.keeper.step(1)) {}
+    try testing.expect(!world.keeper.uncommitted() and !world.store.hasWrites());
+    // Work with no rows handed over writes past that commit, as a merge does.
+    const Work = struct {
+        adder: *Adder,
+        rows: []const records.Write,
+        result: anyerror!void = {},
+
+        fn run(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.result = Adder.run(self.adder, self.rows);
+        }
+    };
+    var work: Work = .{ .adder = &adder, .rows = &writes };
+    var call: Keeper.Call = .{ .context = &work, .run = Work.run };
+    world.keeper.call(&call);
+    try work.result;
+    try testing.expect(world.keeper.uncommitted() and world.store.hasWrites());
+    _ = try world.store.commit(2);
+    try testing.expect(!world.keeper.uncommitted());
+    try testing.expectEqual(std.mem.readInt(u64, &value, .little) * 2, try Adder.sum(world.tables[1], 7));
+    try world.keeper.check();
+}
+
+test "a hand that fails is the keeper's failure, and calls are answered after it" {
+    for ([_]bool{ false, true }) |apart| {
+        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var world: World = undefined;
+        try world.open(io);
+        defer world.close();
+        var running: keeper_test_fixture.Apart = undefined;
+        if (apart) try running.start(&world) else try world.keeper.start();
+        defer {
+            if (apart) running.stop();
+            world.keeper.stop();
+        }
+        var adder: Adder = .{ .tables = world.tables, .fails_at = 7 };
+        var key: [8]u8 = undefined;
+        const value: [1024]u8 = @splat(1);
+        // More than the ring holds after the failure: whoever hands over is told, and never waits.
+        const refused = for (0..4096) |round| {
+            world.keeper.hand(adder.hand(), &.{.{ .key = keyOf(&key, if (round == 0) 7 else 8), .value = &value }}) catch |err| break err;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(error.FailedTransaction, refused);
+        var out: [8]u8 = undefined;
+        // It is answered, whatever it is told.
+        _ = world.tables[0].get(keyOf(&key, 8), &out) catch {};
+        try testing.expectError(error.Refused, world.keeper.check());
+    }
+}
+
 test "threads hand rows over at once and none is lost" {
     var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
     defer deterministic.deinit();

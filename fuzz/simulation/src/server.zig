@@ -460,7 +460,7 @@ pub const Server = struct {
         std.debug.assert(self.simulation.state == .closed);
         std.debug.assert(streamed != &self.terrain);
         if (self.keeper.commits.load(.acquire) != self.closed_commits.?) std.debug.panic("a commit after the simulation closed", .{});
-        if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
+        if (self.keeper.uncommitted()) std.debug.panic("rows after the simulation closed", .{});
         self.keeper.stop();
         try self.keeper.check();
     }
@@ -560,7 +560,7 @@ pub const Server = struct {
         self.stopThreads(false);
         try self.simulation.close(deadline(self.io));
         self.closed_commits = self.keeper.commits.load(.acquire);
-        if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
+        if (self.keeper.uncommitted()) std.debug.panic("rows after the simulation closed", .{});
         self.keeper.stop();
         try self.keeper.check();
     }

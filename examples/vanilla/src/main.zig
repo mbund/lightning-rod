@@ -31,7 +31,6 @@ pub fn main(init: std.process.Init) !void {
     var max_players: usize = 32;
     var output_bytes: usize = 64 * 1024;
     var input_burst_slots: usize = 2;
-    var storage_batch_groups: usize = 8;
     var encryption_key_path: ?[]const u8 = null;
     var metrics_export: ?lightning_rod.metrics.Exporter.Configuration = null;
     var storage_path: []const u8 = "lightning-rod-data/world";
@@ -56,9 +55,6 @@ pub fn main(init: std.process.Init) !void {
             if (max_players == 0) return error.InvalidPlayerCapacity;
         } else if (std.mem.startsWith(u8, argument, "--output-bytes=")) {
             output_bytes = try std.fmt.parseInt(usize, argument["--output-bytes=".len..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--storage-batch-groups=")) {
-            storage_batch_groups = try std.fmt.parseInt(usize, argument["--storage-batch-groups=".len..], 10);
-            if (storage_batch_groups == 0 or storage_batch_groups > 192) return error.InvalidStorageBatchCapacity;
         } else if (std.mem.startsWith(u8, argument, "--input-burst-slots=")) {
             input_burst_slots = try std.fmt.parseInt(usize, argument["--input-burst-slots=".len..], 10);
             if (input_burst_slots == 0 or input_burst_slots > 64) return error.InvalidBurstCapacity;
@@ -93,8 +89,6 @@ pub fn main(init: std.process.Init) !void {
         } else return error.UnknownArgument;
     }
 
-    var chunk_configuration = Chunks.Configuration.forPlayers(max_players);
-    chunk_configuration.storage_batch_groups = storage_batch_groups;
     const gameplay_plugins = lightning_rod.plugin.compose(.{
         // Every player is an operator here, instead of those vanilla's plugin lists.
         lightning_rod.plugin.replace(lightning_rod.plugin.remove(vanilla.plugins(), Operators), .{
@@ -102,7 +96,7 @@ pub fn main(init: std.process.Init) !void {
             // while ten ticks of batches wait for the client's acknowledgement.
             lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch, .column_rate = .unlimited }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = render_distance, .simulation_distance = simulation_distance }),
-            lightning_rod.plugin.configured(Chunks, chunk_configuration),
+            lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(max_players)),
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(max_players)),
             lightning_rod.plugin.configured(vanilla.Tracking, vanilla.Tracking.Configuration{ .range_percentage = range_percentage }),
         }),

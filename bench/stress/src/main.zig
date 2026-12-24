@@ -238,11 +238,9 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     const session_plugins = lightning_rod.plugin.compose(.{ lightning_rod.plugin.configured(protocols.Handshake, .{}), connection_plugins(&catalog) });
-    var chunk_configuration = Chunks.Configuration.forPlayers(player_count);
-    chunk_configuration.storage_batch_groups = burst_slots;
     const gameplay = lightning_rod.plugin.replace(plugins, .{
         lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
-        lightning_rod.plugin.configured(Chunks, chunk_configuration),
+        lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(player_count)),
     });
     const process = try Process.init(&memory, init, .{
         .plugins = gameplay,
@@ -500,14 +498,7 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
     const streaming = simulation.get(Streaming);
     const chunks = simulation.get(Chunks);
     const store = &chunks.cache.backend.store;
-    const compressed = &store.bases.backend;
     const lighting = simulation.get(Lighting);
-    var read_bytes: usize = 0;
-    var codecs: usize = compressed.compressor.memory.len + store.merger.codec.memory.len;
-    for (compressed.readers) |reader| {
-        read_bytes += reader.bytes.len;
-        codecs += reader.codec.memory.len;
-    }
     var lighting_engines: usize = 0;
     var lighting_states: usize = 0;
     inline for (.{lighting.tiles}) |workspace| {
@@ -528,13 +519,10 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
         .{ "Player lighting receipts", std.mem.sliceAsBytes(streaming.light_receipts.entries).len },
         .{ "Player section masks", 6 * std.mem.sliceAsBytes(streaming.occluded).len },
         .{ "Section cache values", chunks.cache.values.len },
-        .{ "Decoded group values", store.bases.values.len },
-        .{ "Chunk writer staging (frames or patches)", compressed.staging.len },
-        .{ "Overlay reads and decode fallback", read_bytes },
-        .{ "Prepared merge frames", store.merger.frames.len },
-        .{ "Group codec workspaces", codecs },
-        .{ "Group scratch and merge raw", store.scratch.len + store.merger.raw.len },
-        .{ "Merge section scratch", store.merger.sections.len },
+        .{ "Decoded group tiles", store.tile_bytes.len + std.mem.sliceAsBytes(store.tiles).len },
+        .{ "Overlay and base rows of a step", store.rows.len },
+        .{ "Group codec workspaces", store.compressor.memory.len + store.decompressor.memory.len },
+        .{ "Group scratch and frame", store.scratch.len + store.frame.len },
         .{ "Lighting computation engines", lighting_engines },
         .{ "Lighting block snapshots", lighting_states },
         .{ "Stored lighting codec workspaces", lighting.stored_workspace.fragment_baker.memoryBytes() + lighting.stored_workspace.fragment_decoder.frame.len + lighting.stored_workspace.fragment_decoder.codec.memory_bytes },
@@ -563,9 +551,17 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     const chunks = simulation.get(Chunks);
     const streaming = simulation.get(Streaming);
     try output.writeAll("\nCache                              occupied / capacity      payload MiB / reserved MiB\n");
-    const names = .{ "sections", "decoded groups", "inventory slots", "inventory items" };
+    const names = .{ "sections", "inventory slots", "inventory items" };
     const inventories = simulation.get(Inventories);
-    const caches = .{ &chunks.cache, &chunks.cache.backend.store.bases, &inventories.cache, &inventories.items };
+    const caches = .{ &chunks.cache, &inventories.cache, &inventories.items };
+    const store = &chunks.cache.backend.store;
+    var held: usize = 0;
+    var decoded: usize = 0;
+    for (store.tiles) |tile| if (tile.held) {
+        held += 1;
+        decoded += tile.length;
+    };
+    try output.print("{s:<34} {d:>6} / {d:<6} {d:>13.2} / {d:.2}\n", .{ "decoded groups", held, store.tiles.len, @as(f64, @floatFromInt(decoded)) / 1048576, @as(f64, @floatFromInt(store.tile_bytes.len)) / 1048576 });
     inline for (names, caches) |name, cache| {
         var occupied: usize = 0;
         var payload: usize = 0;

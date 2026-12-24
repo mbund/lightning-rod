@@ -64,7 +64,8 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             with_damage.damage = damage;
             const process = try Process.init(memory, init, with_damage, environment);
             defer process.deinit();
-            serveProcess(memory, init, options, process) catch |err| {
+            serveProcess(memory, init, options, process) catch |failed| {
+                const err = process.keeper.causeOf(failed);
                 // Named before the process stops, so that it writes nothing more.
                 tick.* = process.simulation.completed_tick + 1;
                 nameRow(damage, options, err);
@@ -72,7 +73,8 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             };
             // The clean stop, which a disk filling as it stops fails, the file named, and nothing
             // more is written.
-            process.stop() catch |err| {
+            process.stop() catch |failed| {
+                const err = process.keeper.causeOf(failed);
                 nameRow(damage, options, err);
                 return err;
             };
