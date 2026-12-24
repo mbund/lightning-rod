@@ -245,10 +245,8 @@ test "a tick's thread times come from schedstat" {
     const fd = ThreadTimes.open() orelse return error.SkipZigTest;
     defer _ = std.os.linux.close(fd);
     const first = ThreadTimes.read(fd).?;
-    var spin: u64 = 0;
-    for (0..1_000_000) |index| spin +%= index *% index;
-    std.mem.doNotOptimizeAway(spin);
-    try std.testing.expect(ThreadTimes.read(fd).?.ran_ns > first.ran_ns);
+    // The kernel counts a running thread only now and then: at its timer, or as it yields.
+    while (ThreadTimes.read(fd).?.ran_ns == first.ran_ns) _ = std.os.linux.sched_yield();
 }
 
 pub fn shutdownDeadline(io: std.Io) std.Io.Clock.Timestamp {
