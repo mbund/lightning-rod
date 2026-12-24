@@ -427,7 +427,7 @@ pub const Entities = struct {
         if (next_id == 0) return error.Corrupt;
         self.next_id = next_id;
         self.checkpointed_id = next_id;
-        self.store_runs = try .open(records.Table.init(deps.storage, deps.record_workspaces.resources), deps.inputs.tick);
+        self.store_runs = try .open(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), deps.inputs.tick);
         return self;
     }
 

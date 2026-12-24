@@ -35,10 +35,10 @@ pub const Spawn = struct {
     pub const Result = struct { position: minecraft.Position, rotation: minecraft.Rotation };
     const encoded_size = 29;
     const Entry = struct {
-        loaded: bool = false,
         initialized: bool = false,
         definition: Definition = .{ .position = .{ .x = 0, .y = 64, .z = 0 } },
-        random: Random = .init(0),
+        /// None until its world is first asked about.
+        random: ?Random = null,
         saved: [encoded_size]u8 = @splat(0),
 
         fn encode(self: *const Entry) [encoded_size]u8 {
@@ -49,8 +49,23 @@ pub const Spawn = struct {
             std.mem.writeInt(i32, bytes[9..13], self.definition.position.z, .little);
             std.mem.writeInt(u32, bytes[13..17], @bitCast(self.definition.angle), .little);
             std.mem.writeInt(i32, bytes[17..21], self.definition.radius, .little);
-            std.mem.writeInt(u64, bytes[21..29], self.random.state, .little);
+            std.mem.writeInt(u64, bytes[21..29], self.random.?.state, .little);
             return bytes;
+        }
+
+        /// Takes what `saved` holds.
+        fn decode(self: *Entry) !void {
+            const bytes = &self.saved;
+            if (bytes[0] != 1) return error.CorruptSpawn;
+            self.definition = .{
+                .position = .{ .x = std.mem.readInt(i32, bytes[1..5], .little), .y = std.mem.readInt(i32, bytes[5..9], .little), .z = std.mem.readInt(i32, bytes[9..13], .little) },
+                .angle = @bitCast(std.mem.readInt(u32, bytes[13..17], .little)),
+                .radius = std.mem.readInt(i32, bytes[17..21], .little),
+            };
+            try validate(self.definition);
+            self.random = .{ .state = std.mem.readInt(u64, bytes[21..29], .little) };
+            if (self.random.?.state >> 48 != 0) return error.CorruptSpawn;
+            self.initialized = true;
         }
     };
     deps: Dependencies,
@@ -59,7 +74,7 @@ pub const Spawn = struct {
     config: Configuration,
     entries: []Entry,
 
-    pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Spawn {
+    pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Spawn {
         try validate(.{ .position = configuration.origin, .radius = configuration.radius });
         const self = try allocator.create(Spawn);
         self.* = .{ .deps = deps, .chunk_client = try deps.chunks.simulation(32), .config = configuration, .entries = try allocator.alloc(Entry, deps.worlds.entries.len) };
@@ -68,7 +83,30 @@ pub const Spawn = struct {
         return self;
     }
 
-    pub const allocate = init;
+    /// Reads every world's saved spawn. A world made later has none.
+    pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Spawn {
+        const self = try allocate(allocator, configuration, deps);
+        const table = records.Table.init(deps.storage, deps.record_workspaces.resources);
+        const all = deps.worlds.all();
+        var from: usize = 0;
+        while (from < all.len) {
+            const count = @min(records.Table.read_batch_size, all.len - from);
+            var keys: [records.Table.read_batch_size][4]u8 = undefined;
+            var requests: [records.Table.read_batch_size]records.Get = undefined;
+            var lengths: [records.Table.read_batch_size]?usize = undefined;
+            for (all[from..][0..count], self.entries[from..][0..count], keys[0..count], requests[0..count]) |world, *value, *key, *request| {
+                std.mem.writeInt(u32, key, world.id, .little);
+                request.* = .{ .key = key, .destination = &value.saved };
+            }
+            try table.getBatch(requests[0..count], lengths[0..count]);
+            for (self.entries[from..][0..count], lengths[0..count]) |*value, length| if (length) |bytes| {
+                if (bytes != encoded_size) return error.CorruptSpawn;
+                try value.decode();
+            };
+            from += count;
+        }
+        return self;
+    }
 
     /// The spawn of every world that has one, as it is saved.
     pub fn digest(self: *Spawn) !u64 {
@@ -81,29 +119,12 @@ pub const Spawn = struct {
         return hasher.final();
     }
 
-    fn entry(self: *Spawn, world: u32) !*Entry {
+    fn entry(self: *Spawn, world: u32) error{UnknownWorld}!*Entry {
         const index = for (self.deps.worlds.all(), 0..) |value, index| {
             if (value.id == world) break index;
         } else return error.UnknownWorld;
         const value = &self.entries[index];
-        if (value.loaded) return value;
-        value.random = .init(self.config.seed ^ world);
-        var key: [4]u8 = undefined;
-        std.mem.writeInt(u32, &key, world, .little);
-        const table = records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
-        if (try table.get(&key, &value.saved)) |length| {
-            if (length != encoded_size or value.saved[0] != 1) return error.CorruptSpawn;
-            value.definition = .{
-                .position = .{ .x = std.mem.readInt(i32, value.saved[1..5], .little), .y = std.mem.readInt(i32, value.saved[5..9], .little), .z = std.mem.readInt(i32, value.saved[9..13], .little) },
-                .angle = @bitCast(std.mem.readInt(u32, value.saved[13..17], .little)),
-                .radius = std.mem.readInt(i32, value.saved[17..21], .little),
-            };
-            try validate(value.definition);
-            value.random.state = std.mem.readInt(u64, value.saved[21..29], .little);
-            if (value.random.state >> 48 != 0) return error.CorruptSpawn;
-            value.initialized = true;
-        }
-        value.loaded = true;
+        if (value.random == null) value.random = .init(self.config.seed ^ world);
         return value;
     }
 
@@ -195,7 +216,7 @@ pub const Spawn = struct {
             const width = radius *% 2 +% 1;
             const area: i64 = @as(i64, width) * width;
             const count: i32 = @intCast(@min(area, std.math.maxInt(i32)));
-            const start = value.random.bounded(count);
+            const start = value.random.?.bounded(count);
             var candidates: Candidates = .{ .radius = radius, .count = count, .start = start };
             while (candidates.next()) |offset| {
                 const candidate = try self.column(world, anchor.position.x +% offset[0], anchor.position.z +% offset[1]) orelse continue;

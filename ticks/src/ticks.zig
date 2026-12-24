@@ -85,7 +85,7 @@ pub const Ticks = struct {
     /// By saved kind index, the registered kind it names, if any.
     saved_kinds: []?Kind,
     saved_kind_count: u16 = 0,
-    names_loaded: bool = false,
+    names_resolved: bool = false,
     /// The saved kind names, each a length byte and the name, then names new to this world.
     names: [names_max]u8 = undefined,
     names_length: usize = 0,
@@ -98,7 +98,8 @@ pub const Ticks = struct {
     /// which is where the next run began.
     run: u32 = 0,
     begun: u64,
-    run_loaded: bool = false,
+    /// When each run before this one ended, by its number, all read as the server starts.
+    ends: []u64 = &.{},
     run_saved: bool = false,
     due: []Event,
     record: []u8,
@@ -107,6 +108,45 @@ pub const Ticks = struct {
     dropped: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Ticks {
+        const self = try allocate(allocator, config, deps);
+        errdefer self.pool.leave();
+        self.names_length = try self.table().get(kinds_key, &self.names) orelse 0;
+        try self.loadRuns(allocator);
+        return self;
+    }
+
+    /// Which run last saved: this one is the next. Each run kept when the one before it ended, but
+    /// for the last, which ended as this one began.
+    fn loadRuns(self: *Ticks, allocator: std.mem.Allocator) !void {
+        var bytes: [4]u8 = undefined;
+        const length = try self.table().get(run_key, &bytes) orelse return;
+        if (length != bytes.len) return error.CorruptTicks;
+        const last = std.mem.readInt(u32, &bytes, .little);
+        self.run = last + 1;
+        self.ends = try allocator.alloc(u64, self.run);
+        self.ends[last] = self.begun;
+        var from: u32 = 0;
+        while (from < last) {
+            const count = @min(last - from, probe_max);
+            var keys: [probe_max][7]u8 = undefined;
+            var values: [probe_max][8]u8 = undefined;
+            var requests: [probe_max]records.Get = undefined;
+            var lengths: [probe_max]?usize = undefined;
+            for (keys[0..count], values[0..count], requests[0..count], from..) |*key, *value, *request, run| {
+                key.* = runKey(@intCast(run));
+                request.* = .{ .key = key, .destination = value };
+            }
+            try self.table().getBatch(requests[0..count], lengths[0..count]);
+            for (values[0..count], lengths[0..count], self.ends[from..][0..count]) |*value, found, *end| {
+                if (found != value.len) return error.CorruptTicks;
+                end.* = std.mem.readInt(u64, value, .little);
+            }
+            from += count;
+        }
+    }
+
+    /// Reserves everything and reads nothing.
+    pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Ticks {
         if (config.per_tick == 0 or config.kinds == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Ticks);
         self.* = .{
@@ -142,15 +182,10 @@ pub const Ticks = struct {
         self.pool.leave();
     }
 
-    /// Storage is read only as columns load, so allocating is initializing.
-    pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Ticks {
-        return init(allocator, config, deps);
-    }
-
     /// Registers a kind of tick while the server starts. The name keeps saved ticks of the kind
     /// across restarts that register kinds in another order.
     pub fn register(self: *Ticks, name: []const u8, scheduler: Scheduler, handler: Handler) !Kind {
-        assert(!self.started and !self.names_loaded);
+        assert(!self.started and !self.names_resolved);
         if (name.len == 0 or name.len > 64) return error.InvalidName;
         for (self.kinds[0..self.kind_count]) |entry| if (std.mem.eql(u8, entry.name, name)) return error.DuplicateKind;
         if (self.kind_count == self.kinds.len) return error.KindCapacity;
@@ -267,7 +302,7 @@ pub const Ticks = struct {
 
     /// A column's saved ticks come into memory, moved on by as long as it was unloaded.
     fn load(self: *Ticks, row: u32, column: Column, was_away: bool) !void {
-        try self.loadNames();
+        try self.resolveNames();
         const count = try self.read(column);
         for (self.pending[0..count]) |found| self.queue.restore(row, found.event, found.trigger, found.order) catch {
             self.dropped += 1;
@@ -281,13 +316,10 @@ pub const Ticks = struct {
     /// How long a column's delays stood still, saved as unloaded at a tick or as loaded by a run.
     fn stoodStill(self: *Ticks, left: u64, run: u32) !u64 {
         if (left != still_loaded) return self.queue.now -| left;
-        try self.loadRun();
         if (run == self.run) return 0;
         // The server went down with it loaded: from when that run ended.
-        var end: [8]u8 = undefined;
-        const found = try self.table().get(&runKey(run), &end) orelse return self.queue.now -| self.begun;
-        if (found != end.len) return error.Corrupt;
-        return self.queue.now -| std.mem.readInt(u64, &end, .little);
+        if (run > self.run) return error.CorruptTicks;
+        return self.queue.now -| self.ends[run];
     }
 
     /// A column's ticks as they lie in its record.
@@ -353,7 +385,7 @@ pub const Ticks = struct {
     /// A column came into view and not into memory: its delays run on from now, as vanilla has it
     /// loaded.
     fn entered(self: *Ticks, column: Column) !void {
-        try self.loadNames();
+        try self.resolveNames();
         const count = try self.read(column);
         if (count == 0) return;
         try self.write(column, self.pending[0..count], still_loaded);
@@ -376,7 +408,7 @@ pub const Ticks = struct {
 
     /// Schedules in a column that is not in memory, in its record.
     fn scheduleAway(self: *Ticks, event: Event, delay: u32) !void {
-        try self.loadNames();
+        try self.resolveNames();
         const column = Column.of(event.world, event.position);
         const count = try self.read(column);
         for (self.pending[0..count]) |held| if (held.event.kind == event.kind and std.meta.eql(held.event.position, event.position)) return;
@@ -387,26 +419,24 @@ pub const Ticks = struct {
         try self.write(column, self.pending[0 .. count + 1], if (in_view) still_loaded else self.queue.now);
     }
 
-    /// Reads the names of saved kinds once, and gives each registered kind its saved index.
-    fn loadNames(self: *Ticks) !void {
-        if (self.names_loaded) return;
-        self.names_loaded = true;
+    /// Gives each registered kind its saved index once, when every kind is registered.
+    fn resolveNames(self: *Ticks) !void {
+        if (self.names_resolved) return;
+        self.names_resolved = true;
         @memset(self.saved_kinds, null);
         const bytes = &self.names;
-        if (try self.table().get(kinds_key, bytes)) |length| {
-            self.names_length = length;
-            var at: usize = 0;
-            while (at < length) {
-                const size = bytes[at];
-                if (size == 0 or at + 1 + size > length or self.saved_kind_count == self.saved_kinds.len) return error.CorruptTicks;
-                const name = bytes[at + 1 ..][0..size];
-                for (self.kinds[0..self.kind_count], 0..) |*entry, kind| if (std.mem.eql(u8, entry.name, name)) {
-                    entry.saved = self.saved_kind_count;
-                    self.saved_kinds[self.saved_kind_count] = @intCast(kind);
-                };
-                self.saved_kind_count += 1;
-                at += 1 + size;
-            }
+        const length = self.names_length;
+        var at: usize = 0;
+        while (at < length) {
+            const size = bytes[at];
+            if (size == 0 or at + 1 + size > length or self.saved_kind_count == self.saved_kinds.len) return error.CorruptTicks;
+            const name = bytes[at + 1 ..][0..size];
+            for (self.kinds[0..self.kind_count], 0..) |*entry, kind| if (std.mem.eql(u8, entry.name, name)) {
+                entry.saved = self.saved_kind_count;
+                self.saved_kinds[self.saved_kind_count] = @intCast(kind);
+            };
+            self.saved_kind_count += 1;
+            at += 1 + size;
         }
         // Kinds new to this world are named after the saved ones.
         for (self.kinds[0..self.kind_count], 0..) |*entry, kind| if (entry.saved == null) {
@@ -422,19 +452,8 @@ pub const Ticks = struct {
         };
     }
 
-    /// Reads once which run last saved: this one is the next.
-    fn loadRun(self: *Ticks) !void {
-        if (self.run_loaded) return;
-        self.run_loaded = true;
-        var bytes: [4]u8 = undefined;
-        if (try self.table().get(run_key, &bytes)) |length| {
-            if (length != bytes.len) return error.CorruptTicks;
-            self.run = std.mem.readInt(u32, &bytes, .little) + 1;
-        }
-    }
-
     pub fn checkpoint(self: *Ticks, _: storage.Space) !void {
-        try self.loadNames();
+        try self.resolveNames();
         if (self.names_dirty) {
             // Names of kinds no plugin registers any more stay, so their saved ticks keep their kind.
             try self.table().put(kinds_key, self.names[0..self.names_length]);
@@ -451,7 +470,6 @@ pub const Ticks = struct {
     /// Once a run, as it first saves: the run before ended where this one began.
     fn saveRun(self: *Ticks) !void {
         if (self.run_saved) return;
-        try self.loadRun();
         if (self.run > 0) {
             var end: [8]u8 = undefined;
             std.mem.writeInt(u64, &end, self.begun, .little);
@@ -472,7 +490,7 @@ pub const Ticks = struct {
 
     /// Writes a column's record, or takes it out if nothing is scheduled there.
     fn write(self: *Ticks, column: Column, held: []const queue.Pending, left: u64) !void {
-        try self.loadNames();
+        try self.resolveNames();
         const key = columnKey(column);
         if (held.len == 0) return self.table().put(&key, null);
         try self.saveRun();

@@ -86,18 +86,17 @@ pub const Motion = struct {
 /// after, however long its column stays out of memory since. A run ends where the next opens, so
 /// each run keeps the tick it opened at, under a key of its own in the entities' table.
 pub const Runs = struct {
-    /// None for entities started outside a server, whose runs are all this one.
+    /// Where this run's open is kept. None for entities started outside a server, whose runs are
+    /// all this one.
     table: ?records.Table,
     /// The tick this run opened the store at: the end of the run before it.
     opened: u64,
-    /// The first tick a run was kept opening at. Rows anchored at or before it are of runs that
-    /// kept none, which anchored their still entities as they stopped.
-    first: u64,
+    /// The tick each run kept opening at, in order, all read as the server starts. Rows anchored
+    /// at or before the first are of runs that kept none, which anchored their still entities as
+    /// they stopped.
+    kept_opens: []const u64,
     /// Whether this run's open is kept: its first checkpoint keeps it.
     kept: bool,
-    /// The last end found and the anchor it was found for: a restart reads many rows anchored at
-    /// the stop before it.
-    last: ?struct { written: u64, end: u64 } = null,
 
     const prefix: u8 = 1;
 
@@ -110,29 +109,33 @@ pub const Runs = struct {
 
     /// Runs of entities with no store: every row is this run's.
     pub fn none(opened: u64) Runs {
-        return .{ .table = null, .opened = opened, .first = opened, .kept = true };
+        return .{ .table = null, .opened = opened, .kept_opens = &.{}, .kept = true };
     }
 
     /// The runs a store kept, this one opened at `opened`.
-    pub fn open(table: records.Table, opened: u64) !Runs {
-        var buffer: [1]u8 = undefined;
-        const kept = try table.get(&tickKey(opened), &buffer) != null;
-        const found = try firstAfter(table, &.{prefix});
-        return .{ .table = table, .opened = opened, .first = @min(found orelse opened, opened), .kept = kept };
+    pub fn open(allocator: std.mem.Allocator, table: records.Table, opened: u64) !Runs {
+        var opens: std.ArrayList(u64) = .empty;
+        var after: [9]u8 = undefined;
+        after[0] = prefix;
+        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1, .before = &.{prefix + 1} };
+        var more = true;
+        while (more) {
+            var keys: [records.Table.read_batch_size][9]u8 = undefined;
+            var entries: [records.Table.read_batch_size]records.ScanKey = undefined;
+            for (&entries, &keys) |*entry, *bytes| entry.* = .{ .key = bytes };
+            const result = try table.scanKeys(&cursor, &entries);
+            more = result.more;
+            for (keys[0..result.count], entries[0..result.count]) |*bytes, entry| {
+                if (entry.key_len != bytes.len) return error.Corrupt;
+                try opens.append(allocator, std.mem.readInt(u64, bytes[1..9], .big));
+            }
+        }
+        const kept = std.sort.binarySearch(u64, opens.items, opened, compareTicks) != null;
+        return .{ .table = table, .opened = opened, .kept_opens = opens.items, .kept = kept };
     }
 
-    /// The tick of the first run kept after `after`, a key of its own or a prefix.
-    fn firstAfter(table: records.Table, after: []const u8) !?u64 {
-        var after_bytes: [9]u8 = undefined;
-        @memcpy(after_bytes[0..after.len], after);
-        var found_key: [9]u8 = undefined;
-        var value: [1]u8 = undefined;
-        var entries: [1]records.ScanEntry = .{.{ .key = &found_key, .value = &value }};
-        var cursor: records.ScanCursor = .{ .after = &after_bytes, .after_len = after.len, .before = &.{prefix + 1} };
-        const result = try table.scan(&cursor, &entries);
-        if (result.count == 0) return null;
-        if (entries[0].key_len != found_key.len or entries[0].value_len != 0) return error.Corrupt;
-        return std.mem.readInt(u64, found_key[1..9], .big);
+    fn compareTicks(wanted: u64, tick: u64) std.math.Order {
+        return std.math.order(wanted, tick);
     }
 
     /// Keeps this run's open, once, in `table`, the entities' table as a checkpoint writes it.
@@ -145,15 +148,15 @@ pub const Runs = struct {
     /// The last tick an entity whose rows were anchored at `written` took its turns through, as
     /// far as its rows go: for rows of this run, the tick before `tick`, the first it takes its
     /// turn in again; for rows of an earlier run, the end of that run.
-    pub fn through(self: *Runs, written: u64, tick: u64) !u64 {
+    pub fn through(self: *const Runs, written: u64, tick: u64) !u64 {
         assert(written != 0);
         if (written > self.opened) return tick -| 1;
-        if (written <= self.first) return written;
-        if (self.last) |last| if (last.written == written) return last.end;
+        const opens = self.kept_opens;
+        if (opens.len == 0 or written <= opens[0]) return written;
         // This run's open, if not kept yet, is the last end of all.
-        const end = try firstAfter(self.table.?, &tickKey(written - 1)) orelse self.opened;
+        const next = std.sort.lowerBound(u64, opens, written, compareTicks);
+        const end = if (next < opens.len) opens[next] else self.opened;
         if (end > self.opened) return error.Corrupt;
-        self.last = .{ .written = written, .end = end };
         return end;
     }
 };
@@ -211,7 +214,7 @@ pub fn Rows(comptime layout: Layout) type {
         /// The still ticks a fresh start takes a record read back on, as its rows stood for
         /// them, before its entity's first turn in `tick`: those it took its turns through since
         /// they were written, none it lay out of memory through.
-        pub fn stillTicks(record: *const Record, runs: *Runs, tick: u64) !u64 {
+        pub fn stillTicks(record: *const Record, runs: *const Runs, tick: u64) !u64 {
             comptime assert(layout.still != 0);
             const written = std.mem.readInt(u64, record.motion[motion_row - 8 ..][0..8], .little);
             if (written == 0) return 0;
@@ -688,4 +691,32 @@ test "rows stand for the still ticks after their anchor, none out of turn, and n
     Still.anchor(&frozen, null);
     try std.testing.expectEqual(@as(u64, 0), try Still.stillTicks(&frozen, &runs, 1000));
     try std.testing.expect(Still.said(&record, here).motion != Still.said(&frozen, here).motion);
+}
+
+test "rows of every earlier run end where the next opened, however many there were" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 5 });
+    defer deterministic.deinit();
+    var test_store: TestStore = undefined;
+    try test_store.init(deterministic.io());
+    defer test_store.deinit();
+    const allocator = test_store.arena.allocator();
+    // More than one read of the table takes, opened every tenth tick from 10.
+    const count = 2 * records.Table.read_batch_size + 1;
+    for (1..count + 1) |run| {
+        var runs: Runs = .{ .table = test_store.table, .opened = run * 10, .kept_opens = &.{}, .kept = false };
+        try runs.keep(test_store.table);
+    }
+    const last = (count + 1) * 10;
+    const runs: Runs = try .open(allocator, test_store.table, last);
+    try std.testing.expect(!runs.kept);
+    try std.testing.expectEqual(count, runs.kept_opens.len);
+    // At or before the first open, no run kept its end.
+    try std.testing.expectEqual(10, try runs.through(10, last + 5));
+    for (1..count + 1) |run| {
+        try std.testing.expectEqual((run + 1) * 10, try runs.through(run * 10 + 1, last + 5));
+        if (run > 1) try std.testing.expectEqual(run * 10, try runs.through(run * 10, last + 5));
+    }
+    // This run's own rows go on up to now, and a run opened again at a tick kept keeps it once.
+    try std.testing.expectEqual(last + 4, try runs.through(last + 1, last + 5));
+    try std.testing.expect((try Runs.open(allocator, test_store.table, count * 10)).kept);
 }
