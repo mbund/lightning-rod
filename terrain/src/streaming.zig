@@ -211,29 +211,23 @@ pub const Streaming = struct {
     const LightChanges = struct {
         bits: []u64,
         words: lightning_rod.system.IndexSet,
+        /// Columns whose frame was found behind, with the producer asked for it: not read again
+        /// until a frame of their tile is kept or the producer lets the tile go. Marked owed
+        /// again, a column is looked at again.
+        waiting: []u64,
 
         fn init(allocator: std.mem.Allocator, count: usize) !LightChanges {
             const bits = try allocator.alloc(u64, count);
             @memset(bits, 0);
-            return .{ .bits = bits, .words = try lightning_rod.system.IndexSet.init(allocator, count) };
+            const waiting = try allocator.alloc(u64, count);
+            @memset(waiting, 0);
+            return .{ .bits = bits, .words = try lightning_rod.system.IndexSet.init(allocator, count), .waiting = waiting };
         }
 
         fn mark(self: *LightChanges, slot: chunk_horizon.Index.Bit) void {
             self.bits[slot.word] |= slot.mask;
+            self.waiting[slot.word] &= ~slot.mask;
             self.words.insert(slot.word);
-        }
-
-        fn merge(self: *LightChanges, source: *LightChanges) void {
-            for (source.words.values()) |word| {
-                self.bits[word] |= source.bits[word];
-                self.words.insert(word);
-            }
-            source.clear();
-        }
-
-        fn clear(self: *LightChanges) void {
-            for (self.words.values()) |word| self.bits[word] = 0;
-            self.words.clear();
         }
     };
 
@@ -1605,14 +1599,14 @@ pub const Streaming = struct {
         }
         const held = self.producing.?;
         const world = self.deps.worlds.get(held.world) orelse {
-            self.producing = null;
+            self.letGoProducing();
             return true;
         };
         const x = held.at.x * warm_tile;
         const z = held.at.z * warm_tile;
         // Its frames come from light the tick handed.
         if (self.deps.lighting.handedIn(held.world, x, z)) {
-            self.producing = null;
+            self.letGoProducing();
             return true;
         }
         const status = (try self.deps.lighting.copyTile(held.world, x, z, world.dimension, held.priority)) orelse return false;
@@ -1621,7 +1615,7 @@ pub const Streaming = struct {
             .pending => return false,
             // Made since it was missed, or its frames are current again once its window is written.
             .kept => {
-                self.producing = null;
+                self.letGoProducing();
                 return true;
             },
             // Generation goes on without it. The read that missed it misses again once it is done.
@@ -1629,7 +1623,7 @@ pub const Streaming = struct {
             // frames are kept.
             .generating => {
                 if (held.flood and self.flood_waiting == null) self.flood_waiting = held;
-                self.producing = null;
+                self.letGoProducing();
                 return true;
             },
             .dirty => unreachable,
@@ -1644,7 +1638,7 @@ pub const Streaming = struct {
             .handed => |done| return done != null,
             .tile => |status| switch (status) {
                 .kept => {
-                    self.producing = null;
+                    self.letGoProducing();
                     return true;
                 },
                 // An edit came while it was made: the same tile again.
@@ -1719,17 +1713,63 @@ pub const Streaming = struct {
     /// Passes start at 1, so the zero pass marks a rank no pass left.
     const CohortRank = struct { pass: u64 = 0, rank: usize = 0 };
 
+    /// Who answers a read that found no current frame.
+    const Answer = enum {
+        /// Light in memory, asked again once the tick ends, which answers it.
+        memory,
+        /// The producer, which lets its tile go once its frames are kept or it is done with it.
+        producer,
+        /// Nobody yet: the producer's list is full.
+        none,
+    };
+
     /// A read found no current frame for a column: it is made from light in memory, or else its
     /// tile is.
-    fn missed(self: *Streaming, player: usize, world: u32, column: Position) void {
-        if (self.deps.lighting.frameComing(world, column.x, column.z)) return;
+    fn missed(self: *Streaming, player: usize, world: u32, column: Position) Answer {
+        if (self.deps.lighting.frameComing(world, column.x, column.z)) return .memory;
         const at: Position = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) };
-        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return;
-        for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, at)) return;
-        if (self.misses.count == self.misses.entries.len) return;
+        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return .producer;
+        for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, at)) return .producer;
+        if (self.misses.count == self.misses.entries.len) return .none;
         self.misses.entries[self.misses.count] = .{ .world = world, .at = at, .priority = .{ .player = player } };
         self.misses.count += 1;
         self.misses_counted += 1;
+        return .producer;
+    }
+
+    /// The light a player is owed of a column whose frame is behind waits for whoever answers,
+    /// unread until then: read again each pass, the same frame was read for every pass until its
+    /// remake landed, most of the terrain thread's reads.
+    fn awaitFrame(self: *Streaming, player: usize, world: u32, at: Position) void {
+        switch (self.missed(player, world, at)) {
+            .memory => self.light_asked[self.columnIndex(player, at)] = self.ticks_seen,
+            .producer => {
+                const slot = self.sentIndex(player, at);
+                self.light_pending.waiting[slot.word] |= slot.mask;
+            },
+            .none => {},
+        }
+    }
+
+    /// Frames of these columns were kept, or the producer is done with them: whoever waited on
+    /// them for light they are owed reads them again.
+    fn framesAnswered(self: *Streaming, world: u32, x: i32, z: i32, side: i32) void {
+        if (self.light_pending.words.count == 0) return;
+        for (0..@intCast(side * side)) |index| {
+            const at: Position = .{ .x = x + @rem(@as(i32, @intCast(index)), side), .z = z + @divFloor(@as(i32, @intCast(index)), side) };
+            var nearby = self.visibleObservers(self.views, world, at.x, at.z);
+            while (nearby.next()) |player| {
+                const slot = self.sentIndex(player, at);
+                self.light_pending.waiting[slot.word] &= ~slot.mask;
+            }
+        }
+    }
+
+    /// The producer is done with its tile, whatever became of it.
+    fn letGoProducing(self: *Streaming) void {
+        const held = self.producing.?;
+        self.producing = null;
+        self.framesAnswered(held.world, held.at.x * warm_tile, held.at.z * warm_tile, warm_tile);
     }
 
     fn sendBatch(self: *Streaming, _: std.Io, maximum_items: usize) !bool {
@@ -2289,7 +2329,7 @@ pub const Streaming = struct {
                 .ready => {},
                 .reading => continue,
                 .missing => {
-                    self.missed(item.owner, item.world, item.at);
+                    _ = self.missed(item.owner, item.world, item.at);
                     continue;
                 },
             }
@@ -2337,7 +2377,7 @@ pub const Streaming = struct {
                 .reading => continue,
                 // Never made, or an edit since: it waits for its tile.
                 .missing => {
-                    self.missed(item.owner, item.world, item.at);
+                    _ = self.missed(item.owner, item.world, item.at);
                     continue;
                 },
             }
@@ -3178,6 +3218,8 @@ pub const Streaming = struct {
             if (!self.visibilityReady(index, at)) continue;
             // Asked of light in memory this tick, which answers as a tick ends.
             if (self.light_asked[self.columnIndex(index, at)] == self.ticks_seen) continue;
+            // Its frame is behind and the producer asked for it: read once that tile is done with.
+            if (self.light_pending.waiting[slot.word] & slot.mask != 0) continue;
             var duplicate = false;
             for (plans[0..planned]) |plan| duplicate = duplicate or (plan.world == view.world and self.sameLightFamily(plan.protocol, view.protocol) and std.meta.eql(plan.at, at) and plan.occluded == self.occludedMask(index, at));
             if (duplicate) continue;
@@ -3209,7 +3251,7 @@ pub const Streaming = struct {
             };
             if (self.deps.sessions.backgroundEpoch() != self.epoch) break;
             const kept = frame orelse {
-                self.missed(index, view.world, at);
+                self.awaitFrame(index, view.world, at);
                 continue;
             };
             // Its light trails its blocks: it comes whole from memory as a tick ends, or else from a
@@ -3217,7 +3259,7 @@ pub const Streaming = struct {
             if (kept.header.trailing) {
                 if (self.deps.lighting.lightComing(view.world, at.x, at.z)) {
                     self.light_asked[self.columnIndex(index, at)] = self.ticks_seen;
-                } else self.missed(index, view.world, at);
+                } else self.awaitFrame(index, view.world, at);
                 continue;
             }
             self.light_edit_counts.framed.add(1);
