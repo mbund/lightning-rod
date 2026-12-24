@@ -342,19 +342,12 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         }
 
         /// Called after the service has joined and gameplay output reservations have returned.
-        pub fn restart(self: *Self, io: std.Io) void {
+        pub fn restart(self: *Self, io: std.Io) !void {
             assert(self.reload_state.load(.acquire) == .parked);
 
             for (self.endpoints) |endpoint| {
-                assert(!endpoint.tick_active);
                 self.closeOutputs(endpoint);
-                assert(endpoint.event_read.load(.acquire) == endpoint.event_write.load(.acquire));
-
-                for (endpoint.routes, endpoint.occupied, endpoint.credit) |*route, *occupied, *credit| {
-                    route.* = null;
-                    occupied.store(false, .release);
-                    _ = credit.fetchAnd(~Service.active, .acq_rel);
-                }
+                try endpoint.restart();
             }
 
             @memset(self.bindings, null);

@@ -161,6 +161,8 @@ pub const Service = struct {
     held: []bool,
     /// Slots whose player left while held, freed once let go.
     vacated: []bool,
+    /// Whom the game has been told joined and not yet that they left, by slot.
+    heard: []?network.Handle,
     moves: []Move,
     staged_move: ?usize = null,
     owner: ?*const Owner = null,
@@ -279,6 +281,9 @@ pub const Service = struct {
         const vacated = try allocator.alloc(bool, config.connections);
         errdefer allocator.free(vacated);
         @memset(vacated, false);
+        const heard = try allocator.alloc(?network.Handle, config.connections);
+        errdefer allocator.free(heard);
+        @memset(heard, null);
         const moves = try allocator.alloc(Move, config.connections);
         errdefer allocator.free(moves);
 
@@ -318,6 +323,7 @@ pub const Service = struct {
             .occupied = occupied,
             .held = held,
             .vacated = vacated,
+            .heard = heard,
             .moves = moves,
             .committed_moves = committed_moves,
             .activity = activity,
@@ -350,6 +356,7 @@ pub const Service = struct {
         self.allocator.free(self.occupied);
         self.allocator.free(self.held);
         self.allocator.free(self.vacated);
+        self.allocator.free(self.heard);
         self.allocator.free(self.routes);
         self.allocator.free(self.releases);
         self.allocator.free(self.departed);
@@ -376,7 +383,7 @@ pub const Service = struct {
             (self.events.len + self.batch.len) * @sizeOf(Event) + self.pending_inputs.len * @sizeOf(PendingInput) +
             self.group_recipients.len * @sizeOf(network.Handle) + (if (self.owned_memory) |memory| memory.pool.memory.len else 0) +
             self.credit.len * @sizeOf(std.atomic.Value(u64)) + (self.disconnects.len + self.releases.len + self.departed.len) * @sizeOf(std.atomic.Value(u32)) +
-            self.routes.len * @sizeOf(?network.Handle) + self.occupied.len * @sizeOf(std.atomic.Value(bool)) + self.moves.len * @sizeOf(Move) + (self.committed_moves.len + self.activity.len) * @sizeOf(std.atomic.Value(usize)) +
+            (self.routes.len + self.heard.len) * @sizeOf(?network.Handle) + self.occupied.len * @sizeOf(std.atomic.Value(bool)) + self.moves.len * @sizeOf(Move) + (self.committed_moves.len + self.activity.len) * @sizeOf(std.atomic.Value(usize)) +
             self.profiles.len * @sizeOf(PlayerProfile);
     }
 
@@ -1471,12 +1478,16 @@ pub const Service = struct {
             }
         };
 
-        if (completed and live) for (self.input_events) |event| {
-            if (event == .left) {
-                self.departed[event.left.index].store(event.left.generation, .release);
-                self.vacate(event.left.index, self.held[event.left.index]);
+        if (completed and live) for (self.input_events) |event| switch (event) {
+            .joined => |joined| self.heard[joined.handle.index] = joined.handle,
+            .left => |handle| {
+                self.heard[handle.index] = null;
+                self.departed[handle.index].store(handle.generation, .release);
+                // After a reload that failed, whoever came back may have the slot already.
+                if (self.generation(handle.index) == handle.generation) self.vacate(handle.index, self.held[handle.index]);
                 notify = true;
-            }
+            },
+            else => {},
         };
 
         self.input_events = &.{};
@@ -1517,6 +1528,31 @@ pub const Service = struct {
         if (self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
         if (notify) self.transport.notify(self.io);
         self.instruments.input_pending.set(self.pending_input_count);
+    }
+
+    fn generation(self: *const Service, index: usize) u64 {
+        return self.credit[index].load(.acquire) >> 32;
+    }
+
+    /// Every connection starts over after a reload that failed, with nothing left of what they sent.
+    /// The game hears that all it knows of left, and nothing of those it never heard of.
+    pub fn restart(self: *Service) error{ResumeCapacity}!void {
+        assert(!self.tick_active);
+        assert(self.event_read.load(.acquire) == self.event_write.load(.acquire));
+        for (self.routes, self.occupied, self.vacated, self.credit, self.heard) |*route, *occupied, vacated, *credit, heard| {
+            route.* = null;
+            if (!vacated) occupied.store(false, .release);
+            _ = credit.fetchAnd(~active, .acq_rel);
+            if (heard) |handle| if (!self.push(.{ .left = handle })) return error.ResumeCapacity;
+        }
+    }
+
+    /// Once those that came back have their slots: a slot nobody took stays taken until the game
+    /// hears that its player left.
+    pub fn restarted(self: *Service) void {
+        for (self.heard, self.occupied, 0..) |heard, *occupied, index| if (heard) |handle| {
+            if (self.generation(index) == handle.generation) occupied.store(true, .release);
+        };
     }
 
     pub fn stop(self: *Service) void {

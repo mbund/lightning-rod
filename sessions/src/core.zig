@@ -52,8 +52,6 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         };
         pub const Options = struct { memory: *lightning_rod.Memory, metrics: *metrics.Registry, handoff: ?*lightning_rod.Resume = null };
 
-        const Previous = struct { endpoint: *sessions.Service, handle: sessions.Handle };
-        previous: []Previous,
         allocator: std.mem.Allocator,
         transport: Transport,
         hooks: *Hooks,
@@ -79,7 +77,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
             const owned = options.memory.allocator(id);
-            self.* = .{ .previous = try owned.alloc(Previous, connections), .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .staging = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
+            self.* = .{ .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .staging = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
             errdefer self.registry.deinit();
             try self.registry.attach(options.metrics);
             var maximum_packet: usize = 0;
@@ -209,7 +207,6 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             self.profiles.deinit(self.allocator);
             self.transport.deinit(io);
             self.allocator.free(self.routing.endpoints);
-            self.allocator.free(self.previous);
             self.registry.deinit();
         }
         pub fn retainReload(comptime Backend: type) void {
@@ -246,15 +243,9 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         }
         pub fn resumeReload(self: *Self, io: std.Io) !void {
             self.reload_intent.store(false, .release);
-            const previous = self.previous;
-            var count: usize = 0;
-            for (self.worker.bindings) |binding| if (binding) |value| {
-                previous[count] = .{ .endpoint = value.endpoint, .handle = value.handle };
-                count += 1;
-            };
-            self.worker.restart(io);
-            for (previous[0..count]) |value| if (!value.endpoint.push(.{ .left = value.handle })) return error.ResumeCapacity;
+            try self.worker.restart(io);
             try self.worker.restorePlayers(io);
+            for (self.routing.endpoints) |endpoint| endpoint.restarted();
         }
     };
 }

@@ -22,6 +22,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "networking", .module = networking }, .{ .name = "system", .module = b.dependency("system", .{ .target = target, .optimize = optimize }).module("system") } },
     }) });
     transport_tests.root_module.addObjectFile(core.namedLazyPath("runtime"));
+    const reload_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/reload_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "lightning_rod", .module = lightning_rod }, .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
+    }) });
+    reload_tests.root_module.addObjectFile(core.namedLazyPath("runtime"));
     const check = b.addLibrary(.{ .name = "sessions", .root_module = module });
     b.step("check", "Check the Sessions module").dependOn(&check.step);
     const tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -55,6 +62,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/buffers.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "metrics", .module = metrics }} }) })).step);
     test_step.dependOn(&b.addRunArtifact(transport_tests).step);
+    test_step.dependOn(&b.addRunArtifact(reload_tests).step);
     const initialization_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/initialization_test.zig"),
         .target = target,
