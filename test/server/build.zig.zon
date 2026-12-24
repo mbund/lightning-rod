@@ -1,0 +1,20 @@
+.{
+    .fingerprint = 0xc463cbc98679aa69,
+    .name = .server_validation,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lightning_rod = .{ .path = "../.." },
+        .host = .{ .path = "../../host" },
+        .reload = .{ .path = "../../reload" },
+        .sessions = .{ .path = "../../sessions" },
+        .connection = .{ .path = "../../connection" },
+        .players = .{ .path = "../../players" },
+        .vanilla = .{ .path = "../../vanilla" },
+        .protocols = .{ .path = "../../protocols" },
+        .minecraft_packets = .{ .path = "../../minecraft_packets" },
+        .minecraft_java = .{ .path = "../../minecraft_java" },
+        .bench_stress = .{ .path = "../../bench/stress" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

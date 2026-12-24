@@ -13,7 +13,6 @@ const Reload = @import("reload").Reload;
 const Status = @import("connection").session_status.Status;
 const connection_plugins = @import("connection").plugins;
 const java = @import("minecraft_java");
-const execution = @import("execution");
 
 pub const Configuration = struct {
     plaintext: bool = false,
@@ -91,7 +90,7 @@ pub fn run(init: std.process.Init, selections: anytype, config: Configuration) !
     total.observe(@intCast(std.Io.Clock.now(.awake, init.io).nanoseconds - started.nanoseconds));
     cpu.observe(@intCast(std.Io.Clock.now(.cpu_thread, init.io).nanoseconds - cpu_started.nanoseconds));
     const Server = profile.Server(@TypeOf(play_plugins), protocols.Endpoint, @TypeOf(session_plugins), sessions.SingleSimulation);
-    var options: Server.Options = .{
+    const options: Server.Options = .{
         .plugins = play_plugins,
         .network = .{
             .plugins = session_plugins,
@@ -109,6 +108,5 @@ pub fn run(init: std.process.Init, selections: anytype, config: Configuration) !
         .metrics = .{ .capacity = 512, .parent = &registry },
         .reload = .{ .executable = config.reload_executable },
     };
-    if (comptime !execution.single_threaded) options.generation_workers = 1;
     try Server.run(&memory, init, options, .{});
 }

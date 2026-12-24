@@ -9,6 +9,8 @@ const framing = @import("framing.zig");
 const output_log = @import("output_log.zig");
 const Transport = @import("transport_ring.zig").Ring;
 const Runtime = @import("plugins.zig").Runtime;
+const Next = lightning_rod.system.loop.Next;
+const Part = lightning_rod.system.loop.Part;
 
 const Routing = @import("plugin.zig").Routing;
 fn EndpointOptions(comptime T: type) type {
@@ -20,7 +22,7 @@ fn EndpointOptions(comptime T: type) type {
     };
 }
 
-pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: type) type {
+pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router: type) type {
     return struct {
         const Self = @This();
         const Hooks = Runtime(Endpoint, Plugins);
@@ -53,6 +55,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         pub const Options = struct { memory: *lightning_rod.Memory, metrics: *metrics.Registry, handoff: ?*lightning_rod.Resume = null };
 
         allocator: std.mem.Allocator,
+        io: std.Io,
         transport: Transport,
         hooks: *Hooks,
         router: Router,
@@ -70,14 +73,18 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         owned_bytes: usize = 0,
         reload_plan: [Endpoint.versions.len]bool = @splat(false),
         reload_intent: std.atomic.Value(bool) = .init(false),
+        /// It was told to come to rest, and what it was doing ends.
+        resting: bool = false,
+        /// Every connection closed as it stopped, and the plugins with them.
+        closed: bool = false,
 
-        pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, options: Options) !*Self {
+        pub fn init(io: std.Io, config: Configuration, options: Options) !*Self {
             if (config.max_players == 0 or config.pending_connections == 0 or config.max_players > std.math.maxInt(usize) - config.pending_connections or config.endpoints.len == 0 or config.settings.buffer_bytes < 512) return error.InvalidSessionCapacity;
             const connections = config.max_players + config.pending_connections;
-            const self = try allocator.create(Self);
-            errdefer allocator.destroy(self);
             const owned = options.memory.allocator(id);
-            self.* = .{ .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .staging = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
+            const self = try owned.create(Self);
+            errdefer owned.destroy(self);
+            self.* = .{ .allocator = owned, .io = io, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .staging = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
             errdefer self.registry.deinit();
             try self.registry.attach(options.metrics);
             var maximum_packet: usize = 0;
@@ -178,24 +185,48 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             }
             return self;
         }
-        pub fn run(self: *Self, io: std.Io) !void {
-            errdefer self.transport.pause(io, true);
-            try self.worker.run(io);
-            self.transport.pause(io, true);
-            if (self.worker.stopping.load(.acquire)) self.hooks.close(io);
-        }
-        pub fn quiesce(self: *Self, io: std.Io) void {
-            if (self.reload_intent.load(.acquire)) {
-                if (self.worker.reload_state.load(.acquire) == .running) self.worker.requestReload(io, self.reload_plan);
-            } else self.worker.stop();
-            self.transport.notify(io);
-        }
-        pub fn abort(self: *Self, io: std.Io) void {
-            self.transport.abort();
-            self.hooks.close(io);
+        /// The sessions as a part of a server's loop: sockets, protocols, framing, compression and
+        /// encryption, for every connection.
+        pub fn part(self: *Self) Part {
+            return .init(Self, self, "sessions", &self.transport.bell, .{ .begin = begin, .step = step, .end = end });
         }
 
-        pub fn deinit(self: *Self, io: std.Io) void {
+        fn begin(self: *Self) !void {
+            self.resting = false;
+            try self.transport.ring.register_eventfd(self.transport.bell.fd);
+        }
+
+        /// At rest the connections close as the server stops, or keep their sockets for a reload
+        /// prepared, and what they were doing ends.
+        fn step(self: *Self, turn: Part.Turn) !Next {
+            if (turn.resting and !self.resting) {
+                self.resting = true;
+                if (!self.reload_intent.load(.acquire)) self.worker.stop() else if (self.worker.reload_state.load(.acquire) == .running) self.worker.requestReload(self.io, self.reload_plan);
+            }
+            if (!try self.worker.advance(self.io)) {
+                self.closed = self.worker.stopping.load(.acquire);
+                if (self.closed) self.hooks.close(self.io);
+                return .{ .rested = true };
+            }
+            // Sends the turn made last go now, as nothing may come before the next.
+            try self.transport.submit(self.io);
+            const engine = self.worker.engine;
+            return .{ .worked = engine.received != 0, .due = engine.poll.deadline orelse Next.never };
+        }
+
+        fn end(self: *Self) void {
+            self.transport.pause(self.io, true);
+            self.transport.ring.unregister_eventfd() catch unreachable;
+        }
+
+        /// No loop steps it any more. Connections it did not close, having failed or having rested
+        /// for a reload that never came, are cut.
+        pub fn deinit(self: *Self) void {
+            const io = self.io;
+            if (self.worker.started and !self.closed) {
+                self.transport.abort();
+                self.hooks.close(io);
+            }
             if (self.transport.aborted) self.worker.abort(io);
             if (self.worker.started) self.worker.deinit() else self.worker.deinitUnstarted();
             self.hooks.deinit(io);
@@ -208,11 +239,14 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             self.transport.deinit(io);
             self.allocator.free(self.routing.endpoints);
             self.registry.deinit();
+            self.allocator.destroy(self);
         }
         pub fn retainReload(comptime Backend: type) void {
             Backend.retainManifest(Endpoint);
         }
-        pub fn prepareReload(self: *Self, _: std.Io, image: reload.Compatibility) !void {
+        /// Its connections keep their sockets the next time it rests, for a server that supports what
+        /// `image` does.
+        pub fn prepareReload(self: *Self, image: reload.Compatibility) !void {
             var removed: [Endpoint.versions.len]bool = undefined;
             inline for (Endpoint.versions, 0..) |Version, index| removed[index] = !image.supports(Version.protocol_number, null);
             self.reload_plan = removed;
@@ -241,7 +275,9 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             try self.worker.engine.writeResume(writer);
             return count;
         }
-        pub fn resumeReload(self: *Self, io: std.Io) !void {
+        /// The connections go on after a reload that failed, before the loop does.
+        pub fn resumeReload(self: *Self) !void {
+            const io = self.io;
             self.reload_intent.store(false, .release);
             try self.worker.restart(io);
             try self.worker.restorePlayers(io);

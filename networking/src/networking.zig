@@ -61,8 +61,7 @@ pub const Transport = struct {
         close: *const fn (*anyopaque, std.Io, Handle, CloseReason) void,
         release: *const fn (*anyopaque, std.Io, Handle) void,
         notify: *const fn (*anyopaque, std.Io) void,
-        submit: *const fn (*anyopaque, std.Io) anyerror!void,
-        poll: *const fn (*anyopaque, std.Io, ?std.Io.Timeout, []Event) anyerror!usize,
+        poll: *const fn (*anyopaque, std.Io, []Event) anyerror!usize,
     };
 
     pub fn adapter(comptime Implementation: type) *const VTable {
@@ -97,14 +96,9 @@ pub const Transport = struct {
                         instance(context).notify(io);
                     }
                 }.call,
-                .submit = struct {
-                    fn call(context: *anyopaque, io: std.Io) anyerror!void {
-                        return instance(context).submit(io);
-                    }
-                }.call,
                 .poll = struct {
-                    fn call(context: *anyopaque, io: std.Io, deadline: ?std.Io.Timeout, events: []Event) anyerror!usize {
-                        return instance(context).poll(io, deadline, events);
+                    fn call(context: *anyopaque, io: std.Io, events: []Event) anyerror!usize {
+                        return instance(context).poll(io, events);
                     }
                 }.call,
             };
@@ -134,13 +128,9 @@ pub const Transport = struct {
         t.vtable.notify(t.context, io);
     }
 
-    pub fn poll(t: Transport, io: std.Io, d: ?std.Io.Timeout, e: []Event) !usize {
-        return t.vtable.poll(t.context, io, d, e);
-    }
-
-    /// Start queued operations without waiting for their completion.
-    pub fn submit(t: Transport, io: std.Io) !void {
-        return t.vtable.submit(t.context, io);
+    /// Starts what is queued and gives what the kernel completed, without waiting for either.
+    pub fn poll(t: Transport, io: std.Io, e: []Event) !usize {
+        return t.vtable.poll(t.context, io, e);
     }
 };
 

@@ -149,3 +149,25 @@ fn writeRows(tables: *const [2]records.Table, model: *Model, random: std.Random,
     }
     try tables[which].putBatch(writes[0..size]);
 }
+
+/// A world's disk part on a thread of its own, as a server runs it.
+pub const Apart = struct {
+    disk: records.Disk,
+    parts: [1]loop.Part,
+    loops: loop.Loops,
+
+    const loop = storage.system.loop;
+
+    pub fn start(self: *Apart, world: *World) !void {
+        self.disk = .{ .keeper = world.keeper };
+        self.parts = .{self.disk.part()};
+        self.loops = .{ .io = world.store.io, .parts = &self.parts };
+        try self.disk.start(true);
+        try self.loops.start();
+    }
+
+    /// The keeper is its caller's to step or stop.
+    pub fn stop(self: *Apart) void {
+        self.loops.rest(null) catch {};
+    }
+};

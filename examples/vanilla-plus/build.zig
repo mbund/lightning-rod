@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const lightning_rod = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize });
     const packets = b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize });
     packets.module("minecraft_packets").addImport("protocols", protocols);
-    const profile = b.dependency("lightning_rod_linux", .{ .target = target, .optimize = optimize });
+    const profile = b.dependency("lightning_rod_server", .{ .target = target, .optimize = optimize });
     const tui = b.dependency("lightning_rod_tui", .{ .target = target, .optimize = optimize });
     const vanilla = b.dependency("lightning_rod_vanilla_1_21_6", .{ .target = target, .optimize = optimize });
     const economy = b.dependency("economy", .{ .target = target, .optimize = optimize });
@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "connection", .module = b.dependency("connection", .{ .target = target, .optimize = optimize }).module("connection") },
                 .{ .name = "protocols", .module = protocols },
                 .{ .name = "lightning_rod", .module = lightning_rod.module("lightning_rod") },
-                .{ .name = "profile", .module = profile.module("lightning_rod_linux") },
+                .{ .name = "profile", .module = profile.module("lightning_rod_server") },
                 .{ .name = "sessions", .module = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions") },
                 .{ .name = "lightning_rod_tui", .module = tui.module("lightning_rod_tui") },
                 .{ .name = "lightning_rod_vanilla_1_21_6", .module = vanilla.module("lightning_rod_vanilla_1_21_6") },

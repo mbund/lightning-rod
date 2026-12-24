@@ -16,7 +16,6 @@ const storage = @import("storage");
 const metrics = @import("metrics");
 const records = @import("records");
 const zstandard = @import("zstandard");
-const Generation = @import("generation.zig").Generation;
 const section_hull = @import("occlusion").section_hull;
 const memory_light = @import("memory_light.zig");
 const MemoryLight = memory_light.MemoryLight;
@@ -1453,10 +1452,6 @@ pub const Lighting = struct {
     /// Any thread. Whether the light handed as the server stops is all made into frames.
     pub fn handedOut(self: *Lighting) bool {
         return if (self.memory) |memory| memory.handedOut() else true;
-    }
-
-    pub fn awaitHanded(self: *Lighting, deadline: std.Io.Clock.Timestamp) !void {
-        if (self.memory) |memory| try memory.awaitHanded(deadline);
     }
 
     /// Terrain thread. Takes the light the tick asked for, for the next step to read. Whether there

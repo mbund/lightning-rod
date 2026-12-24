@@ -1046,7 +1046,7 @@ const Sink = struct {
     pub fn submit(_: *Sink, _: std.Io) !void {
         unreachable;
     }
-    pub fn poll(_: *Sink, _: std.Io, _: ?std.Io.Timeout, _: []network.Event) !usize {
+    pub fn poll(_: *Sink, _: std.Io, _: []network.Event) !usize {
         unreachable;
     }
 };

@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .lightning_rod = .{ .path = "../.." },
-        .embedded = .{ .path = "../../embedded" },
+        .lightning_rod_server = .{ .path = "../../server" },
         .sessions = .{ .path = "../../sessions" },
         .protocols = .{ .path = "../../protocols" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },

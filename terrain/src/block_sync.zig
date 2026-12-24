@@ -259,7 +259,7 @@ pub const BlockSynchronization = struct {
     blocks: std.atomic.Value(u64) = .init(0),
     evictions: std.atomic.Value(u64) = .init(0),
     backpressured: std.atomic.Value(u64) = .init(0),
-    changed_event: *std.Io.Event,
+    changed_event: *lightning_rod.system.loop.Bell,
     wake_pending: bool = false,
     batch_duration: lightning_rod.metrics.Timer,
     batch_cpu: lightning_rod.metrics.Timer,

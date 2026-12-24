@@ -2,6 +2,16 @@ const std = @import("std");
 const network = @import("networking");
 const SocketTransport = @import("transport_ring.zig").Ring;
 
+/// Events of the transport once it has any, or once it paused with none.
+fn collect(transport: *SocketTransport, io: std.Io, deadline: std.Io.Clock.Timestamp, events: []network.Event) !usize {
+    while (true) {
+        const count = try transport.poll(io, events);
+        if (count != 0 or transport.paused()) return count;
+        if (std.Io.Clock.Timestamp.now(io, deadline.clock).raw.nanoseconds >= deadline.raw.nanoseconds) return error.Timeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 test "owner socket operations return every loan before descriptor handoff" {
     try pauseAndResume(std.testing.io);
 }
@@ -35,7 +45,7 @@ fn pauseAndResume(io: std.Io) !void {
         var events: [16]network.Event = undefined;
         const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
         while (!transport.paused()) {
-            const count = try transport.poll(io, .{ .deadline = deadline }, &events);
+            const count = try collect(&transport, io, deadline, &events);
             for (events[0..count]) |event| switch (event) {
                 .received => |completion| {
                     receives += 1;
@@ -74,7 +84,7 @@ fn pauseAndResume(io: std.Io) !void {
         try transport.submit(io);
         var received = false;
         while (!received) {
-            const count = try transport.poll(io, .{ .deadline = deadline }, &events);
+            const count = try collect(&transport, io, deadline, &events);
             for (events[0..count]) |event| switch (event) {
                 .received => |completion| {
                     try std.testing.expectEqual(@as(?i32, null), completion.result.errno);
@@ -92,7 +102,7 @@ fn pauseAndResume(io: std.Io) !void {
         try transport.submit(io);
         var closed = false;
         while (!closed) {
-            const count = try transport.poll(io, .{ .deadline = deadline }, &events);
+            const count = try collect(&transport, io, deadline, &events);
             for (events[0..count]) |event| switch (event) {
                 .received => |completion| {
                     try std.testing.expect(!completion.result.more);
@@ -159,7 +169,7 @@ test "handoff preserves a successful kernel completion before transport collecti
         try std.testing.expect(transport.ring.cq_ready() != 0);
         transport.pause(io, true);
         var events: [16]network.Event = undefined;
-        const count = try transport.poll(io, .{ .deadline = deadline }, &events);
+        const count = try collect(&transport, io, deadline, &events);
         try std.testing.expectEqual(@as(usize, 1), count);
         const completion = switch (events[0]) {
             .received, .sent => |value| value,
@@ -238,7 +248,7 @@ test "a small submission ring drains a larger batch without losing canceled loan
     var events: [count * 2]network.Event = undefined;
     const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
     while (!transport.paused()) {
-        const ready = try transport.poll(io, .{ .deadline = deadline }, &events);
+        const ready = try collect(&transport, io, deadline, &events);
         for (events[0..ready]) |event| switch (event) {
             .received => |completion| {
                 try std.testing.expect(!received[completion.handle.index]);

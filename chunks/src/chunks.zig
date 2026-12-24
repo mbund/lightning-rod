@@ -6,11 +6,13 @@ pub const Delivery = @import("delivery.zig");
 const builtin = @import("builtin");
 const records = @import("records");
 const storage = @import("storage");
+const Bell = storage.system.loop.Bell;
 pub const encoding = @import("encoding.zig");
 pub const patch = @import("patch.zig");
 pub const section_tables = @import("sections.zig");
 pub const Sections = section_tables.Sections;
 pub const Generation = @import("generation.zig").Generation;
+pub const GenerationWorker = @import("generation.zig").Worker;
 pub const GenerationPriority = @import("generation.zig").Priority;
 pub const Light = @import("light.zig");
 pub const ReadWindow = @import("read_window.zig").ReadWindow;
@@ -280,7 +282,6 @@ pub const Chunks = struct {
     const unowned: u8 = std.math.maxInt(u8);
 
     pub const Configuration = struct {
-        wakeup: ?*std.Io.Event = null,
         cache_sections: usize = 192,
         /// Sections generated at once. A section being generated for a preparation counts
         /// against the budget of the client that prepared it.
@@ -469,9 +470,9 @@ pub const Chunks = struct {
     checkpointing: bool = false,
     watches: ?*Watch = null,
     background_owner: std.atomic.Value(std.Thread.Id) = .init(0),
-    work_ready: std.Io.Event = .unset,
+    /// Rung for whoever does the store's work, as there is some.
+    work_ready: Bell = .{},
     io: std.Io,
-    wakeup: ?*std.Io.Event = null,
 
     /// Topologies the simulation thread reads summaries of, answered in `poll`.
     topologies: ?*topology.Topology = null,
@@ -479,7 +480,7 @@ pub const Chunks = struct {
     column_loader: ?*Loader = null,
     generation: *Generation,
     observers: []Observer,
-    ready_observers: []*std.Io.Event,
+    ready_observers: []*Bell,
     ready_count: usize = 0,
     observer_count: usize = 0,
     notifying: bool = false,
@@ -512,7 +513,6 @@ pub const Chunks = struct {
         const self = try allocator.create(Chunks);
         self.* = .{
             .io = io,
-            .wakeup = configuration.wakeup,
             .clients = try allocator.alloc(ClientState, configuration.clients),
             .budgeted = configuration.edit_sections + configuration.simulation_sections,
             .edit_sections = configuration.edit_sections,
@@ -528,7 +528,7 @@ pub const Chunks = struct {
                 .codec = .{ .encode = encoding.encode },
             }),
             .observers = try allocator.alloc(Observer, configuration.observers),
-            .ready_observers = try allocator.alloc(*std.Io.Event, configuration.observers),
+            .ready_observers = try allocator.alloc(*Bell, configuration.observers),
             .generation = undefined,
             .generating = try allocator.alloc(?Cache.Fill, configuration.cache_sections),
             .generating_owner = try allocator.alloc(u8, configuration.cache_sections),
@@ -588,14 +588,14 @@ pub const Chunks = struct {
         self.generation.setSource(source);
     }
 
-    pub fn subscribeReady(self: *Chunks, event: *std.Io.Event) !void {
+    pub fn subscribeReady(self: *Chunks, event: *Bell) !void {
         if (self.ready_count == self.ready_observers.len) return error.ObserverCapacity;
         for (self.ready_observers[0..self.ready_count]) |previous| assert(previous != event);
         self.ready_observers[self.ready_count] = event;
         self.ready_count += 1;
     }
 
-    pub fn unsubscribeReady(self: *Chunks, event: *std.Io.Event) void {
+    pub fn unsubscribeReady(self: *Chunks, event: *Bell) void {
         for (self.ready_observers[0..self.ready_count], 0..) |previous, index| {
             if (previous != event) continue;
             self.ready_count -= 1;
@@ -1850,8 +1850,8 @@ pub const Chunks = struct {
         assert(self.background_owner.swap(0, .acq_rel) == std.Thread.getCurrentId());
     }
 
-    pub fn ready(self: *Chunks) *std.Io.Event {
-        return self.wakeup orelse &self.work_ready;
+    pub fn ready(self: *Chunks) *Bell {
+        return &self.work_ready;
     }
 
     pub fn poll(self: *Chunks) !void {

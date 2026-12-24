@@ -113,8 +113,7 @@ const Endpoint = struct {
         switch (event) {
             .restore => context.observer.restored += 1,
             .admitted => |rejection| context.state.phase = if (rejection == null) .attaching else .rejected,
-            .poll => {
-            },
+            .poll => {},
             .packet => |bytes| if (context.state.phase == .negotiating) {
                 @memcpy(context.output[0..bytes.len], bytes);
                 return context.output[0..bytes.len];
@@ -172,8 +171,7 @@ const Native = struct {
         unreachable;
     }
     pub fn releaseConnection(_: *Native, _: std.Io, _: network.Handle) void {}
-    pub fn submit(_: *Native, _: std.Io) !void {}
-    pub fn poll(self: *Native, _: std.Io, _: ?std.Io.Timeout, output: []network.Event) !usize {
+    pub fn poll(self: *Native, _: std.Io, output: []network.Event) !usize {
         @memcpy(output[0..self.count], self.events[0..self.count]);
         defer self.count = 0;
         return self.count;

@@ -13,6 +13,7 @@ const std = @import("std");
 const classification = @import("classification.zig");
 const encoding = @import("encoding.zig");
 const layer = @import("layer.zig");
+const Bell = @import("storage").system.loop.Bell;
 
 const assert = std.debug.assert;
 
@@ -115,7 +116,7 @@ pub const Topology = struct {
         after_len: usize = 0,
     } = .{},
     /// Set when requests are queued, to wake the terrain thread.
-    wakeup: ?*std.Io.Event,
+    wakeup: ?*Bell,
     /// Requests are a ring the simulation thread fills and the terrain thread empties.
     requests: []Column,
     request_head: usize = 0,
@@ -159,7 +160,7 @@ pub const Topology = struct {
     record_bytes: *[batch_max * record_max]u8,
     next: ?*Topology = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, counted: *const layer.Layer, fingerprint: [32]u8, capacity: usize, mask_capacity: usize, wakeup: ?*std.Io.Event) !*Topology {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, counted: *const layer.Layer, fingerprint: [32]u8, capacity: usize, mask_capacity: usize, wakeup: ?*Bell) !*Topology {
         if (capacity == 0 or mask_capacity < sections_max) return error.InvalidConfiguration;
         const self = try allocator.create(Topology);
         self.* = .{

@@ -100,4 +100,3 @@ test "reservation transfers only selected dirty victims without backend writes" 
     try std.testing.expectEqual(old, victim.read().?[0]);
     victim.release();
 }
-

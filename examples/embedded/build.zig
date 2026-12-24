@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "records", .module = b.dependency("records", .{ .target = target, .optimize = optimize }).module("records") },
                 .{ .name = "protocols", .module = protocols },
                 .{ .name = "lightning_rod", .module = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod") },
-                .{ .name = "profile", .module = b.dependency("embedded", .{ .target = target, .optimize = optimize }).module("lightning_rod_embedded") },
+                .{ .name = "profile", .module = b.dependency("lightning_rod_server", .{ .target = target, .optimize = optimize }).module("lightning_rod_server") },
                 .{ .name = "sessions", .module = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions") },
                 .{ .name = "vanilla", .module = vanilla.module("lightning_rod_vanilla_1_21_6") },
             },

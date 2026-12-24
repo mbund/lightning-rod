@@ -1,5 +1,6 @@
 const std = @import("std");
 const chunks = @import("chunks");
+const loop = @import("lightning_rod").system.loop;
 const Streaming = @import("streaming.zig").Streaming;
 const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
 const BlockChanges = @import("block_changes.zig").BlockChanges;
@@ -9,13 +10,22 @@ pub const Terrain = struct {
     streaming: *Streaming,
     blocks: *BlockSynchronization,
     io: std.Io,
+    /// Of the pass under way: the step it takes next, and whether any did something.
+    next: usize = 0,
+    progressed: bool = false,
+    /// Rung since the pass under way began, or its last if none is: another follows.
+    again: bool = false,
+    /// Until when, as it comes to rest, it makes frames of the light the tick has in memory, as a
+    /// server that stops has it do. Set before it is told to rest.
+    leave_by: ?i96 = null,
+    handing: bool = false,
 
-    /// The terrain thread's work in the order a pass takes it, each step handing what it made to
-    /// the next or to the tick: blocks generated, the chunk store's own work, the producer's steps,
-    /// the send that reads what they made, block changes, then the light the tick asked for taken
-    /// and read. Last, saved columns counted in the background, only in a pass where nothing else
-    /// had work, so the count never stands before a send. A thread runs whole passes. A test may
-    /// run the tick between any two steps.
+    /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
+    /// the tick: blocks generated, the chunk store's own work, the producer's steps, the send that
+    /// reads what they made, block changes, then the light the tick asked for taken and read. Last,
+    /// saved columns counted in the background, only in a pass where nothing else had work, so the
+    /// count never stands before a send. The part takes one at a time, but for the blocks generated,
+    /// which are the workers'. A test may take them all, and run the tick between any two.
     pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, take_light, read_light, count };
 
     pub fn start(self: *Terrain) void {
@@ -23,9 +33,16 @@ pub const Terrain = struct {
         self.chunks.ready().set(self.io);
     }
 
+    /// A whole pass, for whoever steps terrain itself.
     pub fn poll(self: *Terrain) !void {
+        _ = try self.step(.generate);
+        try self.pass();
+    }
+
+    /// A whole pass where workers generate.
+    pub fn pass(self: *Terrain) !void {
         var progressed = false;
-        for (std.enums.values(Step)) |which| {
+        for (std.enums.values(Step)[1..]) |which| {
             if (which == .count and progressed) continue;
             progressed = try self.step(which) or progressed;
         }
@@ -38,7 +55,7 @@ pub const Terrain = struct {
             self.streaming.spent += began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds;
         };
         return switch (which) {
-            .generate => !self.chunks.generation.parallel.load(.acquire) and try self.chunks.generation.processBatch(self.io) != 0,
+            .generate => try self.chunks.generation.processBatch(self.io) != 0,
             .chunks => try self.chunks.pass(),
             .copy => try self.streaming.produce(.copy),
             .solve => try self.streaming.produce(.solve),
@@ -54,6 +71,8 @@ pub const Terrain = struct {
     pub fn stop(self: *Terrain) void {
         self.streaming.releaseTile();
         self.chunks.stop();
+        self.next = 0;
+        self.handing = false;
     }
 
     /// The light the tick had in memory made into frames as the server stops, after the last tick
@@ -66,96 +85,51 @@ pub const Terrain = struct {
             for ([_]Step{ .generate, .chunks, .copy, .solve, .publish }) |which| _ = try self.step(which);
         };
     }
-};
 
-pub const ThreadedTerrain = struct {
-    // The DEFLATE initializer and its caller each hold a temporary compressor value in Debug.
-    pub const stack_size = 768 * 1024;
-    terrain: Terrain,
-    io: std.Io,
-    thread: ?std.Thread = null,
-    mode: std.atomic.Value(enum(u8) { active, paused, stopped }) = .init(.active),
-    initialized: std.Io.Event = .unset,
-    parked: std.Io.Event = .unset,
-    resumed: std.Io.Event = .unset,
-    failure: ?anyerror = null,
-
-    pub fn start(self: *ThreadedTerrain) !void {
-        self.thread = try std.Thread.spawn(.{ .stack_size = stack_size }, execute, .{self});
-        self.initialized.waitUncancelable(self.io);
+    pub fn part(self: *Terrain) loop.Part {
+        return .init(Terrain, self, "terrain", self.chunks.ready(), .{ .begin = begin, .step = turn, .end = stop });
     }
 
-    fn execute(self: *ThreadedTerrain) void {
-        // Named from within: named from its spawner, it may be gone, and its id another's.
-        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NAME), @intFromPtr("terrain"), 0, 0, 0);
-        self.terrain.start();
-        self.initialized.set(self.io);
-        while (self.mode.load(.acquire) != .stopped) {
-            if (self.mode.load(.acquire) == .paused) {
-                self.terrain.stop();
-                self.parked.set(self.io);
-                self.resumed.waitUncancelable(self.io);
-                self.resumed.reset();
-                if (self.mode.load(.acquire) == .stopped) return;
-                self.terrain.start();
-                self.initialized.set(self.io);
-            }
-            self.terrain.chunks.ready().waitUncancelable(self.io);
-            self.terrain.chunks.ready().reset();
-            self.terrain.poll() catch |err| {
-                std.log.err("event=terrain_failed reason={t}", .{err});
-                self.failure = err;
-                self.terrain.stop();
-                self.parked.set(self.io);
-                return;
-            };
+    fn begin(self: *Terrain) !void {
+        self.start();
+    }
+
+    /// One step of a pass. A pass begins once its bell rang, and none does with nothing to look for.
+    fn turn(self: *Terrain, told: loop.Part.Turn) !loop.Next {
+        const steps = comptime std.enums.values(Step)[1..];
+        comptime std.debug.assert(std.enums.values(Step)[0] == .generate);
+        self.again = self.again or told.rung;
+        if (told.resting and !self.handsOver()) return .{ .rested = true };
+        const due = if (told.resting) self.leave_by.? else loop.Next.never;
+        if (self.next == 0) {
+            if (!self.again) return .{ .due = due };
+            self.again = false;
+            self.progressed = false;
         }
-        self.terrain.stop();
+        const which = steps[self.next];
+        if (which != .count or !self.progressed) self.progressed = try self.step(which) or self.progressed;
+        self.next = (self.next + 1) % steps.len;
+        return .{ .worked = self.next != 0 or self.again, .due = due };
     }
 
-    pub fn check(self: *ThreadedTerrain) !void {
-        if (self.parked.isSet()) if (self.failure) |err| return err;
-    }
-
-    pub fn pause(self: *ThreadedTerrain, deadline: std.Io.Clock.Timestamp) !void {
-        self.mode.store(.paused, .release);
-        self.terrain.chunks.ready().set(self.io);
-        try self.parked.waitTimeout(self.io, .{ .deadline = deadline });
-        try self.check();
-    }
-
-    pub fn resumeReload(self: *ThreadedTerrain) void {
-        self.initialized.reset();
-        self.parked.reset();
-        self.mode.store(.active, .release);
-        self.resumed.set(self.io);
-        self.initialized.waitUncancelable(self.io);
-    }
-
-    /// The light the tick had in memory made into frames by the thread as the server stops, after
-    /// the last tick and before the stop's commit, so a start after it reads frames of its blocks.
-    pub fn leave(self: *ThreadedTerrain, deadline: std.Io.Clock.Timestamp) !void {
-        const lighting = self.terrain.streaming.deps.lighting;
-        while (lighting.leave()) {
-            self.terrain.chunks.ready().set(self.io);
-            try lighting.awaitHanded(deadline);
-            try self.check();
+    /// As `leave` does, a step at a time: whether light the tick had in memory is still made into
+    /// frames. That is given up at the deadline.
+    fn handsOver(self: *Terrain) bool {
+        const by = self.leave_by orelse return false;
+        const lighting = self.streaming.deps.lighting;
+        if (!self.handing or lighting.handedOut()) {
+            self.handing = lighting.leave();
+            self.again = self.again or self.handing;
+        } else if (std.Io.Clock.now(.awake, self.io).nanoseconds >= by) {
+            std.log.warn("event=light_handover_incomplete reason=Timeout", .{});
+            return false;
         }
-    }
-
-    pub fn stop(self: *ThreadedTerrain) void {
-        if (self.thread) |thread| {
-            self.mode.store(.stopped, .release);
-            self.terrain.chunks.ready().set(self.io);
-            self.resumed.set(self.io);
-            thread.join();
-            self.thread = null;
-        }
+        return self.handing;
     }
 };
 
-/// What the terrain thread is handed as a tick ends: the views, the block changes and the light the
-/// tick made, then the thread woken. Last in the tick, after what the tick changed is written.
+/// What terrain is handed as a tick ends: the views, the block changes and the light the tick made,
+/// then its bell rung. Last in the tick, after what the tick changed is written.
 pub const TickEnd = struct {
     pub const id = "lightning_rod:terrain_tick_end";
     pub const Configuration = struct {};
@@ -170,7 +144,7 @@ pub const TickEnd = struct {
     }
 
     pub fn tick(self: *TickEnd) !void {
-        // What the tick changed goes out before the terrain thread is told of it.
+        // What the tick changed goes out before terrain is told of it.
         try self.deps.changes.finish();
         self.deps.blocks.endTick(true);
         self.deps.streaming.endTick(true);

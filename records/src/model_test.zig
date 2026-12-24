@@ -264,11 +264,10 @@ const Records = struct {
         crash,
     };
     const weights = [_]struct { Operation, u8 }{
-        .{ .put, 10 },          .{ .put_batch, 12 }, .{ .bulk, 3 },  .{ .get, 8 },              .{ .prefixes, 4 },     .{ .lengths, 3 },
-        .{ .packed_get, 4 },    .{ .scan, 5 },        .{ .scan_keys, 3 },        .{ .value, 4 },        .{ .cache_edit, 14 },
-        .{ .cache_hold, 4 },    .{ .cache_release, 4 }, .{ .cache_reserve, 7 },  .{ .cache_flush, 5 },  .{ .cache_scan, 4 },
-        .{ .cache_invalidate, 3 }, .{ .cache_drain, 2 }, .{ .commit, 10 },  .{ .durable, 3 },          .{ .maintenance, 8 },  .{ .reopen, 3 },
-        .{ .crash, 2 },
+        .{ .put, 10 },          .{ .put_batch, 12 },    .{ .bulk, 3 },        .{ .get, 8 },        .{ .prefixes, 4 },         .{ .lengths, 3 },
+        .{ .packed_get, 4 },    .{ .scan, 5 },          .{ .scan_keys, 3 },   .{ .value, 4 },      .{ .cache_edit, 14 },      .{ .cache_hold, 4 },
+        .{ .cache_release, 4 }, .{ .cache_reserve, 7 }, .{ .cache_flush, 5 }, .{ .cache_scan, 4 }, .{ .cache_invalidate, 3 }, .{ .cache_drain, 2 },
+        .{ .commit, 10 },       .{ .durable, 3 },       .{ .maintenance, 8 }, .{ .reopen, 3 },     .{ .crash, 2 },
     };
 
     /// What runs while power may be lost: no holding, no reopening.
@@ -601,7 +600,7 @@ const Records = struct {
             } else {
                 const small = !retried and source.chance(10);
                 retried = false;
-                for (&entries, &key_bytes, 0..) |*entry, *bytes, index| entry.* = .{ .key = bytes, .value = self.buffer(index)[0 .. if (small) 64 else value_max] };
+                for (&entries, &key_bytes, 0..) |*entry, *bytes, index| entry.* = .{ .key = bytes, .value = self.buffer(index)[0..if (small) 64 else value_max] };
                 const kept = cursor.after_len;
                 result = self.table.scan(&cursor, entries[0..batch]) catch |err| switch (err) {
                     error.BufferTooSmall => {

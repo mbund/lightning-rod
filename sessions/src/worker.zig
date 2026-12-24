@@ -554,11 +554,9 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             }
         }
 
-        pub fn run(self: *Self, io: std.Io) !void {
-            while (try self.advance(io, null)) {}
-        }
-
-        pub fn advance(self: *Self, io: std.Io, deadline: ?std.Io.Clock.Timestamp) !bool {
+        /// One turn of everything the connections have, without waiting. False once it stopped with
+        /// every connection closed, or parked them for a reload.
+        pub fn advance(self: *Self, io: std.Io) !bool {
             self.started = true;
             {
                 const iteration = self.instruments.iteration.start();
@@ -702,7 +700,6 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 const networking = self.instruments.networking.start();
                 defer networking.end();
                 self.engine.progress(io);
-                if (deadline) |until| self.engine.poll.wakeAt(until.raw.nanoseconds);
                 try self.engine.receive(io);
                 self.engine.progress(io);
                 for (self.progress_ready, 0..) |*word, word_index| {
@@ -1070,10 +1067,7 @@ const TestHooks = struct {
     pub fn releaseConnection(_: *@This(), _: std.Io, _: network.Handle) void {
         unreachable;
     }
-    pub fn submit(_: *@This(), _: std.Io) !void {
-        unreachable;
-    }
-    pub fn poll(self: *@This(), _: std.Io, _: ?std.Io.Timeout, events: []network.Event) !usize {
+    pub fn poll(self: *@This(), _: std.Io, events: []network.Event) !usize {
         assert(self.events.len <= events.len);
         const count = self.events.len;
         @memcpy(events[0..count], self.events);

@@ -407,7 +407,7 @@ fn gap(server: *Server, random: std.Random, stop: usize) !bool {
             };
             if (keeper) {
                 _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
-            } else _ = try server.maintenance.step();
+            } else _ = try server.store.maintain();
             continue;
         }
         const progressed = try terrain.?.step(steps[server.terrain_next]);
@@ -818,7 +818,7 @@ fn replayTo(allocator: std.mem.Allocator, explorers: []const Explorer, swarm: *c
     return sameBound(straight.seed, straight.bound, null, ticks, "the replay", writer);
 }
 
-/// A bound ended the straight run: the server stops as the embedded one does. With its rows kept,
+/// A bound ended the straight run: the server stops as any does. With its rows kept,
 /// its disk, opened again with the limit lifted as an operator who freed space would, holds a whole
 /// commit, at least the last durable one, with the straight run's rows for it: the stop's own if
 /// it stopped cleanly. Whether it did.

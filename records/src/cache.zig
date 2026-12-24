@@ -5,6 +5,7 @@ pub const Table = table.Table;
 pub const Resources = table.Resources;
 pub const Workspaces = table.Workspaces;
 pub const Keeper = @import("keeper.zig").Keeper;
+pub const Disk = @import("disk.zig").Disk;
 pub const log = @import("log.zig");
 pub const Get = table.Get;
 pub const PackedRead = table.PackedRead;

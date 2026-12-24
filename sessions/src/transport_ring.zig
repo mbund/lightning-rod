@@ -1,5 +1,6 @@
 const std = @import("std");
 const network = @import("networking");
+const Bell = @import("system").loop.Bell;
 
 const linux = std.os.linux;
 const posix = std.posix;
@@ -60,10 +61,9 @@ pub const Ring = struct {
     ring: linux.IoUring,
     aborted: bool = false,
     listener: posix.socket_t,
-    wake_fd: posix.fd_t,
-    wake_bytes: [8]u8 = undefined,
-    wake_pending: bool = false,
-    wake_notified: std.atomic.Value(bool) = .init(false),
+    /// Rung by whoever has something for the connections. The kernel writes its eventfd as an
+    /// operation completes while its part goes.
+    bell: Bell = .{},
     accept_pending: bool = false,
     accepting: bool = true,
     accept_cancel_pending: bool = false,
@@ -104,12 +104,6 @@ pub const Ring = struct {
         if (ring.features & linux.IORING_FEAT_EXT_ARG == 0)
             return error.UnsupportedKernel;
 
-        const wake = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(wake) != .SUCCESS)
-            return error.WakeupUnavailable;
-
-        const wake_fd: posix.fd_t = @intCast(wake);
-        errdefer fdClose(wake_fd);
         const listening = config.inherited_listener orelse try listener(config.address, config.backlog);
         errdefer if (config.inherited_listener == null) fdClose(listening);
         // Accepted sockets inherit TCP_NODELAY. Sessions already batches sends.
@@ -124,7 +118,6 @@ pub const Ring = struct {
             .events = events,
             .ring = ring,
             .listener = listening,
-            .wake_fd = wake_fd,
         };
         return self;
     }
@@ -135,7 +128,6 @@ pub const Ring = struct {
         self.allocator.free(self.events);
         self.allocator.free(self.operations);
         fdClose(self.listener);
-        fdClose(self.wake_fd);
 
         for (self.connections) |c|
             fdClose(c.fd);
@@ -188,7 +180,7 @@ pub const Ring = struct {
     }
 
     pub fn paused(self: *Self) bool {
-        if (self.accepting or self.accept_pending or self.accept_cancel_pending or self.wake_pending or self.event_count != 0) return false;
+        if (self.accepting or self.accept_pending or self.accept_cancel_pending or self.event_count != 0) return false;
         return self.free_operations == self.operations.len;
     }
 
@@ -256,62 +248,18 @@ pub const Ring = struct {
     }
 
     pub fn notify(self: *Self, io: std.Io) void {
-        _ = io;
-        if (self.wake_notified.swap(true, .acq_rel)) return;
-        const value: u64 = 1;
-
-        while (true) {
-            const result = linux.write(self.wake_fd, std.mem.asBytes(&value).ptr, @sizeOf(u64));
-
-            switch (linux.errno(result)) {
-                .INTR => continue,
-                .AGAIN => return,
-                .SUCCESS => {
-                    assert(result == @sizeOf(u64));
-                    return;
-                },
-                else => unreachable,
-            }
-        }
+        self.bell.set(io);
     }
 
-    pub fn poll(self: *Self, io: std.Io, deadline: ?std.Io.Timeout, out: []network.Event) !usize {
+    /// Starts what is queued and gives what completed, without waiting for either. With no events
+    /// to give, nothing was left to start or to collect.
+    pub fn poll(self: *Self, io: std.Io, out: []network.Event) !usize {
         assert(out.len != 0);
-        var count = self.takeEvents(out);
-        self.stage();
-        var completed: usize = 0;
-        if (count == 0) {
-            completed = try self.reap();
-            count = self.takeEvents(out);
-        }
-        const wait = count == 0 and completed == 0 and !self.paused();
-        try self.exchange(io, deadline, wait);
-        if (count == 0) {
-            _ = try self.reap();
-            count = self.takeEvents(out);
-        }
-        assert(count <= out.len);
-        return count;
-    }
-
-    fn exchange(self: *Self, io: std.Io, deadline: ?std.Io.Timeout, wait: bool) !void {
-        if (!wait and self.ring.sq_ready() == 0) return;
-        var timeout: linux.kernel_timespec = undefined;
-        var arguments: linux.io_uring_getevents_arg = .{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = 0 };
-
-        if (wait) if (deadline) |value| if (value.toDurationFromNow(io)) |duration| {
-            const ns = @max(@as(i96, 0), duration.raw.nanoseconds);
-            timeout = .{ .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
-            arguments.ts = @intFromPtr(&timeout);
-        };
-
-        const submitted = self.ring.flush_sq();
-        const flags: u32 = if (wait) linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG else 0;
-        const result = linux.syscall6(.io_uring_enter, @intCast(self.ring.fd), submitted, @intFromBool(wait), flags, @intFromPtr(&arguments), @sizeOf(linux.io_uring_getevents_arg));
-
-        switch (linux.errno(result)) {
-            .SUCCESS, .TIME, .INTR => {},
-            else => return error.RingFailure,
+        while (true) {
+            const count = self.takeEvents(out);
+            try self.submit(io);
+            if (count != 0) return count;
+            if (try self.reap() == 0) return 0;
         }
     }
 
@@ -326,17 +274,21 @@ pub const Ring = struct {
         return got;
     }
 
-    pub fn submit(self: *Self, io: std.Io) !void {
-        self.stage();
-        try self.exchange(io, null, false);
+    /// Starts every operation queued, however many more there are than the ring takes at once.
+    pub fn submit(self: *Self, _: std.Io) !void {
+        while (true) {
+            self.stage();
+            if (self.ring.sq_ready() == 0) return;
+            const result = linux.io_uring_enter(self.ring.fd, self.ring.flush_sq(), 0, 0, null);
+            switch (linux.errno(result)) {
+                .SUCCESS, .INTR => {},
+                else => return error.RingFailure,
+            }
+            if (self.pending_head == null) return;
+        }
     }
 
     fn stage(self: *Self) void {
-        if (self.accepting and !self.wake_pending) {
-            _ = self.ring.read(wake_tag, self.wake_fd, .{ .buffer = &self.wake_bytes }, 0) catch return;
-            self.wake_pending = true;
-        }
-
         if ((!self.accepting or self.freeConn() == null) and self.accept_pending and !self.accept_cancel_pending) {
             _ = self.ring.cancel(cancel_tag_base - 1, accept_tag, 0) catch return;
             self.accept_cancel_pending = true;
@@ -414,14 +366,6 @@ pub const Ring = struct {
     fn complete(self: *Self, cqe: linux.io_uring_cqe) void {
         if (cqe.user_data == cancel_tag_base - 1) {
             self.accept_cancel_pending = false;
-            return;
-        }
-
-        if (cqe.user_data == wake_tag) {
-            assert(cqe.res == self.wake_bytes.len);
-            // Acquire publications from producers whose notifications were coalesced.
-            _ = self.wake_notified.swap(false, .acq_rel);
-            self.wake_pending = false;
             return;
         }
 
@@ -606,8 +550,8 @@ pub const Ring = struct {
     }
 
     const accept_tag = std.math.maxInt(u64);
-    const wake_tag = accept_tag - 1;
-    const cancel_tag_base = wake_tag - std.math.maxInt(u32);
+
+    const cancel_tag_base = accept_tag - 1 - std.math.maxInt(u32);
 
     fn cancelTag(i: usize) u64 {
         return cancel_tag_base + i;

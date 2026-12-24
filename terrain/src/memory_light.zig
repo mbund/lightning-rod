@@ -1661,11 +1661,6 @@ pub const MemoryLight = struct {
         return self.handed_out.isSet();
     }
 
-    /// Waits until the light handed as the server stops is all made into frames.
-    pub fn awaitHanded(self: *MemoryLight, deadline: std.Io.Clock.Timestamp) !void {
-        try self.handed_out.waitTimeout(self.owner.deps.chunks.io, .{ .deadline = deadline });
-    }
-
     /// Terrain thread. Whether a column's frame is on its way: asked for and not answered yet, or
     /// its light handed and the frame not made yet.
     pub fn awaited(self: *MemoryLight, key: Key) bool {

@@ -232,6 +232,8 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         waiting: [std.enums.values(Wait).len]Waiters = @splat(.{}),
         resources_ready: bool = true,
         external_ready: bool = true,
+        /// How many events the last look at the transport gave.
+        received: usize = 0,
         transport_waiting: system.IndexSet,
         /// Connections with Play output written since it was last encrypted.
         unsealed: system.IndexSet,
@@ -840,16 +842,13 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         pub fn receive(self: *Self, io: std.Io) !void {
-            const timeout: ?std.Io.Timeout = if (self.poll.deadline) |nanoseconds|
-                .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = nanoseconds } } }
-            else
-                null;
             const count = blk: {
                 const polling = self.instruments.poll.start();
                 defer polling.end();
-                break :blk try self.networking.poll(io, timeout, self.events);
+                break :blk try self.networking.poll(io, self.events);
             };
             assert(count <= self.events.len);
+            self.received = count;
             self.external_ready = true;
 
             for (self.events[0..count]) |event| {

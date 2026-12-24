@@ -102,6 +102,7 @@ pub fn build(b: *std.Build) void {
         .{ .directory = "protocols" },
         .{ .directory = "metrics" },
         .{ .directory = "host" },
+        .{ .directory = "test/server" },
         // Every supported release by default. The suites that depend on the protocol
         // catalog run again with the one release a minimal server selects.
         .{ .directory = "players" },

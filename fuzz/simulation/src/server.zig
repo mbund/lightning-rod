@@ -17,7 +17,8 @@ const entities = @import("entities");
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
-const Generation = @import("terrain").generation.Generation;
+const GenerationWorker = @import("chunks").GenerationWorker;
+const loop = lightning_rod.system.loop;
 const Tape = @import("tape.zig").Tape;
 
 /// With --stream, the terrain work a server does beside the simulation, done on the same thread
@@ -169,10 +170,7 @@ pub const Sink = struct {
     pub fn releaseConnection(_: *Sink, _: std.Io, _: network.Handle) void {
         unreachable;
     }
-    pub fn submit(_: *Sink, _: std.Io) !void {
-        unreachable;
-    }
-    pub fn poll(_: *Sink, _: std.Io, _: ?std.Io.Timeout, _: []network.Event) !usize {
+    pub fn poll(_: *Sink, _: std.Io, _: []network.Event) !usize {
         unreachable;
     }
 };
@@ -255,14 +253,14 @@ pub const Server = struct {
     /// What the store counts of what it writes, and the log that keeps rows between commits if there is one.
     store_metrics: lightning_rod.metrics.Registry,
     keeper: *lightning_rod.records.Keeper,
-    maintenance: lightning_rod.storage.Maintenance,
     /// The page cache belongs to the file, so descriptors of our own can drop it.
     cached_files: [2]?std.Io.File = .{ null, null },
     sink: Sink = .{},
     catalog: protocols.Default,
     service: *sessions.Service,
     simulation: *Simulation,
-    generation: ?*Generation = null,
+    /// The parts beside the tick, on threads of their own unless the server is stepped.
+    apart: Apart = .{},
     terrain: Terrain = undefined,
     /// The terrain step a stepped server takes next.
     terrain_next: usize = 0,
@@ -280,6 +278,29 @@ pub const Server = struct {
 
     pub const Start = enum { fresh, restart };
 
+    /// The disk's part, and generation for what terrain reads ahead of the tick, which steps terrain
+    /// itself. A server has terrain and its network apart as well.
+    const Apart = struct {
+        disk: lightning_rod.records.Disk = undefined,
+        worker: GenerationWorker = undefined,
+        parts: [2]loop.Part = undefined,
+        loops: loop.Loops = .{ .io = undefined, .parts = &.{} },
+
+        fn start(self: *Apart, server: *Server) !void {
+            self.disk = .{ .keeper = server.keeper };
+            self.worker = .{ .queue = server.simulation.get(Chunks).generation };
+            self.parts = .{ self.worker.part(0), self.disk.part() };
+            self.loops = .{ .io = server.io, .parts = &self.parts };
+            try self.disk.start(true);
+            try self.loops.start();
+        }
+
+        /// From then on whoever waits for the keeper steps it.
+        fn stop(self: *Apart) void {
+            self.loops.rest(null) catch {};
+        }
+    };
+
     /// Startup, in place: fresh, the players are placed as the scene has them, and restarted, the
     /// checkpoint has them.
     pub fn open(self: *Server, allocator: std.mem.Allocator, io: std.Io, options: Setup, count: usize, mode: Mode, path: []const u8, start: Start, fuzzed: bool) !void {
@@ -291,7 +312,7 @@ pub const Server = struct {
         self.cached_files = .{ null, null };
         self.turns = options.turns;
         self.sink = .{};
-        self.generation = null;
+        self.apart = .{};
         self.halted = .{};
         self.damage = options.damage orelse &self.halted;
         const backing = self.memory.allocator("tick-bench");
@@ -309,7 +330,6 @@ pub const Server = struct {
         errdefer self.store.deinit();
         // Rows go through the log, committed every tick, as a server keeps them.
         self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit, .ring_bytes = options.ring_bytes });
-        self.maintenance = .{ .store = &self.store };
         errdefer self.keeper.close();
         errdefer for (self.cached_files) |file| if (file) |open_file| open_file.close(io);
         if (options.drop_page_cache) for (&self.cached_files, [_][]const u8{ "", ".wal" }) |*file, suffix| {
@@ -376,18 +396,7 @@ pub const Server = struct {
         const visibility = simulation.get(Visibility);
         const layer = simulation.get(Policy).layer;
         if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = self.handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
-        // Streaming asks for chunks the tick never reads, which only a worker generates, as the
-        // server's do.
-        if (options.stream) self.generation = try Generation.init(backing, io, simulation.get(Chunks).generation, if (options.stepped) 0 else 1);
-        errdefer if (self.generation) |worker| worker.deinit();
-        if (self.generation) |worker| try worker.start();
-        errdefer if (self.generation) |worker| worker.stop();
-        if (options.stepped) {
-            try self.keeper.startStepped();
-        } else {
-            try self.maintenance.start();
-            try self.keeper.start();
-        }
+        if (options.stepped) try self.keeper.start() else try self.apart.start(self);
         self.memory.seal();
         self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
         if (options.stream) {
@@ -428,18 +437,15 @@ pub const Server = struct {
     }
 
     /// Terrain, which reads through the keeper, then generation. Crashed, the keeper leaves the
-    /// files as a crash would, committing nothing more. Stopping, the keeper runs on until
-    /// `stopKeeper`.
+    /// files as a crash would, committing nothing more. Stopping, the keeper is stepped by
+    /// whoever waits for it until `stopKeeper`.
     pub fn stopThreads(self: *Server, crashed: bool) void {
         if (streamed == &self.terrain) {
             streamed = null;
             self.terrain.stop();
         }
-        if (self.generation) |worker| worker.stop();
-        if (crashed) {
-            self.keeper.abandon();
-            self.maintenance.stop();
-        }
+        self.apart.stop();
+        if (crashed) self.keeper.abandon();
     }
 
     /// The keeper last, after the simulation's stop commit went through it and nothing after it
@@ -452,7 +458,6 @@ pub const Server = struct {
         if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
         self.keeper.stop();
         try self.keeper.check();
-        self.maintenance.stop();
     }
 
     /// A stop that failed failed of a full disk or a full WAL, which halts it as in a tick, to be
@@ -483,7 +488,7 @@ pub const Server = struct {
         return null;
     }
 
-    /// Stops after a bound ended its run, as the embedded server does: terrain makes frames of the
+    /// Stops after a bound ended its run, as a server does: terrain makes frames of the
     /// light in memory, the stop's commit goes through the keeper, and the keeper settles it. A
     /// full disk or a full WAL halts as damage does, writing nothing more: the server is let go as a
     /// crash would leave it. So is one whose stop failed. Whether it stopped cleanly.
@@ -498,7 +503,6 @@ pub const Server = struct {
             break :clean true;
         };
         if (!clean) return self.letGo();
-        self.maintenance.stop();
         self.release();
         return true;
     }
@@ -508,7 +512,6 @@ pub const Server = struct {
     pub fn letGo(self: *Server) bool {
         self.stopThreads(true);
         if (self.simulation.state != .closed) self.simulation.abandon(deadline(self.io)) catch {};
-        self.maintenance.stop();
         self.release();
         return false;
     }
@@ -524,7 +527,6 @@ pub const Server = struct {
             timing.restarts += 1;
         };
         self.simulation.deinit(self.backing);
-        if (self.generation) |worker| worker.deinit();
         self.service.deinit();
         self.catalog.deinit(self.backing);
         for (self.cached_files) |file| if (file) |open_file| open_file.close(self.io);
@@ -543,7 +545,6 @@ pub const Server = struct {
             _ = self.letGo();
             return;
         };
-        self.maintenance.stop();
         self.release();
     }
 
@@ -633,7 +634,7 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
         if (recording) |target| try target.keepInputs(simulation.inputs.record());
     }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
-    if (streamed) |terrain| if (!stepping) try terrain.poll();
+    if (streamed) |terrain| if (!stepping) try terrain.pass();
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     if (waits) |measured| if (streamed) |terrain| try measured.observe(simulation, terrain);

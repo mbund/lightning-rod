@@ -52,7 +52,6 @@ const rolling_disks = 1 + crash_modes.len + 1 + again_max + 2;
 const Rolling = struct {
     deterministic: DeterministicIo,
     world: World = undefined,
-    maintenance: storage.Maintenance = undefined,
     damage: storage.Damage = .{},
     prng: std.Random.DefaultPrng,
     model: Model = .{},
@@ -72,9 +71,8 @@ const Rolling = struct {
         options.damage = &self.damage;
         try self.world.openWith(self.deterministic.io(), options);
         errdefer self.world.close();
-        self.maintenance = .{ .store = &self.world.store };
         try self.states.append(testing.allocator, self.model);
-        try self.world.keeper.startStepped();
+        try self.world.keeper.start();
         self.running = true;
     }
 
@@ -98,7 +96,7 @@ const Rolling = struct {
         _ = try self.world.store.commit(self.tick);
         try self.states.append(testing.allocator, self.model);
         for (0..1 + random.uintLessThan(usize, 3)) |_| _ = keeper.step(1 + random.uintLessThan(usize, 8));
-        while (try self.maintenance.step() == .progressed) {}
+        while (try self.world.store.maintain() == .progressed) {}
         try self.deterministic.io().sleep(.fromMilliseconds(50), .awake);
         try keeper.check();
         if (keeper.settled_end != settled) {
@@ -280,7 +278,7 @@ fn goOn(recovered: *World, recovered_disk: *SimulatedDisk, held: u64, from: Mode
 /// Three ticks written and made durable, then a crash in a mode the salt chooses: the disk it
 /// leaves. The keeper is abandoned, as a crash leaves it.
 fn writeAndCrash(world: *World, disk: *SimulatedDisk, model: *Model, random: std.Random, count: *u32, tick: *u64, salt: u64) !*SimulatedDisk {
-    try world.keeper.startStepped();
+    try world.keeper.start();
     for (0..3) |_| {
         try writeFew(&world.tables, model, random, count);
         tick.* += 1;

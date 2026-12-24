@@ -54,7 +54,6 @@ pub const PlayInputEffect = input.PlayEffect;
 pub const Keepalive = protocol.Keepalive;
 pub const Disposition = engine.Disposition;
 
-pub const Threaded = @import("threaded.zig").Threaded;
-pub const Embedded = @import("embedded.zig").Embedded;
+pub const Network = @import("network.zig").Network;
 pub const World = @import("plugin.zig").World;
 pub const Routing = @import("plugin.zig").Routing;

@@ -10,6 +10,8 @@
         .reload = .{ .path = "../reload" },
         .reload_execve = .{ .path = "../reload_execve" },
         .sessions = .{ .path = "../sessions" },
+        .chunks = .{ .path = "../chunks" },
+        .terrain = .{ .path = "../terrain" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

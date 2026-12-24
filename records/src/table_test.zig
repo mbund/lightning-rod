@@ -268,4 +268,3 @@ test "compound record changes exclude concurrent commits" {
     try std.testing.expectEqualStrings("moved", block[0..lengths[0].?]);
     try std.testing.expectEqualStrings("moved", inventory[0..lengths[1].?]);
 }
-

@@ -2,6 +2,7 @@ const std = @import("std");
 const execve = @import("reload_execve");
 
 pub const Process = @import("process.zig").Process;
+pub const Parts = @import("parts.zig").Parts;
 
 pub const timing = @import("timing.zig");
 pub const Startup = timing.Startup;

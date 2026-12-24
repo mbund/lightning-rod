@@ -1,5 +1,6 @@
 const std = @import("std");
 const system = @import("system");
+const Bell = system.loop.Bell;
 const network = @import("networking");
 const engine = @import("engine.zig");
 const framing = @import("framing.zig");
@@ -150,7 +151,7 @@ pub const Service = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     credit: []std.atomic.Value(u64),
     disconnects: []std.atomic.Value(u32),
-    output_notifications: [16]?*std.Io.Event = @splat(null),
+    output_notifications: [16]?*Bell = @splat(null),
     output_notification_mutex: std.Io.Mutex = .init,
     releases: []std.atomic.Value(u32),
     departed: []std.atomic.Value(u32),
@@ -1003,7 +1004,7 @@ pub const Service = struct {
     }
 
     /// The event must remain valid until unsubscribeOutput returns.
-    pub fn subscribeOutput(self: *Service, event: *std.Io.Event) !void {
+    pub fn subscribeOutput(self: *Service, event: *Bell) !void {
         self.output_notification_mutex.lockUncancelable(self.io);
         defer self.output_notification_mutex.unlock(self.io);
         for (self.output_notifications) |previous| if (previous == event) return error.DuplicateOutputSubscription;
@@ -1014,7 +1015,7 @@ pub const Service = struct {
         return error.OutputSubscriptionCapacity;
     }
 
-    pub fn unsubscribeOutput(self: *Service, event: *std.Io.Event) void {
+    pub fn unsubscribeOutput(self: *Service, event: *Bell) void {
         self.output_notification_mutex.lockUncancelable(self.io);
         defer self.output_notification_mutex.unlock(self.io);
         for (&self.output_notifications) |*slot| if (slot.* == event) {
@@ -1286,14 +1287,14 @@ pub const Service = struct {
     const event_record_bytes = 1 + 8 + 4 + 16 + 16 + 3 + 4;
 
     fn recordEvent(self: *const Service, writer: *std.Io.Writer, event: Event) !void {
-        try writer.writeByte(@intFromEnum(event));
+        try writer.writeByte(@backingInt(event));
         switch (event) {
             .joined => |joined| {
                 try writeHandle(writer, joined.handle);
                 try writer.writeInt(i32, joined.protocol, .little);
                 try writer.writeInt(u128, joined.uuid, .little);
                 try writer.writeAll(&joined.name);
-                try writer.writeAll(&.{ joined.name_len, @intFromEnum(joined.cause), @intFromBool(joined.ready) });
+                try writer.writeAll(&.{ joined.name_len, @backingInt(joined.cause), @intFromBool(joined.ready) });
                 try writer.writeAll(std.mem.asBytes(&self.profiles[joined.handle.index]));
             },
             .input => |input| {

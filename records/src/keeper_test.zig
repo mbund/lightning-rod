@@ -27,7 +27,9 @@ test "rows handed to the keeper are read back at once, and a copy of the files h
         var world: World = undefined;
         try world.open(io);
         defer world.close();
-        try world.keeper.start();
+        var running: keeper_test_fixture.Apart = undefined;
+        try running.start(&world);
+        defer running.stop();
         var model: Model = .{};
         var count: u32 = 0;
         // Every commit's state, to find which one a copy holds.
@@ -70,17 +72,21 @@ test "rows handed to the keeper are read back at once, and a copy of the files h
             try testing.expect(held >= waited and held <= tick);
             try expectHolds(&copy.tables, &states.items[held]);
             // It goes on from there.
-            try copy.keeper.start();
+            var further_running: keeper_test_fixture.Apart = undefined;
+            try further_running.start(&copy);
+            defer further_running.stop();
             var further = states.items[held];
             var later: u32 = 1 << 24;
             for (0..10) |_| try write(&copy.tables, &further, random, &later);
             try copy.store.waitDurable(try copy.store.commit(held + 1));
             try expectHolds(&copy.tables, &further);
+            further_running.stop();
             copy.keeper.stop();
             try copy.keeper.check();
             try expectHolds(&copy.tables, &further);
         }
         try expectHolds(&world.tables, &model);
+        running.stop();
         world.keeper.stop();
         try world.keeper.check();
         try expectHolds(&world.tables, &model);
@@ -135,8 +141,7 @@ test "a stepped keeper leaves a whole commit, at least the last synced but for t
             // A small WAL, so the store commits its pages and maintenance replaces the WAL.
             try world.openSized(io, 256, 64 * 1024);
             defer world.close();
-            var maintenance: storage.Maintenance = .{ .store = &world.store };
-            try world.keeper.startStepped();
+            try world.keeper.start();
             cuts.keeper = world.keeper;
             deterministic.disk.hook = cuts.hook();
             defer deterministic.disk.hook = null;
@@ -150,7 +155,7 @@ test "a stepped keeper leaves a whole commit, at least the last synced but for t
                 try states.append(testing.allocator, model);
                 // The keeper and maintenance take their turns between the ticks, as many as drawn.
                 for (0..random.uintLessThan(usize, 4)) |_| _ = world.keeper.step(1 + random.uintLessThan(usize, 8));
-                for (0..random.uintLessThan(usize, 3)) |_| _ = try maintenance.step();
+                for (0..random.uintLessThan(usize, 3)) |_| _ = try world.store.maintain();
                 if (random.uintLessThan(u8, 30) == 0) try expectHolds(&world.tables, &model);
                 if (random.uintLessThan(u8, 40) == 0) try world.store.waitDurable(world.store.lastCommit());
             }
@@ -193,7 +198,7 @@ test "commits with no rows after one with none are durable unsynced, and a cut t
         var world: World = undefined;
         try world.open(io);
         defer world.close();
-        try world.keeper.startStepped();
+        try world.keeper.start();
         var count: u32 = 0;
         for (1..41) |tick| {
             if (tick == 1 or tick == 5) for (0..4) |_| try write(&world.tables, &model, random, &count);
@@ -279,8 +284,7 @@ test "a tick whose pages would fill the WAL halts before its marker, and the sam
     const resources = try records.Resources.init(allocator, deterministic.io(), .{ .readers = 1, .writers = 1 });
     defer resources.deinit();
     const table = records.Table.init(try store.openSpace("first"), resources);
-    try keeper.startStepped();
-    var maintenance: storage.Maintenance = .{ .store = &store };
+    try keeper.start();
     var key: [8]u8 = undefined;
     var value: [2048]u8 = undefined;
     var wanted: [2048]u8 = undefined;
@@ -294,7 +298,7 @@ test "a tick whose pages would fill the WAL halts before its marker, and the sam
     var number: usize = before;
     while (number < 64 * wal_pages and !keeper.failed.load(.acquire)) : (number += 1) {
         try table.put(keyOf(&key, number), valueOf(&value, number, 2));
-        _ = try maintenance.step();
+        _ = try store.maintain();
         while (keeper.step(std.math.maxInt(usize))) {}
     }
     try testing.expectError(error.NoSpace, keeper.check());
@@ -326,7 +330,9 @@ test "threads hand rows over at once and none is lost" {
     var world: World = undefined;
     try world.open(io);
     defer world.close();
-    try world.keeper.start();
+    var running: keeper_test_fixture.Apart = undefined;
+    try running.start(&world);
+    defer running.stop();
     const Writer = struct {
         table: records.Table,
         first: usize,
@@ -370,6 +376,7 @@ test "threads hand rows over at once and none is lost" {
         for ([_]usize{ round, round -| 1, round + 1 }) |candidate| found = found or std.mem.eql(u8, valueOf(&wanted, number, @intCast(candidate)), bytes[0..length]);
         try testing.expect(found);
     };
+    running.stop();
     world.keeper.stop();
     try world.keeper.check();
 }
@@ -509,8 +516,8 @@ test "a stepped keeper never waits on a slow sync: reads, rows and commits go on
         // A small WAL, so the store commits its pages and the log rolls many times.
         try world.openWith(io, .{ .wal_pages = 256, .checkpoint_bytes = 64 * 1024, .simulated = deterministic.disk });
         defer world.close();
-        var maintenance: storage.Maintenance = .{ .store = &world.store };
-        try world.keeper.startStepped();
+
+        try world.keeper.start();
         const segment_before = world.keeper.log.segment;
         var count: u32 = 0;
         for (1..400) |tick| {
@@ -526,7 +533,7 @@ test "a stepped keeper never waits on a slow sync: reads, rows and commits go on
             try world.keeper.check();
             try testing.expect(std.Io.Clock.now(.awake, io).nanoseconds - before < std.time.ns_per_ms);
             // Maintenance has a thread of its own, which goes on while it can.
-            while (try maintenance.step() == .progressed) {}
+            while (try world.store.maintain() == .progressed) {}
             try io.sleep(.fromMilliseconds(50), .awake);
         }
         // The log rolled and the store committed its pages again and again.
@@ -536,4 +543,38 @@ test "a stepped keeper never waits on a slow sync: reads, rows and commits go on
         try world.keeper.check();
         try expectHolds(&world.tables, &model);
     }
+}
+
+test "the disk part sleeps once nothing is left to do, though a slow sync holds its maintenance up" {
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = 3, .faults = .{ .sync_ns = 100 * std.time.ns_per_ms } });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    // A small WAL, so the store commits its pages and is copied again and again.
+    try world.openWith(io, .{ .wal_pages = 256, .checkpoint_bytes = 64 * 1024, .simulated = deterministic.disk });
+    defer world.close();
+    var disk: records.Disk = .{ .keeper = world.keeper };
+    const part = disk.part();
+    try disk.start(false);
+    try part.begin(part.context);
+    var model: Model = .{};
+    var count: u32 = 0;
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (1..200) |tick| {
+        try write(&world.tables, &model, prng.random(), &count);
+        _ = try world.store.commit(tick);
+        // A step that says it did nothing leaves its bell unrung, or its loop would never sleep.
+        // One that worked may ring it once more, as a commit does.
+        var rounds: usize = 0;
+        while (disk.bell.hear()) : (rounds += 1) {
+            try testing.expect(rounds < 16);
+            while ((try part.step(part.context, .{ .rung = true, .resting = false })).worked) {}
+        }
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    while (!(try part.step(part.context, .{ .rung = true, .resting = true })).rested) try io.sleep(.fromMilliseconds(50), .awake);
+    part.end(part.context);
+    world.keeper.stop();
+    try world.keeper.check();
+    try expectHolds(&world.tables, &model);
 }

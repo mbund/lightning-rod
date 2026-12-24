@@ -1,16 +1,16 @@
 .{
-    .fingerprint = 0x4f94bb2101043318,
-    .name = .lightning_rod_embedded_profile,
+    .fingerprint = 0xbc57b4e8064356b,
+    .name = .lightning_rod_server,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .host = .{ .path = "../host" },
-        .reload = .{ .path = "../reload" },
         .lightning_rod = .{ .path = ".." },
+        .reload = .{ .path = "../reload" },
+        .storage = .{ .path = "../storage" },
+        .records = .{ .path = "../records" },
+        .host = .{ .path = "../host" },
         .sessions = .{ .path = "../sessions" },
         .vanilla = .{ .path = "../vanilla" },
-        .chunks = .{ .path = "../chunks" },
-        .terrain = .{ .path = "../terrain" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

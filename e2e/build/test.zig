@@ -81,7 +81,6 @@ pub const Test = struct {
         if (std.mem.eql(u8, name, "e2e_profile")) return self.e2e.builder.dependency("e2e_profile", .{
             .target = self.target,
             .optimize = self.optimize,
-            .@"single-threaded" = self.single_threaded,
         }).module("e2e_profile");
         for (standard_modules) |standard| {
             if (!std.mem.eql(u8, standard.name, name)) continue;
@@ -196,7 +195,6 @@ pub fn add(b: *std.Build, options: Options) *Test {
     const e2e = b.dependency(options.dependency, .{
         .target = target,
         .optimize = optimize,
-        .@"single-threaded" = single_threaded,
     });
     const sources = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.root.joinString(b.allocator, "client") catch @panic("OOM"), b.allocator) catch
         std.debug.panic("A test keeps its Java fixtures in client/", .{});

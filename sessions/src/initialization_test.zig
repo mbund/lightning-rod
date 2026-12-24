@@ -44,10 +44,7 @@ const Hooks = struct {
     pub fn releaseConnection(_: *Hooks, _: std.Io, _: network.Handle) void {
         unreachable;
     }
-    pub fn submit(_: *Hooks, _: std.Io) !void {
-        unreachable;
-    }
-    pub fn poll(_: *Hooks, _: std.Io, _: ?std.Io.Timeout, _: []network.Event) !usize {
+    pub fn poll(_: *Hooks, _: std.Io, _: []network.Event) !usize {
         unreachable;
     }
 };

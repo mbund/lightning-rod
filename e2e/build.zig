@@ -20,7 +20,6 @@ pub const addSuite = suite_build.add;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const single_threaded = b.option(bool, "single-threaded", "Run all fixture services on the simulation owner") orelse false;
     const protocol_catalog = b.dependency("protocols", .{}).module("catalog");
 
     const runner = b.addExecutable(.{
@@ -54,13 +53,10 @@ pub fn build(b: *std.Build) void {
         imports[index] = .{ .name = name, .module = b.dependency(name, .{ .target = target, .optimize = optimize }).module(name) };
     }
     imports[names.len] = .{ .name = "vanilla", .module = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6") };
-    imports[names.len + 1] = .{ .name = "e2e_profile", .module = b.dependency("e2e_profile", .{ .target = target, .optimize = optimize, .@"single-threaded" = single_threaded }).module("e2e_profile") };
+    imports[names.len + 1] = .{ .name = "e2e_profile", .module = b.dependency("e2e_profile", .{ .target = target, .optimize = optimize }).module("e2e_profile") };
     imports[names.len + 2] = .{ .name = "wire_1_21_5", .module = b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_5") };
     imports[names.len + 3] = .{ .name = "minecraft_model", .module = b.dependency("minecraft_model", .{ .target = target, .optimize = optimize }).module("minecraft_model") };
-    const execution = b.addOptions();
-    execution.addOption(bool, "single_threaded", single_threaded);
     const harness = b.addModule("e2e", .{ .root_source_file = b.path("src/lib.zig"), .target = target, .optimize = optimize, .imports = &imports });
-    harness.addOptions("execution", execution);
 
     // A test server selects its protocols for the packet layer and the harness. Standalone, this
     // package selects every release for its own checks, as servers do by default.

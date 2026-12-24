@@ -5,7 +5,6 @@ const format = @import("format.zig");
 const backend = @import("io.zig");
 const wal_index = @import("index.zig");
 pub const system = @import("system");
-pub const Maintenance = @import("maintenance.zig").Maintenance;
 
 const assert = std.debug.assert;
 pub const Error = format.Error;
@@ -324,7 +323,13 @@ pub const Resources = struct {
     buffer_owner: u64 = 0,
     maintenance_available: std.Io.Condition = .init,
     maintenance_owner: std.atomic.Value(u64) = .init(0),
-    background: std.atomic.Value(?*Maintenance) = .init(null),
+    /// Rung for whoever polls maintenance as a commit gives it work, and as what it was held up by is
+    /// let go, where `held_up` says it was.
+    maintainer: std.atomic.Value(?*system.loop.Bell) = .init(null),
+    held_up: std.atomic.Value(bool) = .init(false),
+    /// The thread whose step ends with maintenance, 0 for none. What it lets go itself that
+    /// maintenance sees: rung for that too, it would never sleep.
+    maintaining: std.atomic.Value(std.Thread.Id) = .init(0),
     next_token: u64 = 1,
     stores: usize = 0,
     mutex: std.Io.Mutex = .init,
@@ -370,7 +375,7 @@ pub const Resources = struct {
     }
 
     pub fn deinit(self: *Resources) void {
-        assert(self.background.load(.acquire) == null);
+        assert(self.maintainer.load(.acquire) == null);
         assert(self.stores == 0 and self.maintenance_owner.load(.acquire) == 0 and self.buffer_owner == 0);
         for (self.cache) |entry| assert(entry.pins.load(.monotonic) == 0);
         const allocator = self.allocator;
@@ -458,9 +463,8 @@ pub const Resources = struct {
     }
 
     fn notifyMaintenance(self: *Resources) void {
-        if (self.background.load(.acquire)) |worker| {
-            if (worker.blocked.load(.acquire)) worker.notify();
-        }
+        if (!self.held_up.load(.acquire) or self.maintaining.load(.monotonic) == std.Thread.getCurrentId()) return;
+        if (self.maintainer.load(.acquire)) |bell| bell.set(self.io);
     }
 
     fn releaseReader(self: *Resources, reader: *Reader) void {
@@ -2384,7 +2388,7 @@ pub const Store = struct {
         self.committed_end = self.end;
         self.commits.add(1);
         publishing.end();
-        if (self.resources.background.load(.acquire)) |worker| worker.notify();
+        if (self.resources.maintainer.load(.acquire)) |bell| bell.set(self.io);
         return @fromBackingInt(@intCast(self.saved.sequence));
     }
 
@@ -2503,6 +2507,28 @@ pub const Store = struct {
     pub fn maintenanceBudget(self: *const Store) MaintenanceBudget {
         const maximum = self.maintenance_work.maximum(1) catch unreachable;
         return .{ .index_entries = maximum.operations, .pages = maximum.bytes / page_size };
+    }
+
+    /// One poll of maintenance by whoever takes `maintainer`'s rings, which is rung once what holds it
+    /// up is let go.
+    pub fn maintain(self: *Store) Error!MaintenanceResult {
+        self.resources.held_up.store(true, .release);
+        const result = try self.pollMaintenance(self.maintenanceBudget());
+        if (result != .pending) self.resources.held_up.store(false, .release);
+        return result;
+    }
+
+    /// Whether no I/O of maintenance or of the WAL's syncs is under way, looked at without beginning
+    /// more maintenance: whoever polls it may then be another thread.
+    pub fn quiet(self: *Store) Error!bool {
+        try self.progress();
+        const guard = self.tryEnter() orelse return false;
+        defer guard.end();
+        if (self.maintenance_io.active and !(self.maintenance_io.poll() catch |err| {
+            self.failed = true;
+            return self.writeFailure(err, self.maintenanceFile());
+        })) return false;
+        return !self.wal_sync.active;
     }
 
     /// Never wait for an I/O completion or a contended lock. Every index visit consumes budget.
@@ -2779,7 +2805,6 @@ pub const Store = struct {
             child.store.deinit();
             self.allocator.destroy(child);
         }
-        if (self.resources.background.load(.acquire)) |worker| assert(worker.store != self);
         assert(self.inflight_reads == 0 and self.retired_reads == 0 and self.writer == 0 and self.owner.load(.acquire) == 0);
         {
             const cache = self.resources.acquire(self.io);

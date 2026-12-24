@@ -4,6 +4,8 @@ const protocols_build = @import("protocols");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The server's tests take its client alone, and only a root build selects protocols.
+    if (b.dep_prefix.len != 0) return;
     const core = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize });
     const vanilla = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6");
     const protocols = protocols_build.select(b, target, optimize, "");

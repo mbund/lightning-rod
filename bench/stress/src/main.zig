@@ -1,15 +1,12 @@
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Chunks = @import("chunks").Chunks;
-const Generation = @import("terrain").generation.Generation;
 const Inventories = @import("inventories").Inventories;
 const Lighting = @import("terrain").lighting.Lighting;
 const Players = @import("players").players.Players;
 const RegionDebug = @import("replication").region_debug.RegionDebug;
 const Streaming = @import("terrain").streaming.Streaming;
-const ThreadedTerrain = @import("terrain").terrain.ThreadedTerrain;
 const connection_plugins = @import("connection").plugins;
 const sessions = @import("sessions");
 const protocols = @import("protocols");
@@ -65,7 +62,7 @@ const session_plugins_type = @TypeOf(lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(protocols.Handshake, .{}),
     connection_plugins(@as(*protocols.Default, undefined)),
 }));
-const Network = sessions.Threaded(protocols.Endpoint, session_plugins_type, sessions.SingleSimulation);
+const Network = sessions.Network(protocols.Endpoint, session_plugins_type, sessions.SingleSimulation);
 const Process = host.Process(@TypeOf(plugins), Network);
 
 pub fn main(init: std.process.Init) !void {
@@ -265,20 +262,9 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     }, .{});
     defer process.deinit();
     const simulation = process.simulation;
-    const network = process.network;
     try vanilla.definition_provider.configureProtocols(vanilla.definition_provider.from(@TypeOf(simulation.*), simulation), protocols.Endpoint.Protocols, memory.allocator("content_protocols"), &catalog);
-    const generation = try Generation.init(memory.allocator("generation"), init.io, simulation.get(Chunks).generation, 1);
-    defer generation.deinit();
-    try generation.start();
-    defer generation.stop();
-    var maintenance: lightning_rod.storage.Maintenance = .{ .store = process.store };
-    try maintenance.start();
-    defer maintenance.stop();
-    var background: ThreadedTerrain = .{ .terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = init.io }, .io = init.io };
-    try background.start();
-    defer background.stop();
-    try network.start();
-    defer network.stop();
+    const parts = process.parts;
+    try parts.start();
     // Registries are frozen before readiness, and allocation is sealed after it.
     const flight_start = try reserveCapture(process, allocator);
     const flight_turn = try reserveCapture(process, allocator);
@@ -312,9 +298,6 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const terrain = simulation.get(Chunks);
     const started_tick = simulation.completed_tick;
     while (moving < ticks) {
-        try network.check();
-        try background.check();
-        try maintenance.check();
         if (simulation.get(vanilla.Flat).generated_sections.load(.monotonic) != 0) return error.IncompleteImportedTerrain;
         {
             const tick = simulation.server_tick.start();
@@ -438,15 +421,11 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
         }
         try simulation.poll();
         if (process.exporter) |*exporter| try exporter.poll(init.io);
-        const start = schedule.next(std.Io.Clock.now(.awake, init.io).nanoseconds).start;
-        try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = start } } }, init.io);
+        try parts.until(schedule.next(std.Io.Clock.now(.awake, init.io).nanoseconds).start);
     }
     var os_memory: [8192]u8 = undefined;
     const rollup = try std.Io.Dir.cwd().readFile(init.io, "/proc/self/smaps_rollup", &os_memory);
-    background.stop();
-    network.stop();
-    generation.stop();
-    maintenance.stop();
+    try parts.leave(host.timing.shutdownDeadline(init.io));
     if (simulation.get(vanilla.Flat).generated_sections.load(.monotonic) != 0) return error.IncompleteImportedTerrain;
     var report_buffer: [8192]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &report_buffer);
@@ -471,7 +450,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
 const Captured = [3][]lightning_rod.metrics.Snapshot;
 
 fn registriesOf(process: *Process) [3]*lightning_rod.metrics.Registry {
-    return .{ &process.owned_registry.?, &process.network.core.registry, &process.simulation.metrics };
+    return .{ &process.owned_registry.?, &process.network.registry, &process.simulation.metrics };
 }
 
 fn reserveCapture(process: *Process, allocator: std.mem.Allocator) !Captured {
@@ -569,17 +548,17 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
 
 fn usage(process: *Process, output: *std.Io.Writer) !void {
     try output.writeAll("\nMetric registry                    registered / limit       reserved MiB\n");
-    const registries = .{ &process.owned_registry.?, &process.network.core.registry, &process.simulation.metrics };
+    const registries = .{ &process.owned_registry.?, &process.network.registry, &process.simulation.metrics };
     inline for (.{ "host", "sessions", "simulation" }, registries) |name, registry|
         try output.print("{s:<34} {d:>6} / {d:<6} {d:>20.2}\n", .{ name, registry.count, registry.records.len, @as(f64, @floatFromInt(registry.memoryBytes())) / 1048576 });
     try output.writeAll("\nBuffer pool                        peak claims / maximum claims    backing MiB\n");
-    const engine = process.network.core.worker.engine;
+    const engine = process.network.worker.engine;
     const pool_names = .{ "input_bursts", "configurations", "control_raw", "decoded", "packet_bursts", "control_bursts" };
     const pools = .{ &engine.input_bursts, &engine.configurations, &engine.control_raw, &engine.decoded, engine.packet_bursts, engine.control_bursts };
     inline for (pool_names, pools) |name, pool| {
         try output.print("{s:<34} {d:>6} / {d:<6} {d:>20.2}\n", .{ name, pool.maximum_in_use.load(.monotonic), pool.maximum, @as(f64, @floatFromInt(pool.bytes.len)) / 1048576 });
     }
-    for (process.network.core.staging.lanes) |lane| try output.print("staging lane {t:<22} {d:>12} / {d:<12}\n", .{ lane.role, lane.peak, lane.bytes.len });
+    for (process.network.staging.lanes) |lane| try output.print("staging lane {t:<22} {d:>12} / {d:<12}\n", .{ lane.role, lane.peak, lane.bytes.len });
     const simulation = process.simulation;
     const chunks = simulation.get(Chunks);
     const streaming = simulation.get(Streaming);

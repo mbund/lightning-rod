@@ -972,7 +972,7 @@ pub const Streaming = struct {
     light_fresh: []bool,
     /// Simulation thread. Something was put in the published mail during this tick.
     light_mailed: bool = false,
-    changed: *std.Io.Event,
+    changed: *lightning_rod.system.loop.Bell,
     wake_pending: bool = false,
     debug_slots: []streaming_debug.Slot = &.{},
 

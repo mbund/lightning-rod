@@ -12,6 +12,8 @@ pub const Client = struct {
     io: std.Io,
     address: std.Io.net.IpAddress,
     index: usize,
+    /// It drops its connection once it has as many, wherever the server is with the rest.
+    leaves_after: usize = std.math.maxInt(usize),
     played: bool = false,
     bytes: usize = 0,
     packets: usize = 0,
@@ -108,6 +110,7 @@ pub const Client = struct {
                         try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).keep_alive()).id(id)).finish(), codec.compressed);
                     } else if (header.id == Protocol.play.toClient.packetId(.level_chunk_with_light)) {
                         self.chunks += 1;
+                        if (self.chunks == self.leaves_after) return;
                         self.chunk_bytes += length;
                     } else if (header.id == Protocol.play.toClient.packetId(.chunk_batch_finished)) {
                         // As vanilla's client acknowledges a batch, asking for as many as the server allows,

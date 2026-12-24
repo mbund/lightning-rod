@@ -8,6 +8,8 @@ pub const IndexSet = @import("index_set.zig").IndexSet;
 pub const Reserved = @import("reserved.zig").Reserved;
 pub const ReservedAligned = @import("reserved.zig").ReservedAligned;
 pub const bit_sets = @import("bit_sets.zig");
+/// The loop every server runs, its parts, their bells and the queues between them.
+pub const loop = @import("loop.zig");
 pub const Pages = @import("pages.zig").Pages;
 pub const Sorted = @import("sorted.zig").Sorted;
 pub const Lookup = @import("lookup.zig").Lookup;
@@ -32,6 +34,7 @@ pub const model = @import("model.zig");
 test {
     _ = @import("work.zig");
     _ = @import("waits.zig");
+    _ = @import("loop.zig");
     _ = @import("batch_index.zig");
     _ = @import("pages.zig");
     _ = @import("sorted.zig");

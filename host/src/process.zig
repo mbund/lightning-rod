@@ -7,6 +7,7 @@ const sessions = @import("sessions");
 const execve = @import("reload_execve");
 const timing = @import("timing.zig");
 const Shutdown = @import("shutdown.zig").Shutdown;
+const Parts = @import("parts.zig").Parts;
 const Signals = @import("signals.zig").Signals;
 const host = @import("host.zig");
 
@@ -21,12 +22,13 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             metrics: lightning_rod.metrics.Registry.Configuration = .{ .capacity = 512 },
             metrics_export: ?lightning_rod.metrics.Exporter.Configuration = null,
             storage_path: []const u8 = "lightning-rod-data/world",
-            storage_readers: usize = 1,
+            generation_workers: usize = 1,
+            storage_readers: usize = 2,
             persistence: ?*storage.Store = null,
             /// Where the store this process opens names a file it found damaged.
             damage: ?*storage.Damage = null,
-            /// Whether a thread keeps the store's tables and logs every row, which needs one.
-            keeper: ?Keeper.Configuration = null,
+            /// The tables, and the log of every row.
+            keeper: Keeper.Configuration = .{},
             simulation: lightning_rod.Configuration = .{},
             reload: ?execve.Configuration = .{},
             startup: ?timing.Startup = null,
@@ -47,10 +49,12 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
         owned_registry: ?lightning_rod.metrics.Registry,
         owned_store: ?storage.Store,
         store: *storage.Store,
-        keeper: ?*Keeper = null,
+        keeper: *Keeper,
         damage: ?*const storage.Damage,
         network: *Network,
         simulation: *Simulation,
+        /// All but the tick, which has them go on between its ticks.
+        parts: *Parts,
         exporter: ?lightning_rod.metrics.Exporter,
         descriptors: []i32,
         startup_total: lightning_rod.metrics.Timer,
@@ -83,6 +87,8 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 .damage = if (options.persistence == null) options.damage else null,
                 .network = undefined,
                 .simulation = undefined,
+                .keeper = undefined,
+                .parts = undefined,
                 .exporter = null,
                 .descriptors = undefined,
                 .startup_total = undefined,
@@ -134,17 +140,17 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.owned_store = if (options.persistence == null) try storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers, .damage = options.damage }) else null;
             errdefer if (self.owned_store) |*store| store.deinit();
             self.store = options.persistence orelse &self.owned_store.?;
-            if (options.keeper) |configuration| self.keeper = try Keeper.open(memory.allocator("keeper"), process_init.io, self.store, configuration);
-            errdefer if (self.keeper) |keeper| keeper.close();
+            self.keeper = try Keeper.open(memory.allocator("keeper"), process_init.io, self.store, options.keeper);
+            errdefer self.keeper.close();
             if (resumed_tick) |tick| if (tick != self.store.lastTick()) return error.ResumeCheckpointMismatch;
             var network_configuration = options.network;
             if (network_configuration.inherited_listener == null) network_configuration.inherited_listener = try host.inheritedListener(process_init);
-            self.network = try Network.init(allocator, process_init.io, network_configuration, .{ .memory = memory, .metrics = registry, .handoff = if (handoff) |*value| value else null });
+            self.network = try Network.init(process_init.io, network_configuration, .{ .memory = memory, .metrics = registry, .handoff = if (handoff) |*value| value else null });
             errdefer self.network.deinit();
-            self.descriptors = try allocator.alloc(i32, self.network.core.worker.engine.connections.len + 1);
+            self.descriptors = try allocator.alloc(i32, self.network.worker.engine.connections.len + 1);
             errdefer allocator.free(self.descriptors);
             var configuration = options.simulation;
-            configuration.boundary = lightning_rod.Boundary.init(sessions.Service, self.network.core.routing.endpoints[0], sessions.Service.beginRecorded, sessions.Service.endAndFlush);
+            configuration.boundary = lightning_rod.Boundary.init(sessions.Service, self.network.routing.endpoints[0], sessions.Service.beginRecorded, sessions.Service.endAndFlush);
             configuration.metrics.parent = registry;
             const simulation_allocator = self.simulation_allocator;
             self.simulation = try Simulation.init(simulation_allocator, process_init.io, self.store, configuration);
@@ -153,10 +159,12 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 self.simulation.deinit(simulation_allocator);
             }
             const plugins = lightning_rod.plugin.replace(options.plugins, .{
-                lightning_rod.plugin.configured(sessions.World, .{ .endpoint = self.network.core.routing.endpoints[0] }),
+                lightning_rod.plugin.configured(sessions.World, .{ .endpoint = self.network.routing.endpoints[0] }),
                 lightning_rod.plugin.configured(reload.Reload, .{ .request = request }),
             });
             try self.simulation.initialize(plugins, lightning_rod.plugin.environment(.{ .memory = memory, .metrics = &self.simulation.metrics }, environment));
+            self.parts = try Parts.init(allocator, process_init.io, self.network.part(), &.{.of(self.simulation, self.keeper)}, options.generation_workers, registry);
+            errdefer self.parts.deinit();
             self.exporter = if (options.metrics_export) |config| try .init(self.export_allocator, process_init.io, &self.simulation.metrics, config, 0, &.{ "server.tick", "server.work", "server.tick.cpu", "server.work.cpu" }) else null;
             return self;
         }
@@ -167,7 +175,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             return damage.name() != null;
         }
 
-        /// The clean stop: the simulation's stop commit, then the keeper, the last to write, which
+        /// The clean stop, once the parts left: the simulation's stop commit, then the keeper, the last to write, which
         /// settles what it holds into the store, so a damaged last commit is found by the log it
         /// cut. Nothing went through it after the simulation's stop commit. A disk that fills as
         /// it stops fails it, with the file named, and nothing more is written. So does a damaged
@@ -179,15 +187,14 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 timing.stopping(.simulation);
                 try timing.closeSimulation(self.simulation, self.io);
             }
-            if (self.keeper) |keeper| {
-                std.debug.assert(!keeper.rows_since_commit.load(.acquire));
-                if (keeper.running.load(.acquire)) timing.stopping(.keeper);
-                keeper.stop();
-                try keeper.check();
-            }
+            std.debug.assert(!self.keeper.rows_since_commit.load(.acquire));
+            if (self.keeper.running.load(.acquire)) timing.stopping(.keeper);
+            self.keeper.stop();
+            try self.keeper.check();
         }
 
         pub fn deinit(self: *Self) void {
+            self.parts.deinit();
             if (self.exporter) |*value| {
                 timing.stopping(.metrics);
                 value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
@@ -200,11 +207,11 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 else => std.log.err("event=stop_failed reason={t}", .{err}),
             };
             if (self.simulation.state != .closed) self.simulation.abandon(timing.shutdownDeadline(self.io)) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
-            if (self.keeper) |keeper| keeper.abandon();
+            self.keeper.abandon();
             self.simulation.deinit(self.simulation_allocator);
             self.allocator.free(self.descriptors);
             self.network.deinit();
-            if (self.keeper) |keeper| keeper.close();
+            self.keeper.close();
             if (self.owned_store) |*store| store.deinit();
             if (self.owned_registry) |*value| value.deinit();
             if (self.incoming) |value| value.file.close(self.io);
@@ -239,7 +246,24 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             std.log.info("event=server_ready startup_ms={d:.3}", .{@as(f64, @floatFromInt(captured.wall_ns - self.startup.wall_ns)) / std.time.ns_per_ms});
         }
 
-        pub fn save(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
+        /// Hands the server over to `image`, which goes on with its connections. Returns only if that
+        /// failed, with this one going on as before.
+        pub fn replace(self: *Self, image: execve.Image) !void {
+            const until = timing.shutdownDeadline(self.io);
+            const quiesce = self.reload_quiesce.start();
+            try self.network.prepareReload(image.compatibility());
+            try self.parts.rest(until);
+            quiesce.end();
+            try self.save(until);
+            self.keeper.stop();
+            try self.keeper.check();
+            self.executeReload(image) catch |err| std.log.err("event=reload_fallback reason={s}", .{@errorName(err)});
+            try self.network.resumeReload();
+            try self.parts.start();
+            if (self.exporter) |*value| try value.restart(self.io);
+        }
+
+        fn save(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
             const checkpoint = self.reload_checkpoint.start();
             try self.simulation.save(deadline);
             checkpoint.end();
@@ -247,7 +271,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             std.log.info("event=reload_started tick={d}", .{self.simulation.completed_tick});
         }
 
-        pub fn executeReload(self: *Self, image: execve.Image) !noreturn {
+        fn executeReload(self: *Self, image: execve.Image) !noreturn {
             const file = try execve.create();
             defer file.close(self.io);
             var buffer: [4096]u8 = undefined;
@@ -255,7 +279,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             const request = &self.reloading.request;
             const header: reload.handoff.Header = .{ .tick = self.store.lastTick(), .started_ns = request.started_ns, .reply_token = request.token() };
             try header.write(&output.interface);
-            const count = try self.network.core.writeReload(self.io, image.compatibility(), &output.interface, self.descriptors);
+            const count = try self.network.writeReload(self.io, image.compatibility(), &output.interface, self.descriptors);
             try output.interface.flush();
             try execve.seal(file);
             if (self.exporter) |*value| try value.capture(self.io);

@@ -83,7 +83,7 @@ const Handshake = struct {
     }
 };
 const plugins = .{lightning_rod.plugin.configured(Handshake, .{})};
-const Network = sessions.Embedded(Endpoint, @TypeOf(plugins), sessions.SingleSimulation);
+const Network = sessions.Network(Endpoint, @TypeOf(plugins), sessions.SingleSimulation);
 const connections = 2;
 
 const Server = struct {
@@ -100,7 +100,7 @@ const Server = struct {
         self.* = .{ .memory = .init(std.testing.allocator, io), .registry = try .init(std.testing.allocator, io, .{}), .protocols = .{}, .service = undefined, .network = undefined, .known = @splat(null) };
         errdefer self.memory.deinit();
         errdefer self.registry.deinit();
-        self.network = try .init(std.testing.allocator, io, .{
+        self.network = try .init(io, .{
             .plugins = plugins,
             .protocols = &self.protocols,
             .router = .{},
@@ -119,7 +119,7 @@ const Server = struct {
     }
 
     fn arrive(self: *Server, index: u32) !void {
-        const worker = self.network.core.worker;
+        const worker = self.network.worker;
         const handle: network.Handle = .{ .index = index, .generation = 1 };
         const connection = &worker.engine.connections[index];
         worker.engine.setHandle(index, handle);
@@ -130,7 +130,7 @@ const Server = struct {
     }
 
     fn leave(self: *Server, index: u32) !void {
-        const worker = self.network.core.worker;
+        const worker = self.network.worker;
         const handle = worker.engine.connections[index].handle.?;
         try std.testing.expect(worker.detached(std.testing.io, handle));
         worker.closed(handle);
@@ -157,7 +157,7 @@ const Server = struct {
 
     /// A reload whose new image did not start: what no tick took is thrown away, then it goes on.
     fn failReload(self: *Server) !void {
-        const worker = self.network.core.worker;
+        const worker = self.network.worker;
         for (worker.engine.connections) |*connection| connection.parked = connection.handle != null;
         worker.discardInputs();
         worker.reload_state.store(.parked, .release);
@@ -166,7 +166,7 @@ const Server = struct {
 
     /// The game knows exactly those connected, each by the slot it has.
     fn settled(self: *Server) !void {
-        const bindings = self.network.core.worker.bindings;
+        const bindings = self.network.worker.bindings;
         var here: [connections]?network.Handle = @splat(null);
         for (bindings) |binding| if (binding) |value| {
             here[value.handle.index] = value.handle;

@@ -4,8 +4,7 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .linux = .{ .path = "../../linux" },
-        .embedded = .{ .path = "../../embedded" },
+        .server = .{ .path = "../../server" },
         .lightning_rod = .{ .path = "../.." },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },

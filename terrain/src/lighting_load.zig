@@ -150,7 +150,7 @@ const Sink = struct {
     pub fn submit(_: *Sink, _: std.Io) !void {
         unreachable;
     }
-    pub fn poll(_: *Sink, _: std.Io, _: ?std.Io.Timeout, _: []network.Event) !usize {
+    pub fn poll(_: *Sink, _: std.Io, _: []network.Event) !usize {
         unreachable;
     }
 };
@@ -203,7 +203,6 @@ test "cold lighting streams do not block a ready player behind a paused generato
     defer terrain.unsubscribeReady(streaming.changed);
     terrain.attach();
     defer terrain.stop();
-    terrain.generation.parallel.store(true, .release);
     bounded.fail_index = bounded.alloc_index;
     bounded.resize_fail_index = bounded.resize_index;
     service.beginTick();
@@ -215,7 +214,6 @@ test "cold lighting streams do not block a ready player behind a paused generato
         chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
     };
     for (0..2) |phase| {
-        if (phase == 1) terrain.generation.parallel.store(false, .release);
         for (0..32) |_| {
             if (phase == 1) {
                 _ = try terrain.generation.processBatch(io);
