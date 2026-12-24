@@ -621,6 +621,10 @@ fn proveAgainst(init: std.process.Init, artifacts: []const u8, peers: []const []
         for (report.divergences.items) |divergence| {
             try out.print("entity {d} at server tick {d}, {d} after its exact state, moving apart since {?d}\n  client {f}\n  server {f}\n", .{ divergence.id, divergence.server_tick, divergence.after, divergence.moved_apart, divergence.client, divergence.server });
         }
+        for (report.misses.items) |miss| {
+            try out.print("unmatched {t} of entity {d} at client tick {d}, server tick {?d} by its clock\n  client {f}\n", .{ miss.kind, miss.id, miss.client_tick, miss.near, miss.client });
+            if (miss.nearest) |nearest| try out.print("  nearest server tick {d} {f}\n", .{ nearest.tick, nearest.state }) else try out.writeAll("  never traced\n");
+        }
         try out.flush();
         std.log.info("event=e2e_{s} peer={s} anchors={d} unmatched={d} compared={d} strayed={d} latent={d} late={d} shown={d} farthest={d}", .{ report_name, peer, report.anchors, report.unmatched, report.compared, report.strayed, report.latent, report.late, report.shown, report.farthest });
         // Within a tolerance nothing past it may show, not even for the tick before its correction.

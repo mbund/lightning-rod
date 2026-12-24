@@ -88,13 +88,27 @@ pub const Report = struct {
     /// Where that was: the entity and the server tick.
     farthest_at: struct { id: i32 = 0, server_tick: u64 = 0 } = .{},
     divergences: std.ArrayList(Divergence) = .empty,
+    /// The first anchors no server tick held, up to the limit.
+    misses: std.ArrayList(Miss) = .empty,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         self.divergences.deinit(allocator);
+        self.misses.deinit(allocator);
     }
 };
 
-const Timed = struct { tick: u64, state: State };
+/// An anchor no server tick held: the packet, the tick its clock says, and the server tick whose
+/// place was nearest it, if the server traced the entity at all.
+pub const Miss = struct {
+    id: i32,
+    client_tick: u64,
+    kind: PacketKind,
+    client: State,
+    near: ?i64,
+    nearest: ?Timed,
+};
+
+pub const Timed = struct { tick: u64, state: State };
 
 /// Each entity's states in the server's trace, by tick.
 pub const Server = struct {
@@ -153,6 +167,16 @@ pub const Server = struct {
             } else true;
             if (!placed) continue;
             if (best == null or @abs(@as(i64, @intCast(item.tick)) - near) < @abs(@as(i64, @intCast(best.?)) - near)) best = item.tick;
+        }
+        return best;
+    }
+
+    /// The tick whose place was nearest a state's, on the axis furthest apart.
+    fn nearest(self: *const Server, id: i32, state: State) ?Timed {
+        const list = self.by_id.get(id) orelse return null;
+        var best: ?Timed = null;
+        for (list.items) |item| {
+            if (best == null or item.state.distance(state) < best.?.state.distance(state)) best = item;
         }
         return best;
     }
@@ -260,6 +284,7 @@ pub fn compare(allocator: std.mem.Allocator, server: *const Server, client: []co
             if (previous) |entry| try settle(allocator, &report, server, entry.value, .{ .state = packet.state, .moved = packet.kind == .moved }, limit);
             const anchored = server_tick orelse {
                 report.unmatched += 1;
+                if (report.misses.items.len < limit) try report.misses.append(allocator, .{ .id = packet.id, .client_tick = packet.tick, .kind = packet.kind, .client = packet.state, .near = near, .nearest = server.nearest(packet.id, packet.state) });
                 continue;
             };
             if (offset == null) offset = @as(i64, @intCast(anchored)) - @as(i64, @intCast(packet.tick));

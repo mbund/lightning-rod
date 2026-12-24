@@ -49,5 +49,7 @@ jobs:
             e2e/tests/*/artifacts/**/*.jsonl
             e2e/tests/*/artifacts/**/screenshots/*.png
             e2e/tests/*/artifacts/**/*-failed-packet.*
+            e2e/tests/*/artifacts/**/*.entities
+            e2e/tests/*/artifacts/**/*proof.txt
           if-no-files-found: warn
           retention-days: 7
