@@ -481,6 +481,8 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     while (true) {
         for (handles[0..count]) |handle| server.service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
         const streams = streamsAt(streaming);
+        var taken: [2]u32 = undefined;
+        for (handles[0..count], taken[0..count]) |handle, *acknowledged| acknowledged.* = streaming.deps.players.records[handle.index].batches_received;
         try server_module.tickOnce(simulation, server.service, handles[0..count], .one_moving, &counters[0], &counters[1], &counters[2]);
         const quiet = try gap(server, random, terrain_steps_max);
         settled += 1;
@@ -494,7 +496,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             try writer.print("fuzz seed={d} terrain went quiet {d} ticks after the last with {s} it could do\n", .{ seed, settled, work });
             return false;
         }
-        if (onItsWay(server, streamsAt(streaming) != streams)) continue;
+        if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count])) continue;
         try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.wanted_count });
         return false;
     }
@@ -541,10 +543,11 @@ fn idleBesideWork(server: *Server) ?[]const u8 {
 /// Whether anything the columns wait on is on its way as terrain went quiet: answers it made that
 /// the next tick takes, light a tile kept since lights, a tile held for light the tick hands, light
 /// handed to make frames of, frames asked of memory, the tick's own work on light, which each tick
-/// does its share of, or a stream that delivered this tick and has more for the next, as clients
-/// take a batch a tick. What the tick wants it asks for as it can, so if nothing is on its way, it
-/// could not.
-fn onItsWay(server: *Server, streams_moved: bool) bool {
+/// does its share of, a stream that delivered this tick and has more for the next, as clients
+/// take a batch a tick, or a batch acknowledged that streaming learns of with the next tick. What
+/// the tick wants it asks for as it can, so if nothing is on its way, it could not.
+fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Handle, taken: []const u32) bool {
+    if (acknowledgedUnseen(server.terrain.streaming, handles, taken)) return true;
     const lighting = server.terrain.streaming.deps.lighting;
     const memory = lighting.memory.?;
     if (server.simulation.get(vanilla.WorldBlocks).asked_count != 0) return true;
@@ -554,6 +557,21 @@ fn onItsWay(server: *Server, streams_moved: bool) bool {
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     if (memory.request_count != 0 or (server.terrain.streaming.pending and streams_moved)) return true;
     return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
+}
+
+/// Whether a client acknowledged a batch in this tick that streaming learns of with the next.
+/// Clients take what a tick sent after the tick captured its players for streaming, so a stream
+/// out of grant waits a tick on it. `taken` is what each of `handles` acknowledged before the tick:
+/// streaming has seen all of it, or a wake was missed and nothing is on its way.
+pub fn acknowledgedUnseen(streaming: *const Streaming, handles: []const sessions.Handle, taken: []const u32) bool {
+    assert(handles.len == taken.len);
+    var unseen = false;
+    for (handles, taken) |handle, acknowledged| {
+        const seen = streaming.views[handle.index].batches_received;
+        if (seen != acknowledged) return false;
+        unseen = unseen or streaming.deps.players.records[handle.index].batches_received != seen;
+    }
+    return unseen;
 }
 
 /// Where every stream is in its delivery, which changes as any delivers.

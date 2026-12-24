@@ -92,8 +92,10 @@ const Columns = struct {
 var columns: Columns = .{};
 
 /// Inputs that failed. CI run 51410896668: a full disk failed a write to the chunk cache, and the
-/// next start trusted the pages it had written ahead of the cache's header.
-const inputs = [_][]const u8{@embedFile("inputs/cache_written_ahead.bytes")};
+/// next start trusted the pages it had written ahead of the cache's header. CI run 51501968490: a
+/// player's first batch went out in the last gap of events, its acknowledgement waited a tick to
+/// reach streaming, and the settle check called that a stall.
+const inputs = [_][]const u8{ @embedFile("inputs/cache_written_ahead.bytes"), @embedFile("inputs/ack_unseen.bytes") };
 
 pub fn create() ?fuzz.Explorer {
     return .{ .name = "columns", .context = &columns, .begin = Columns.begin, .step = Columns.step, .inputs = &inputs };

@@ -1,5 +1,6 @@
 //! A stepped server's waits take the turns of the threads beside its tick: a replay whose terrain
-//! lags the run it replays steps it until what its record names comes, and agrees.
+//! lags the run it replays steps it until what its record names comes, and agrees. What clients
+//! acknowledge after a tick reaches streaming with the next.
 
 const std = @import("std");
 const fuzz = @import("simulation_fuzz");
@@ -30,6 +31,33 @@ fn lit(running: *Server) usize {
     var rows = memory.domains.simulation.iterator(.readable);
     while (rows.next()) |change| count += @intFromBool(memory.light.isLit(change.row));
     return count;
+}
+
+test "a batch acknowledged after a tick reaches streaming with the next, and is seen on its way until then" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 1 });
+    defer deterministic.deinit();
+    var running: Server = undefined;
+    try running.open(allocator, deterministic.io(), setup, 1, .one_moving, "acknowledged/world", .fresh, true);
+    defer running.close();
+    var counters: [3]u64 = @splat(0);
+    const streaming = running.terrain.streaming;
+    const handles = running.handles[0..1];
+    const player = &streaming.deps.players.records[handles[0].index];
+    var unseen: usize = 0;
+    for (0..ticks) |index| {
+        const taken = player.batches_received;
+        try tick(&running, &counters, index, true);
+        const view = streaming.views[handles[0].index];
+        // What the clients took before this tick, and nothing they took after it.
+        try std.testing.expectEqual(taken, view.batches_received);
+        const fresh = player.batches_received != view.batches_received;
+        try std.testing.expectEqual(fresh, fuzz.harness.acknowledgedUnseen(streaming, handles, &.{taken}));
+        // Taken a tick earlier and still unseen, it is a wake missed, not one on its way.
+        if (fresh) try std.testing.expect(!fuzz.harness.acknowledgedUnseen(streaming, handles, &.{player.batches_received}));
+        unseen += @intFromBool(fresh);
+    }
+    try std.testing.expect(unseen > 0);
 }
 
 test "a stepped replay whose terrain lags takes its turns while it waits, and agrees" {
