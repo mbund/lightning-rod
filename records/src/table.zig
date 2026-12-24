@@ -613,7 +613,7 @@ pub const Workspaces = struct {
         const self = try allocator.create(Workspaces);
         errdefer allocator.destroy(self);
         var players = try Arrivals.init(allocator, joining, joining_bytes);
-        errdefer players.deinit(allocator);
+        errdefer players.deinit();
         self.* = .{ .players = players, .resources = config.shared orelse try Resources.init(allocator, io, .{ .readers = config.readers, .writers = config.writers, .navigation_pages = config.navigation_pages, .cached_locations = config.cached_locations, .metrics = config.metrics }) };
         return self;
     }

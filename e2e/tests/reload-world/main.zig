@@ -3,6 +3,7 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
 const Chunks = @import("chunks").Chunks;
+const Inventories = @import("inventories").Inventories;
 const Players = @import("players").players.Players;
 const Reload = @import("reload").Reload;
 const Streaming = @import("terrain").streaming.Streaming;
@@ -16,6 +17,10 @@ const bob_initial_x = 8.5;
 const bob_resumed_x = 12.5;
 const bob_resumed_health = 14;
 const progress_ticks = 10;
+/// What alice holds as the server reloads, and an effect that outlasts it: minecraft:fire_resistance.
+const held_slot = 40;
+const held_count = 17;
+const effect = 11;
 
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
@@ -35,6 +40,9 @@ const Probe = struct {
     pub const Dependencies = struct {
         players: *Players,
         player_states: *vanilla.PlayerStates,
+        effects: *vanilla.StatusEffects,
+        inventories: *Inventories,
+        items: *vanilla.Items,
         streaming: *Streaming,
         chunks: *Chunks,
         reload: *Reload,
@@ -114,6 +122,12 @@ const Probe = struct {
             self.ready |= @as(u2, 1) << @intCast(index);
             if (self.phase != .loading) continue;
             self.uuids[index] = player.uuid;
+            if (index == 0) {
+                const slot: @import("inventories").Slot = .{ .owner = player.uuid, .index = held_slot };
+                const before = try self.deps.inventories.get(slot);
+                if (!try self.deps.inventories.set(slot, before.revision, .{ .item = try self.deps.items.define("minecraft:diamond"), .count = held_count })) return error.InventoryConflict;
+                if (!try self.deps.effects.add(pending.handle.index, .{ .effect = effect, .duration = 72_000 })) return error.EffectRefused;
+            }
             if (self.ready == std.math.maxInt(u2)) {
                 self.phase = .reloading;
                 try self.deps.reload.stage(id);
@@ -173,6 +187,9 @@ const Probe = struct {
         const bob_state = self.deps.player_states.of(bob);
         if (self.ticks == 0) {
             if (alice.position.x != 0.5 or bob.position.x != bob_initial_x or alice.world != bob.world) return error.ReloadLostPlayerState;
+            const held = (try self.deps.inventories.get(.{ .owner = alice.uuid, .index = held_slot })).stack orelse return error.ReloadLostInventory;
+            if (held.count != held_count) return error.ReloadLostInventory;
+            if (!self.deps.effects.has(alice.handle.?.index, effect) or self.deps.effects.has(bob.handle.?.index, effect)) return error.ReloadLostEffect;
             for (blocks, 0..) |block, index| {
                 if (try (try self.deps.chunks.simulation(1)).getBlock(alice.world, .{ .x = 3 + @as(i32, @intCast(index)), .y = 65, .z = 3 }) != protocols.registry.blockStateId(block).?) return error.ReloadLostWorld;
             }

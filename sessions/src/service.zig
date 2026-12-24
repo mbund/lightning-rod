@@ -1424,6 +1424,28 @@ pub const Service = struct {
         }
     }
 
+    /// Players who come over from the server this one replaces were in its world a tick ago, and are
+    /// in this one's from the first tick on: their rows are read as it starts, where it may wait for
+    /// them. Before a keeper or the sessions run.
+    pub fn resumePlayers(self: *Service) !void {
+        const arrivals = self.arrivals orelse return;
+        assert(self.joining_first == 0 and self.joining_count == 0);
+        while (self.next()) |event| {
+            assert(event.joined.cause == .reload);
+            const holds = self.holdJoining(event);
+            assert(holds);
+        }
+        const uuids = try self.allocator.alloc(u128, self.joining_count);
+        defer self.allocator.free(uuids);
+        for (uuids, self.joining_order[0..uuids.len], 0..) |*uuid, index, number| {
+            const joining = &self.joining[index];
+            joining.number = number;
+            uuid.* = joining.event.?.joined.uuid;
+        }
+        try arrivals.askAtStart(uuids);
+        self.joining_asked = uuids.len;
+    }
+
     /// As a tick ends, all it wrote handed over: a player who left in it and comes back finds it.
     fn askJoining(self: *Service) void {
         if (self.joining_asked == self.joining_count) return;

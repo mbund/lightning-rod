@@ -205,6 +205,13 @@ const World = struct {
         return handle;
     }
 
+    fn resumed(self: *World, index: u32, uuid: u128) !network.Handle {
+        const handle: network.Handle = .{ .index = index, .generation = @intCast(self.service.credit[index].load(.acquire) >> 32) };
+        self.service.occupied[index].store(true, .release);
+        try self.push(.{ .joined = .{ .handle = handle, .protocol = 1, .uuid = uuid, .name = @splat('p'), .name_len = 1, .cause = .reload, .ready = false } });
+        return handle;
+    }
+
     fn push(self: *World, event: Event) !void {
         try testing.expect(self.service.push(event));
     }
@@ -264,6 +271,35 @@ test "a player joins with its rows, in the order they came, and no tick waits fo
     try testing.expectEqual(1, after.len);
     try testing.expectEqual(second, after[0].ready);
     world.end();
+}
+
+test "players who come over in a reload are all in the first tick, whatever room their rows need" {
+    for ([_]usize{ 8, 5 * 1024 * 1024 }) |size| {
+        var deterministic: system.DeterministicIo = try .init(testing.allocator, .{ .bounds = .{ .capacity_bytes = 128 * 1024 * 1024 } });
+        defer deterministic.deinit();
+        var world: World = undefined;
+        try world.init(deterministic.io(), .answered_at_once);
+        defer world.deinit();
+        const value = try testing.allocator.alloc(u8, size);
+        defer testing.allocator.free(value);
+        for (0..4) |index| {
+            @memset(value, @intCast('a' + index));
+            try world.put(index + 1, value);
+            _ = try world.resumed(@intCast(index), index + 1);
+        }
+        try world.service.resumePlayers();
+        // Nothing ran in between: the keeper begins with the first tick.
+        world.keeper = try .open(world.arena.allocator(), deterministic.io(), &world.store, .{ .ring_bytes = 1024 * 1024 });
+        try world.keeper.?.start();
+
+        try testing.expectEqual(4, (try world.begin(false)).len);
+        for (world.service.input_events, 0..) |event, index| {
+            try testing.expectEqual(index, event.joined.handle.index);
+            @memset(value, @intCast('a' + index));
+            try world.expectRow(index + 1, value);
+        }
+        world.end();
+    }
 }
 
 /// Clients that connect to a world through the worker, as they do to a server, and all the game is

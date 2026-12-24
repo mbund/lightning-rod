@@ -212,6 +212,38 @@ test "a tick asks for no more than there is room for, and what waits comes as ti
     try std.testing.expect(world.arrivals.ask(256) != null);
 }
 
+test "a server that starts has the rows of any number of subjects at once" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 3 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    try world.init(io, 16 * 1024);
+    defer world.deinit();
+    var subjects: [1000]u128 = undefined;
+    for (&subjects, 0..) |*subject, at| {
+        subject.* = 1000 - at;
+        const value: [1000]u8 = @splat(@truncate(at));
+        try world.plain.put(&plainKey(subject.*, 0), &value);
+    }
+    try world.arrivals.askAtStart(&subjects);
+    try world.start(io);
+    world.arrivals.take();
+    try std.testing.expect(world.arrivals.arrived(999));
+    for (subjects, 0..) |subject, at| {
+        const value: [1000]u8 = @splat(@truncate(at));
+        var rows = world.rows.rows(subject, 0);
+        try std.testing.expectEqualSlices(u8, &value, rows.next().?.value);
+        try std.testing.expectEqual(null, rows.next());
+    }
+    world.arrivals.release();
+    // From then on it goes on as ever.
+    const number = world.arrivals.ask(7).?;
+    try world.arrivals.send();
+    try world.step();
+    world.arrivals.take();
+    try std.testing.expect(world.arrivals.arrived(number));
+}
+
 test "a subject with more rows than there is room for stops the server" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 2 });
     defer deterministic.deinit();

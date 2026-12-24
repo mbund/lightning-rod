@@ -163,6 +163,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 lightning_rod.plugin.configured(reload.Reload, .{ .request = request }),
             });
             try self.simulation.initialize(plugins, lightning_rod.plugin.environment(.{ .memory = memory, .metrics = &self.simulation.metrics }, environment));
+            try self.network.routing.endpoints[0].resumePlayers();
             self.parts = try Parts.init(allocator, process_init.io, self.network.part(), &.{.of(self.simulation, self.keeper)}, options.generation_workers, registry);
             errdefer self.parts.deinit();
             self.exporter = if (options.metrics_export) |config| try .init(self.export_allocator, process_init.io, &self.simulation.metrics, config, 0, &.{ "server.tick", "server.work", "server.tick.cpu", "server.work.cpu" }) else null;

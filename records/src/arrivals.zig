@@ -53,6 +53,7 @@ pub const Arrivals = struct {
     };
     const Span = struct { from: u32 = 0, to: u32 = 0 };
 
+    allocator: std.mem.Allocator,
     asks: []Ask,
     ring: []align(8) u8,
     /// Those of a tick in order of their subject, the later ask last.
@@ -75,16 +76,17 @@ pub const Arrivals = struct {
     pub fn init(allocator: std.mem.Allocator, asks: usize, bytes: usize) !Arrivals {
         assert(std.math.isPowerOfTwo(asks) and std.math.isPowerOfTwo(bytes) and bytes <= std.math.maxInt(u32));
         return .{
+            .allocator = allocator,
             .asks = try Reserved(Ask).places(allocator, asks),
             .ring = try Ring.places(allocator, bytes),
             .order = try Reserved(u32).places(allocator, asks),
         };
     }
 
-    pub fn deinit(self: *Arrivals, allocator: std.mem.Allocator) void {
-        Reserved(Ask).release(allocator, self.asks);
-        Ring.release(allocator, self.ring);
-        Reserved(u32).release(allocator, self.order);
+    pub fn deinit(self: *Arrivals) void {
+        Reserved(Ask).release(self.allocator, self.asks);
+        Ring.release(self.allocator, self.ring);
+        Reserved(u32).release(self.allocator, self.order);
     }
 
     /// The table's rows come with their subject from here on, those of each lead apart. While the
@@ -121,6 +123,37 @@ pub const Arrivals = struct {
             self.wanted = self.asked;
             while (try self.answer()) {}
             if (self.answered.load(.monotonic) != self.asked) return error.NoSpace;
+        }
+    }
+
+    /// Has the rows of all of these here for the first tick, whatever room they need, as a server
+    /// starts and before its keeper runs. Each is answered by its place among them.
+    pub fn askAtStart(self: *Arrivals, subjects: []const u128) !void {
+        const allocator = self.allocator;
+        assert(self.asked == 0);
+        if (subjects.len > self.asks.len) {
+            const asks = try std.math.ceilPowerOfTwo(usize, subjects.len);
+            Reserved(Ask).release(allocator, self.asks);
+            self.asks = &.{};
+            self.asks = try Reserved(Ask).places(allocator, asks);
+            Reserved(u32).release(allocator, self.order);
+            self.order = &.{};
+            self.order = try Reserved(u32).places(allocator, asks);
+        }
+        for (subjects) |subject| _ = self.ask(subject).?;
+        while (true) {
+            self.send() catch |err| {
+                if (err != error.NoSpace or self.ring.len > std.math.maxInt(u32) / 2) return err;
+                // Nothing was taken yet, so all are read again, into twice the room.
+                const bytes = 2 * self.ring.len;
+                Ring.release(allocator, self.ring);
+                self.ring = &.{};
+                self.ring = try Ring.places(allocator, bytes);
+                self.write = 0;
+                self.answered.store(0, .monotonic);
+                continue;
+            };
+            return;
         }
     }
 
