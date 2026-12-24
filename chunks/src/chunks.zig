@@ -698,6 +698,12 @@ pub const Chunks = struct {
         return self.cache.backend.store.putLight(column, revisions, frame);
     }
 
+    /// A frame made again for the blocks its kept one was made for, kept without waiting on a read:
+    /// see `Store.replaceLight`.
+    pub fn replaceLight(self: *Chunks, column: Light.Column, revisions: [9]u64, frame: []const u8) !bool {
+        return self.cache.backend.store.replaceLight(column, revisions, frame);
+    }
+
     /// What clients are sent of a block entity, a null removing it.
     pub const BlockEntityWrite = struct { position: Position, state: u16, bytes: ?[]const u8 };
     pub const block_entity_batch_max = records.Table.read_batch_size;

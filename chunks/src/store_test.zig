@@ -200,6 +200,37 @@ test "stores sharing a cache file follow a reset made by one of them" {
     try std.testing.expectEqual(@as(u64, 0), second.derived_resets.value());
 }
 
+test "a frame replaced without reading is answered while its revisions are current" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var database = try storage.Store.init(allocator, io, .{ .path = "replaced-light", .io_mode = .standard });
+    defer database.deinit();
+    var registry = try metrics.Registry.init(allocator, io, .{});
+    var store = try ChunkStore.init(allocator, io, try database.openSpace(chunks.Chunks.id), 2, &registry, try records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+    var workspace = try light.Workspace.init(allocator);
+    const column: light.Column = .{ .world = 0, .x = 0, .z = 0 };
+    const center = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
+    const neighbor = chunks.encodeKey(.{ .world = 0, .x = 1, .y = 0, .z = 0 });
+    try store.putBatch(&.{.{ .key = &center, .value = &.{ 0, 1, 0 } }});
+    try store.flush();
+    var revisions: [9]u64 = undefined;
+    _ = try lightSnapshot(&store, column, null, &revisions);
+    try std.testing.expect(try store.putLight(column, revisions, try savedLight(&workspace, "first", revisions)));
+    // The same blocks, other light: it takes the place of the kept frame.
+    try std.testing.expect(try store.replaceLight(column, revisions, try savedLight(&workspace, "second", revisions)));
+    try expectLightFrame(&store, column, try savedLight(&workspace, "second", revisions));
+    try expectLightPrefix(&store, column, try savedLight(&workspace, "second", revisions));
+    // An edit beside since its revisions were read: kept, but not answered as current.
+    try store.putBatch(&.{.{ .key = &neighbor, .value = &.{ 0, 2, 0 } }});
+    try store.flush();
+    try std.testing.expect(try store.replaceLight(column, revisions, try savedLight(&workspace, "third", revisions)));
+    try expectLightFrame(&store, column, null);
+}
+
 test "lighting dependencies recover with terrain and distinguish neighboring from distant writes" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

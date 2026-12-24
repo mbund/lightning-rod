@@ -2309,6 +2309,32 @@ pub const Store = struct {
         return use.ready();
     }
 
+    /// Keeps a frame made again for the blocks the kept one was made for, its light alone
+    /// changed: handed over without waiting for anything read. Its metadata takes the key the
+    /// kept one has, so there is none superseded to look for, and its revisions are not read
+    /// again: a frame whose neighbourhood changed since is not answered, as every read of
+    /// frames but the last checks them. False when the cache took none of it.
+    pub fn replaceLight(self: *Store, column: light.Column, revisions: [9]u64, frame: []const u8) !bool {
+        if (frame.len == 0) return error.InvalidArgument;
+        self.derived_tables.lockUncancelable(self.io);
+        defer self.derived_tables.unlock(self.io);
+        const key = column.key(.light);
+        const metadata_key = metadataKey(column, revisions[4]);
+        const record_length = try light.Prefix.recordLength(frame);
+        const column_record = try delivery.Column.write(self.writer.light_record, column, frame);
+        const use = self.beginDerivedWrite() orelse return false;
+        defer use.end();
+        self.lights.putBatch(&.{
+            .{ .key = &key, .value = column_record },
+            .{ .key = &metadata_key, .value = frame[0..record_length] },
+        }) catch |err| {
+            self.failDerived(use, err);
+            return false;
+        };
+        self.commitDerived(use);
+        return use.ready();
+    }
+
     /// Columns one column record read or write may name.
     pub const patched_batch_max = 64;
 

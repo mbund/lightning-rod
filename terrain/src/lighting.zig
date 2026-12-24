@@ -1355,7 +1355,7 @@ pub const Lighting = struct {
         const frame = try self.tile_workspace.finish();
         const released = memory.releaseHanded(handed.stamp);
         if (released == .trailing) self.tile_workspace.markTrailing();
-        const kept = released != .stale and try self.deps.chunks.putLight(column, dependency.revisions, frame);
+        const kept = released != .stale and try self.deps.chunks.replaceLight(column, dependency.revisions, frame);
         if (kept) {
             self.handed_frames.add(1);
             self.frames_spliced += 1;
