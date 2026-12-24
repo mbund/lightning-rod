@@ -1604,9 +1604,9 @@ pub const Streaming = struct {
         if (self.producing == null) {
             if (try self.deps.lighting.waitingTile()) |column| {
                 self.producing = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied } };
-            } else if (self.flood_waiting) |waiting| {
+            } else if (self.flood_waiting != null and !try self.deps.lighting.windowGenerating(self.flood_waiting.?.world, self.flood_waiting.?.at.x * warm_tile, self.flood_waiting.?.at.z * warm_tile)) {
+                self.producing = self.flood_waiting;
                 self.flood_waiting = null;
-                self.producing = waiting;
             } else if (self.misses.count != 0) {
                 self.producing = self.misses.entries[0];
                 self.misses.count -= 1;
@@ -1635,8 +1635,8 @@ pub const Streaming = struct {
                 return true;
             },
             // Generation goes on without it. The read that missed it misses again once it is done.
-            // A stalled flood waits while its tile is held, so its tile is tried again until its
-            // frames are kept.
+            // A stalled flood waits while its tile is held, so its tile is tried again once it is,
+            // and what others missed is made meanwhile.
             .generating => {
                 if (held.flood and self.flood_waiting == null) self.flood_waiting = held;
                 self.letGoProducing();

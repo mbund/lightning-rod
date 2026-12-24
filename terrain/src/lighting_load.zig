@@ -770,6 +770,24 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
     Pass.known(streaming, &.{beside}, &after);
     try std.testing.expect(before[0] != after[0]);
+
+    // While the window of a flood's tile generates, the tile another read missed is made.
+    for (0..256) |_| {
+        if (streaming.producing == null and streaming.flood_waiting == null and streaming.misses.count == 0) break;
+        try Pass.run(service, streaming, terrain, true);
+    } else return error.TileNeverKept;
+    const far = 64;
+    for (0..8) |_| {
+        if (try lighting.prepareTile(world, far * section_views.tile, 0, dimension, .{}) == .generating) break;
+    } else return error.NotGenerating;
+    streaming.flood_waiting = .{ .world = world, .at = .{ .x = far, .z = 0 }, .priority = .{}, .flood = true };
+    streaming.misses.entries[0] = .{ .world = named.world, .at = named.at, .priority = .{} };
+    streaming.misses.count = 1;
+    for (0..8) |_| {
+        for (std.enums.values(Streaming.Produce)) |stage| _ = try streaming.produce(stage);
+    }
+    try std.testing.expectEqual(@as(usize, 0), streaming.misses.count);
+    try std.testing.expect(streaming.flood_waiting != null);
 }
 
 /// The terrain passes until every player has the view from where their head is, each time once every
