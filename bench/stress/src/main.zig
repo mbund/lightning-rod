@@ -13,12 +13,12 @@ const protocols = @import("protocols");
 const host = @import("host");
 const tps = @import("tps");
 const game_data = @import("game_data");
-const terrain_chunks = @import("chunks");
 const client = @import("client.zig");
-const assert = std.debug.assert;
+const walkers = @import("walkers.zig");
+const Builders = walkers.Builders;
 
 pub const std_options: std.Options = .{ .log_level = .info };
-const maximum = 128;
+const maximum = 1024;
 const Workload = struct {
     ticks: usize,
     warmup: usize,
@@ -40,16 +40,17 @@ const Workload = struct {
     /// reach terrain the player has not been sent yet.
     edit_lead: u32,
     /// Side of the cube of blocks one edit places and later removes. One is a single block.
-    /// A larger cube is centred on a column corner, so it spans four columns.
     edit_size: u32,
     /// The block state edits place, by name. Water makes every edit a fluid that falls and spreads.
     edit_block: []const u8,
+    /// Players stand on the ground they cross instead of flying over it.
+    walk: bool,
+    /// How many chunks far players are sent.
+    view: i32,
 };
 
 // Flight speed is set in whole blocks per second. Positions advance by fractions per tick.
 const ticks_per_second = 20;
-// Edits land just under the flight path, in the open air above the terrain.
-const edit_height = 149;
 const plugins = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.replace(vanilla.plugins(), .{
         lightning_rod.plugin.configured(Streaming, .{ .prefetch = 3 }),
@@ -57,6 +58,7 @@ const plugins = lightning_rod.plugin.compose(.{
     }),
     lightning_rod.plugin.configured(tps.Tps, .{}),
     lightning_rod.plugin.configured(RegionDebug, .{}),
+    lightning_rod.plugin.configured(Builders, .{}),
 });
 const session_plugins_type = @TypeOf(lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(protocols.Handshake, .{}),
@@ -68,7 +70,7 @@ const Process = host.Process(@TypeOf(plugins), Network);
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--server")) {
-        if (args.len != 18) return error.InvalidServerArguments;
+        if (args.len != 20) return error.InvalidServerArguments;
         return server(init, args[2], args[3], try std.fmt.parseInt(i32, args[4], 10), .{
             .ticks = try std.fmt.parseInt(usize, args[5], 10),
             .warmup = try std.fmt.parseInt(usize, args[6], 10),
@@ -82,6 +84,8 @@ pub fn main(init: std.process.Init) !void {
             .edit_lead = try std.fmt.parseInt(u32, args[15], 10),
             .edit_size = try std.fmt.parseInt(u32, args[16], 10),
             .edit_block = args[17],
+            .walk = try parseBoolean(args[18]),
+            .view = try std.fmt.parseInt(i32, args[19], 10),
         });
     }
     var world: ?[]const u8 = null;
@@ -98,12 +102,14 @@ pub fn main(init: std.process.Init) !void {
     var edit_lead: u32 = 0;
     var edit_size: u32 = 1;
     var edit_block: []const u8 = "minecraft:stone";
+    var walk = false;
+    var view: i32 = 32;
     var index: usize = 1;
     while (index < args.len) : (index += 2) {
         if (index + 1 == args.len) return error.MissingArgument;
-        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else return error.UnknownArgument;
+        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else if (std.mem.eql(u8, args[index], "--walk")) walk = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--view")) view = try std.fmt.parseInt(i32, args[index + 1], 10) else return error.UnknownArgument;
     }
-    if (speed == 0 or speed > 400) return error.InvalidSpeed;
+    if ((speed == 0 and round_trip != 0) or speed > 400) return error.InvalidSpeed;
     if (columns == 0 or columns > maximum) return error.InvalidGrid;
     // A round trip flies out and back once, so it sets the flight length.
     if (round_trip != 0) {
@@ -141,7 +147,7 @@ pub fn main(init: std.process.Init) !void {
     defer result.close(io);
     var executable: [std.fs.max_path_bytes]u8 = undefined;
     const name = executable[0..try std.process.executablePath(io, &executable)];
-    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
+    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block, if (walk) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{view}) }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
     listener.deinit(io);
     listener_open = false;
     var clients: [maximum]client.Client = undefined;
@@ -187,51 +193,44 @@ fn parseBoolean(value: []const u8) !bool {
     return error.InvalidBoolean;
 }
 
-/// The edits that set every block of a cube to one state, grouped by section.
-const Cube = struct {
-    /// A side of 16 or less touches at most two sections along each axis.
-    const side_max = 16;
-    const sections_max = 8;
-    sections: [sections_max]terrain_chunks.SectionEdits = undefined,
-    edits: *[sections_max][4096]terrain_chunks.BlockEdit,
+/// The most of each timer that ran in one tick of the flight, from one tick's end to the next.
+const Worst = struct {
+    last: Captured,
+    now: Captured,
+    most: [3][]u64,
 
-    fn fill(self: *Cube, world: terrain_chunks.World, low: [3]i32, side: u32, state: u16) []const terrain_chunks.SectionEdits {
-        assert(side != 0 and side <= side_max);
-        var lengths: [sections_max]usize = @splat(0);
-        var count: usize = 0;
-        const span: i32 = @intCast(side);
-        var y: i32 = low[1];
-        while (y < low[1] + span) : (y += 1) {
-            var z: i32 = low[2];
-            while (z < low[2] + span) : (z += 1) {
-                var x: i32 = low[0];
-                while (x < low[0] + span) : (x += 1) {
-                    const position: terrain_chunks.Position = .{ .x = x, .y = y, .z = z };
-                    const section = terrain_chunks.sectionAt(world, position);
-                    const slot = for (self.sections[0..count], 0..) |known, index| {
-                        if (std.meta.eql(known.section, section)) break index;
-                    } else slot: {
-                        assert(count < sections_max);
-                        self.sections[count] = .{ .section = section, .edits = &.{} };
-                        count += 1;
-                        break :slot count - 1;
-                    };
-                    self.edits[slot][lengths[slot]] = .{ .index = terrain_chunks.localIndex(position), .state = state };
-                    lengths[slot] += 1;
-                }
-            }
+    fn init(process: *Process, allocator: std.mem.Allocator) !Worst {
+        var self: Worst = .{ .last = try reserveCapture(process, allocator), .now = try reserveCapture(process, allocator), .most = undefined };
+        for (self.last, &self.most) |registry, *most| {
+            most.* = try allocator.alloc(u64, registry.len);
+            @memset(most.*, 0);
         }
-        for (self.sections[0..count], 0..) |*section, slot| section.edits = self.edits[slot][0..lengths[slot]];
-        return self.sections[0..count];
+        return self;
+    }
+
+    fn observe(self: *Worst, process: *Process) void {
+        capture(process, self.now);
+        for (self.last, self.now, self.most) |last, now, most| for (last, now, most) |before, after, *worst| {
+            if (after.kind == .timer) worst.* = @max(worst.*, after.total - before.total);
+        };
+        std.mem.swap(Captured, &self.last, &self.now);
+    }
+
+    fn write(self: *const Worst, output: *std.Io.Writer) !void {
+        try output.writeAll("\nThe most of each timer in one tick of the flight           ms\n");
+        for (self.last, self.most) |registry, most| for (registry, most) |timer, worst| {
+            if (worst != 0) try output.print("{s:<52} {d:>8.2}\n", .{ timer.name, nanosecondsToMilliseconds(worst) });
+        };
     }
 };
+
 fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: i32, workload: Workload) !void {
     const ticks = workload.ticks;
     const warmup = workload.warmup;
     const player_count = workload.players;
     const burst_slots = 8;
     if (player_count == 0 or player_count > maximum) return error.InvalidPlayerCount;
-    if (workload.edit_size == 0 or workload.edit_size > Cube.side_max) return error.InvalidEditSize;
+    if (workload.edit_size == 0 or workload.edit_size > Builders.side_max) return error.InvalidEditSize;
     var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
@@ -239,7 +238,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     defer catalog.deinit(allocator);
     const session_plugins = lightning_rod.plugin.compose(.{ lightning_rod.plugin.configured(protocols.Handshake, .{}), connection_plugins(&catalog) });
     const gameplay = lightning_rod.plugin.replace(plugins, .{
-        lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
+        lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .render_distance = workload.view, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
         lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(player_count)),
     });
     const process = try Process.init(&memory, init, .{
@@ -267,6 +266,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const flight_start = try reserveCapture(process, allocator);
     const flight_turn = try reserveCapture(process, allocator);
     const flight_end = try reserveCapture(process, allocator);
+    var worst: Worst = try .init(process, allocator);
     var flight_captured: u2 = 0;
     try process.ready();
     var directions: [maximum][2]f64 = undefined;
@@ -287,14 +287,16 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     var missing_sum: usize = 0;
     var complete_ticks: usize = 0;
     var peak_scratch: usize = 0;
-    var edits: usize = 0;
-    var placed_blocks: [maximum]?[3]i32 = @splat(null);
-    var cube_edits: [Cube.sections_max][4096]terrain_chunks.BlockEdit = undefined;
-    var cube: Cube = .{ .edits = &cube_edits };
-    const cube_side: i32 = @intCast(workload.edit_size);
-    const edit_state: u16 = @intCast(game_data.registry.blockStateId(workload.edit_block) orelse return error.UnknownEditBlock);
-    const terrain = simulation.get(Chunks);
+    var looks: usize = 0;
+    const builders = simulation.get(Builders);
+    builders.side = @intCast(workload.edit_size);
+    builders.lead = @intCast(workload.edit_lead);
+    builders.state = @intCast(game_data.registry.blockStateId(workload.edit_block) orelse return error.UnknownEditBlock);
+    const blocks = simulation.get(vanilla.WorldBlocks);
+    const rules = &simulation.get(Lighting).deps.blocks.light;
     const started_tick = simulation.completed_tick;
+    const started_at = std.Io.Clock.now(.awake, init.io).nanoseconds;
+    var first_column: ?u64 = null;
     while (moving < ticks) {
         if (simulation.get(vanilla.Flat).generated_sections.load(.monotonic) != 0) return error.IncompleteImportedTerrain;
         {
@@ -321,7 +323,8 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                 player.position.z = (@as(f64, @floatFromInt(slot / workload.columns)) - @as(f64, @floatFromInt(rows - 1)) / 2) * @as(f64, @floatFromInt(workload.spacing[1]));
                 placed[slot] = true;
             }
-            if (joined != 0 and waiting >= warmup and workload.round_trip != 0) {
+            // With no speed they stand where they are.
+            if (workload.speed == 0) {} else if (joined != 0 and waiting >= warmup and workload.round_trip != 0) {
                 // Out along +x, then back over the same columns.
                 const half = ticks / 2;
                 const progress = if (moving < half) moving else 2 * half - @min(2 * half, moving);
@@ -333,12 +336,18 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                 player.position.x += directions[slot][0];
                 player.position.z += directions[slot][1];
             }
+            if (workload.walk) if (walkers.ground(blocks, rules, player.world, .{ player.position.x, player.position.y, player.position.z })) |height| {
+                player.position.y = height;
+            };
         }
+        // They build from the first tick that is measured.
+        if (joined == player_count and waiting == warmup) builders.interval = workload.edit_interval;
         try players.rebuildIndexes();
         if (joined == player_count) {
             if (waiting < warmup) waiting += 1 else {
                 if (moving == 0) {
                     capture(process, flight_start);
+                    capture(process, worst.last);
                     flight_captured = 1;
                 }
                 if (moving == ticks / 2) {
@@ -346,34 +355,16 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                     flight_captured = 2;
                 }
                 moving += 1;
-                if (workload.edit_interval != 0) for (players.activeSlots()) |slot| {
-                    // Players take turns, so every tick carries its share of the edits.
-                    if ((moving + slot) % workload.edit_interval != 0) continue;
-                    const record = &players.records[slot];
-                    // Each player places a cube and takes it away again on its next turn, so
-                    // every edit changes terrain and the world ends as it began.
-                    if (placed_blocks[slot]) |low| {
-                        try terrain.setSections(cube.fill(record.world, low, workload.edit_size, game_data.registry.block_air_default_state));
-                        placed_blocks[slot] = null;
-                    } else {
-                        const ahead = @as(i32, @intFromFloat(@floor(record.position.x))) + @as(i32, @intCast(workload.edit_lead));
-                        const across: i32 = @intFromFloat(@floor(record.position.z));
-                        // A single block lands where the player looks. A cube is centred on the
-                        // nearest column corner.
-                        const low: [3]i32 = if (cube_side == 1) .{ ahead, edit_height, across } else .{ @divFloor(ahead + 8, 16) * 16 - @divFloor(cube_side, 2), edit_height + 1 - cube_side, @divFloor(across + 8, 16) * 16 - @divFloor(cube_side, 2) };
-                        try terrain.setSections(cube.fill(record.world, low, workload.edit_size, edit_state));
-                        placed_blocks[slot] = low;
-                    }
-                    edits += workload.edit_size * workload.edit_size * workload.edit_size;
-                };
+                worst.observe(process);
+            }
+            // Looking at every column of every view takes as long as a tick, so not after each.
+            if (moving != 0 and moving % ticks_per_second == 0) {
+                looks += 1;
                 const snapshot = simulation.get(Streaming).snapshotVisibility();
                 var missing: usize = 0;
                 var center_lag: usize = 0;
-                var open_cursors: usize = 0;
-                var setting_up: usize = 0;
+                var unsettled: usize = 0;
                 var missing_players: usize = 0;
-                const delivery_radius = simulation.get(Streaming).deliveryRadius();
-                const side: usize = @intCast(2 * delivery_radius + 1);
                 // A column is missing while a player has not been sent it inside its view. Columns
                 // of the prefetch band past it are sent too, but are not visible.
                 for (players.activeSlots()) |slot| {
@@ -395,27 +386,41 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                     missing_players += @intFromBool(missing != missing_before);
                 }
                 // The per-tick series separates a growing backlog (too little throughput) from a steady lag.
-                for (players.activeSlots()) |slot| {
-                    const stream = snapshot.streams[slot];
-                    open_cursors += @intFromBool(stream.cursor < side * side);
-                    setting_up += @intFromBool(stream.setup != .streaming);
-                }
-                std.log.info("event=stress_missing tick={d} missing={d} center_lag={d} open_cursors={d} setting_up={d} missing_players={d}", .{ moving, missing, center_lag, open_cursors, setting_up, missing_players });
+                for (players.activeSlots()) |slot| unsettled += @intFromBool(!simulation.get(Streaming).settled(slot));
+                std.log.info("event=stress_missing tick={d} missing={d} center_lag={d} unsettled={d} missing_players={d}", .{ moving, missing, center_lag, unsettled, missing_players });
                 missing_sum += missing;
                 complete_ticks += @intFromBool(missing == 0);
             }
         } else if (waiting != 0 or moving != 0) return error.PlayerLostDuringStress;
-        if (joined != player_count and simulation.completed_tick - started_tick > 1200) return error.ClientAdmissionTimeout;
+        const sent = &simulation.get(Streaming).counts;
+        if (first_column == null and sent.columns.value() != 0) {
+            first_column = simulation.completed_tick - started_tick;
+            std.log.info("event=stress_first_column tick={d} ms={d}", .{ first_column.?, @divFloor(std.Io.Clock.now(.awake, init.io).nanoseconds - started_at, std.time.ns_per_ms) });
+        }
+        if (joined != player_count and simulation.completed_tick - started_tick > 1200 + 4 * player_count) {
+            // What each waits for.
+            var text: [64 * 1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&text);
+            simulation.get(Streaming).choosing.explain(&writer) catch {};
+            std.debug.print("{s}", .{writer.buffered()});
+            return error.ClientAdmissionTimeout;
+        }
         if ((simulation.completed_tick - started_tick) % 100 == 0) {
-            const stalled = simulation.get(Streaming);
             var stages: [16]usize = @splat(0);
             var configuring: usize = 0;
             for (players.activeSlots()) |slot| {
                 stages[@backingInt(players.records[slot].stage)] += 1;
                 configuring += @intFromBool(players.records[slot].configuring);
             }
-            std.log.info("event=stress_stages active={d} configuring={d} stages={any}", .{ players.activeSlots().len, configuring, stages[0..10] });
-            std.log.info("event=stress_progress players={d} warmup={d}/{d} flight={d}/{d} stalls_idle={d} stalls_epoch={d} stalls_candidates={d} new_columns={d}", .{ joined, waiting, warmup, moving, ticks, stalled.stalls.idle.value(), stalled.stalls.epoch.value(), stalled.stalls.candidates.value(), stalled.deliveries.new_columns.value() });
+            if (first_column == null) {
+                // What the nearest wait for.
+                var text: [1024]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&text);
+                simulation.get(Streaming).choosing.explain(&writer) catch {};
+                std.debug.print("{s}\n", .{writer.buffered()});
+            }
+            std.log.info("event=stress_stagesactive={d} configuring={d} stages={any}", .{ players.activeSlots().len, configuring, stages[0..10] });
+            std.log.info("event=stress_progress players={d} warmup={d}/{d} flight={d}/{d} columns={d} behind={d} repaired={d} left_behind={d}", .{ joined, waiting, warmup, moving, ticks, sent.columns.value(), sent.behind.value(), sent.repaired.value(), sent.left.value() });
         }
         try simulation.poll();
         if (process.exporter) |*exporter| try exporter.poll(init.io);
@@ -427,12 +432,13 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     if (simulation.get(vanilla.Flat).generated_sections.load(.monotonic) != 0) return error.IncompleteImportedTerrain;
     var report_buffer: [8192]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &report_buffer);
-    try output.interface.print("players={d} flight_ticks={d} warmup_ticks={d} speed={d}_blocks/s complete_horizon_ticks={d} mean_missing_columns={d:.2} block_edits={d}\nreserved_MiB={d:.2} assigned_MiB={d:.2}\n", .{ joined, ticks, warmup, workload.speed, complete_ticks, @as(f64, @floatFromInt(missing_sum)) / @as(f64, @floatFromInt(ticks)), edits, @as(f64, @floatFromInt(memory.reserved_bytes)) / 1048576, @as(f64, @floatFromInt(memory.assigned_bytes)) / 1048576 });
+    try output.interface.print("players={d} flight_ticks={d} warmup_ticks={d} speed={d}_blocks/s seconds_with_every_column={d} mean_missing_columns={d:.2} block_edits={d}\nreserved_MiB={d:.2} assigned_MiB={d:.2}\n", .{ joined, ticks, warmup, workload.speed, complete_ticks, @as(f64, @floatFromInt(missing_sum)) / @as(f64, @floatFromInt(@max(looks, 1))), builders.edits, @as(f64, @floatFromInt(memory.reserved_bytes)) / 1048576, @as(f64, @floatFromInt(memory.assigned_bytes)) / 1048576 });
     capture(process, flight_end);
     std.debug.assert(flight_captured == 2);
     try flightMetrics("Outbound", flight_start, flight_turn, ticks / 2, &output.interface);
     try flightMetrics("Return", flight_turn, flight_end, ticks - ticks / 2, &output.interface);
     try flightMetrics("Flight", flight_start, flight_end, ticks, &output.interface);
+    try worst.write(&output.interface);
     try usage(process, &output.interface);
     try reservations(process, &output.interface);
     try output.interface.print("Tick scratch: peak_bytes={d} capacity_bytes={d}\n", .{ peak_scratch, simulation.temporary.buffer.len });
@@ -496,6 +502,7 @@ fn nanosecondsToMilliseconds(value: u64) f64 {
 fn reservations(process: *Process, output: *std.Io.Writer) !void {
     const simulation = process.simulation;
     const streaming = simulation.get(Streaming);
+    const geometry = &streaming.preparing.floods.geometry;
     const chunks = simulation.get(Chunks);
     const store = &chunks.cache.backend.store;
     const lighting = simulation.get(Lighting);
@@ -510,14 +517,14 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
     }
     try output.writeAll("\nReservation breakdown                         bytes       MiB\n");
     const rows = .{
-        .{ "Visibility topology tiles", std.mem.sliceAsBytes(streaming.floods.geometry.tiles).len },
-        .{ "Visibility mixed section cache", std.mem.sliceAsBytes(streaming.floods.geometry.mixed).len },
-        .{ "Visibility metadata values", streaming.floods.geometry.prepared_records.len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.nodes).len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.blocks).len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.available_roots).len },
-        .{ "Visibility flood query", std.mem.sliceAsBytes(streaming.floods.geometry.query.topology).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.masks).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.known).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.incoming_cones).len },
-        .{ "Visibility snapshot metadata", std.mem.sliceAsBytes(streaming.floods.geometry.views).len },
-        .{ "Visibility snapshot masks", streaming.floods.geometry.views.len * std.mem.sliceAsBytes(streaming.floods.geometry.views[0].masks).len * 2 },
-        .{ "Player lighting receipts", std.mem.sliceAsBytes(streaming.light_receipts.entries).len },
-        .{ "Player section masks", 6 * std.mem.sliceAsBytes(streaming.occluded).len },
+        .{ "Visibility topology tiles", std.mem.sliceAsBytes(geometry.tiles).len },
+        .{ "Visibility mixed section cache", std.mem.sliceAsBytes(geometry.mixed).len },
+        .{ "Visibility metadata values", geometry.prepared_records.len + std.mem.sliceAsBytes(geometry.prepared_pool.nodes).len + std.mem.sliceAsBytes(geometry.prepared_pool.blocks).len + std.mem.sliceAsBytes(geometry.prepared_pool.available_roots).len },
+        .{ "Visibility flood query", std.mem.sliceAsBytes(geometry.query.topology).len + std.mem.sliceAsBytes(geometry.query.masks).len + std.mem.sliceAsBytes(geometry.query.known).len + std.mem.sliceAsBytes(geometry.query.incoming_cones).len },
+        .{ "Visibility snapshot metadata", std.mem.sliceAsBytes(geometry.views).len },
+        .{ "Visibility snapshot masks", geometry.views.len * std.mem.sliceAsBytes(geometry.views[0].masks).len * 2 },
+        .{ "Player columns", 8 * std.mem.sliceAsBytes(streaming.choosing.occluded).len },
+        .{ "Column slots", std.mem.sliceAsBytes(streaming.choosing.slots).len + std.mem.sliceAsBytes(streaming.choosing.waiters).len + std.mem.sliceAsBytes(streaming.preparing.frames).len },
         .{ "Section cache values", chunks.cache.values.len },
         .{ "Decoded group tiles", store.tile_bytes.len + std.mem.sliceAsBytes(store.tiles).len },
         .{ "Overlay and base rows of a step", store.rows.len },
@@ -546,7 +553,7 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     inline for (pool_names, pools) |name, pool| {
         try output.print("{s:<34} {d:>6} / {d:<6} {d:>20.2}\n", .{ name, pool.maximum_in_use.load(.monotonic), pool.maximum, @as(f64, @floatFromInt(pool.bytes.len)) / 1048576 });
     }
-    for (process.network.staging.lanes) |lane| try output.print("staging lane {t:<22} {d:>12} / {d:<12}\n", .{ lane.role, lane.peak, lane.bytes.len });
+    for (process.network.staging.lanes) |lane| try output.print("staging lane {d:>35} / {d:<12}\n", .{ lane.peak, lane.bytes.len });
     const simulation = process.simulation;
     const chunks = simulation.get(Chunks);
     const streaming = simulation.get(Streaming);
@@ -573,12 +580,13 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     }
     var classified: usize = 0;
     var mixed: usize = 0;
-    for (streaming.floods.geometry.tiles) |tile| {
+    const geometry = &streaming.preparing.floods.geometry;
+    for (geometry.tiles) |tile| {
         classified += @popCount(tile.known);
         mixed += @popCount(tile.known & ~(tile.open | tile.closed));
     }
-    try output.print("\nVisibility: columns={d}/{d} classified_sections={d} mixed_sections={d} section_capacity={d} views={d} completed={d}\n", .{ streaming.floods.geometry.lookup.count(), streaming.floods.geometry.tiles.len, classified, mixed, streaming.floods.geometry.tiles.len * streaming.floods.geometry.tiles[0].sections.len, streaming.floods.geometry.views.len, streaming.floods.geometry.completed });
-    try output.print("Mixed topology: used={d} peak={d} capacity={d} evictions={d}\n", .{ streaming.floods.geometry.mixed_used, streaming.floods.geometry.mixed_peak, streaming.floods.geometry.mixed.len, streaming.floods.geometry.mixed_evictions });
+    try output.print("\nVisibility: columns={d}/{d} classified_sections={d} mixed_sections={d} section_capacity={d} views={d} completed={d}\n", .{ geometry.lookup.count(), geometry.tiles.len, classified, mixed, geometry.tiles.len * geometry.tiles[0].sections.len, geometry.views.len, geometry.completed });
+    try output.print("Mixed topology: used={d} peak={d} capacity={d} evictions={d}\n", .{ geometry.mixed_used, geometry.mixed_peak, geometry.mixed.len, geometry.mixed_evictions });
     const lighting = simulation.get(Lighting);
     if (lighting.memory) |memory| {
         const did = memory.counters;

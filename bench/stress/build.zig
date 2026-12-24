@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("minecraft_java", b.dependency("minecraft_java", .{ .target = target, .optimize = optimize }).module("minecraft_java"));
     module.addImport("game_data", vanilla.import_table.get("game_data").?);
     module.addImport("chunks", vanilla.import_table.get("chunks").?);
+    module.addImport("lighting", b.dependency("terrain", .{ .target = target, .optimize = optimize }).module("terrain").import_table.get("lighting").?);
     const executable = b.addExecutable(.{ .name = "stress-bench", .root_module = module });
     module.addObjectFile(core.namedLazyPath("runtime"));
     b.installArtifact(executable);

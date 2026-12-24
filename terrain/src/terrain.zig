@@ -2,13 +2,11 @@ const std = @import("std");
 const chunks = @import("chunks");
 const loop = @import("lightning_rod").system.loop;
 const Streaming = @import("streaming.zig").Streaming;
-const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
 const BlockChanges = @import("block_changes.zig").BlockChanges;
 
 pub const Terrain = struct {
     chunks: *chunks.Chunks,
     streaming: *Streaming,
-    blocks: *BlockSynchronization,
     io: std.Io,
     /// Of the pass under way: the step it takes next, and whether any did something.
     next: usize = 0,
@@ -17,12 +15,12 @@ pub const Terrain = struct {
     again: bool = false,
 
     /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
-    /// the tick: blocks generated, the chunk store's own work, the producer's steps, the send that
-    /// reads what they made, block changes, then the columns the tick asked for read, and light. Last,
-    /// saved columns counted in the background, only in a pass where nothing else had work, so the
-    /// count never stands before a send. The part takes one at a time, but for the blocks generated,
-    /// which are the workers'. A test may take them all, and run the tick between any two.
-    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, columns, light, count };
+    /// the tick: blocks generated, the chunk store's own work, the producer's steps, the frames and
+    /// views the tick asked for, then the columns it asked for read, blocks and light. Last, saved
+    /// columns counted in the background, only in a pass where nothing else had work, so the count
+    /// never stands before a frame. The part takes one at a time, but for the blocks generated, which
+    /// are the workers'. A test may take them all, and run the tick between any two.
+    pub const Step = enum { generate, chunks, copy, solve, publish, prepare, columns, count };
 
     pub fn start(self: *Terrain) void {
         self.chunks.attach();
@@ -47,27 +45,23 @@ pub const Terrain = struct {
     /// One step. Whether it did anything, as what makes the terrain thread run another pass.
     pub fn step(self: *Terrain, which: Step) !bool {
         const began = std.Io.Clock.now(.awake, self.io);
-        defer if (which != .send) {
-            self.streaming.spent += began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds;
+        const preparing = &self.streaming.preparing;
+        defer if (which != .prepare) {
+            preparing.spent += began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds;
         };
         return switch (which) {
             .generate => try self.chunks.generation.processBatch(self.io) != 0,
             .chunks => try self.chunks.pass(),
-            .copy => try self.streaming.produce(.copy),
-            .solve => try self.streaming.produce(.solve),
-            .publish => try self.streaming.produce(.publish),
-            .send => try self.streaming.send(self.io),
-            .blocks => try self.blocks.poll(self.io),
+            .copy => try preparing.produce(.copy),
+            .solve => try preparing.produce(.solve),
+            .publish => try preparing.produce(.publish),
+            .prepare => try preparing.prepare(),
             .columns => self.streaming.deps.lighting.readColumns(),
-            .light => try self.streaming.pollLight(),
             .count => try self.chunks.countSaved(),
         };
     }
 
     pub fn stop(self: *Terrain) void {
-        self.streaming.releaseTile();
-        // A reload that failed goes on in a thread of its own again.
-        self.streaming.deps.sessions.staging.leave(.background);
         self.chunks.stop();
         self.next = 0;
     }
@@ -106,12 +100,12 @@ pub const Terrain = struct {
     }
 };
 
-/// What terrain is handed as a tick ends: the views, the block changes and the light the tick made,
-/// then its bell rung. Last in the tick, after what the tick changed is written.
+/// What players are sent and terrain is asked for as a tick ends. Last in the tick, after what the
+/// tick changed is written.
 pub const TickEnd = struct {
     pub const id = "lightning_rod:terrain_tick_end";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { streaming: *Streaming, blocks: *BlockSynchronization, changes: *BlockChanges };
+    pub const Dependencies = struct { streaming: *Streaming, changes: *BlockChanges };
 
     deps: Dependencies,
 
@@ -122,11 +116,9 @@ pub const TickEnd = struct {
     }
 
     pub fn tick(self: *TickEnd) !void {
-        // What the tick changed goes out before terrain is told of it.
+        // What the tick changed goes out while every column changed is in memory, and to where
+        // clients still have their columns.
         try self.deps.changes.finish();
-        self.deps.blocks.endTick(true);
-        self.deps.streaming.endTick(true);
-        self.deps.streaming.publish();
-        self.deps.blocks.publish();
+        try self.deps.streaming.endTick();
     }
 };

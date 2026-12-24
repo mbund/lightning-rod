@@ -132,10 +132,23 @@ pub fn reserveBytes(connections: usize, packet_max: usize) usize {
     return pages * Pages.page_bytes;
 }
 
-/// Memory for the logs of so many connections: what each tick may add, the largest
-/// parcel, and a largest packet for every connection to be behind by.
+/// Memory for the logs of so many connections: a largest packet for every connection to be behind
+/// by, and what each log keeps free for its next tick, see `OutputLog.tickRoom`.
 pub fn memoryBytes(connections: usize, packet_max: usize, parcel_bytes: usize, logs: usize) usize {
-    return (connections + logs) * reserveBytes(connections, packet_max) + logs * parcel.Blocks.pagesFor(parcel_bytes) * Pages.page_bytes;
+    const reserve = reserveBytes(connections, packet_max);
+    return (connections + 2 * logs) * reserve + logs * parcel.Blocks.pagesFor(parcel_bytes) * Pages.page_bytes;
+}
+
+/// What frames are guaranteed of the pages of the process: the largest taken at once, and a page a
+/// connection, so the nearest column of each can be on its way whatever else takes memory.
+///
+/// How many are held is not reserved, as everyone who gets a column shares its frame:
+///     min(sum over connections of min((2 r + 1)^2, asked ahead + 10 unanswered ticks * columns a tick),
+///         columns in all views together)
+/// With everyone apart the first decides, and in a crowd the second, one view however many stand
+/// in it. The pages lend what is free, and once they do not, fewer columns are asked for.
+pub fn frameBytes(connections: usize, largest: usize) usize {
+    return (connections + parcel.Blocks.pagesFor(largest)) * Pages.page_bytes;
 }
 
 pub const Bytes = struct {
@@ -207,8 +220,8 @@ pub const OutputLog = struct {
     /// those for a tick, so a pass that found no room finds it a tick later.
     blocks: parcel.Blocks,
     parcel_reserve: usize = 0,
-    waiting_first: ?*parcel.Block = null,
-    waiting_last: ?*parcel.Block = null,
+    /// Where the frames parcels name lie, in pages of another memory: nobody is cut off for them.
+    frames: parcel.Blocks,
     /// Where whoever takes what is sent by hand stands, with no network thread to read it.
     hand: Position = nobody,
     /// The longest packet, which the reserve holds.
@@ -218,12 +231,12 @@ pub const OutputLog = struct {
     const untagged = std.math.maxInt(u64);
 
     /// A log for so many connections, none of whose packets is longer than `packet_max`.
-    pub fn init(allocator: std.mem.Allocator, connections: usize, memory: *Memory, packet_max: usize) !OutputLog {
+    pub fn init(allocator: std.mem.Allocator, connections: usize, memory: *Memory, frame_memory: *Memory, packet_max: usize) !OutputLog {
         const pages = memory.pool.pageCount();
         if (connections == 0 or @sizeOf(Header) + audienceWords(connections) * 8 > page_bytes) return error.InvalidConfiguration;
         const kept = reserveBytes(connections, packet_max) / page_bytes;
         if (pages <= kept) return error.InvalidConfiguration;
-        var self = try initPages(allocator, connections, memory, pages);
+        var self = try initPages(allocator, connections, memory, frame_memory, pages);
         self.slots = try allocator.alloc(Slot, connections);
         self.reserve = kept;
         self.packet_max = packet_max;
@@ -231,7 +244,7 @@ pub const OutputLog = struct {
         return self;
     }
 
-    fn initPages(allocator: std.mem.Allocator, connections: usize, memory: *Memory, pages: usize) !OutputLog {
+    fn initPages(allocator: std.mem.Allocator, connections: usize, memory: *Memory, frame_memory: *Memory, pages: usize) !OutputLog {
         const words = audienceWords(connections);
         const self: OutputLog = .{
             .memory = memory,
@@ -243,6 +256,7 @@ pub const OutputLog = struct {
             .words = words,
             .reserve = 0,
             .blocks = try .init(allocator, memory),
+            .frames = try .init(allocator, frame_memory),
         };
         for (self.tags) |*tag| tag.* = .init(untagged);
         return self;
@@ -334,6 +348,12 @@ pub const OutputLog = struct {
         self.published.store(self.end, .release);
     }
 
+    /// Pages free as a tick begins: what it adds before its parcel, the largest parcel, and what is
+    /// kept beside a parcel for what the tick adds after.
+    fn tickRoom(self: *const OutputLog) usize {
+        return 2 * self.reserve + self.parcel_reserve;
+    }
+
     /// The tick's end: what it appended may be read, and what everyone has read goes. Connections
     /// to be cut off, so that the next tick has its room, are put in `cut`, the furthest behind
     /// first, and how many. Their pages go once the network thread has let go of them.
@@ -342,7 +362,7 @@ pub const OutputLog = struct {
         self.free();
         var count: usize = 0;
         // Cut off already, a connection holds pages only until the network thread looks.
-        while (self.memory.freeCount() + self.pending() < self.reserve + self.parcel_reserve and count < cut.len) {
+        while (self.memory.freeCount() + self.pending() < self.tickRoom() and count < cut.len) {
             var worst: ?usize = null;
             for (self.slots, 0..) |*slot, at| {
                 if (!slot.open or slot.cut.load(.monotonic)) continue;
@@ -389,6 +409,7 @@ pub const OutputLog = struct {
     /// Pages wholly before a place go, for whoever reads a log that nobody else does.
     pub fn dropBefore(self: *OutputLog, place: Position) void {
         self.blocks.free(place);
+        self.frames.free(place);
         self.memory.acquire();
         defer self.memory.release();
         while (self.first < place / page_bytes) : (self.first += 1) self.memory.pool.give(self.held[@intCast(self.first % self.held.len)]);
@@ -400,6 +421,7 @@ pub const OutputLog = struct {
             least = @min(least, slot.cursor.load(.acquire));
         };
         self.blocks.free(least);
+        self.frames.free(least);
         if (self.first >= least / page_bytes) return;
         self.memory.acquire();
         defer self.memory.release();
@@ -441,59 +463,39 @@ pub const OutputLog = struct {
         return @alignCast(std.mem.bytesAsSlice(u64, bytes));
     }
 
-    /// Room for a parcel, or for frames parcels will name, of so many bytes. None while others hold
-    /// it: what a tick may add is never lent. Whoever is refused asks again next tick, and the end
-    /// of this one cuts off whoever is in the way.
+    /// Room for a parcel of so many bytes. None while others hold it: what a tick may add is never
+    /// lent. Whoever is refused asks again next tick, and the end of this one cuts off whoever is in
+    /// the way.
     pub fn takeBlock(self: *OutputLog, bytes: usize) ?*parcel.Block {
+        return self.takeFrom(&self.blocks, bytes, self.reserve);
+    }
+
+    /// Room for frames parcels will name, or none when their memory has no more: whoever asks takes
+    /// fewer, and more once some were sent.
+    pub fn takeFrames(self: *OutputLog, bytes: usize) ?*parcel.Block {
+        return self.takeFrom(&self.frames, bytes, 0);
+    }
+
+    fn takeFrom(self: *OutputLog, blocks: *parcel.Blocks, bytes: usize, keep: usize) ?*parcel.Block {
         // The room is sized by the largest there is.
         assert(parcel.Blocks.pagesFor(bytes) <= self.parcel_reserve);
-        if (self.blocks.take(bytes, self.reserve)) |block| return block;
+        if (blocks.take(bytes, keep)) |block| return block;
         // What the network was done with since the tick ended.
         self.free();
-        return self.blocks.take(bytes, self.reserve);
+        return blocks.take(bytes, keep);
     }
 
-    /// A parcel for the connections whose bits are set. It waits until parcels are entered, as whoever made
-    /// it may be another thread than the tick, whose packets go first.
-    pub fn addParcel(self: *OutputLog, writer: *parcel.Writer, names: []const *parcel.Block, audience: []const u64) void {
+    /// A parcel for the connections whose bits are set, whose chunks lie in the frames named. It
+    /// follows what was sent so far. With no memory for its entry nothing of it is sent, as for a
+    /// packet.
+    pub fn appendParcel(self: *OutputLog, writer: *const parcel.Writer, names: []const *parcel.Block, audience: []const u64) error{MemoryExhausted}!void {
         assert(audience.len == self.words);
-        const block = writer.block;
-        writer.finish(audience, names);
-        block.waiting += 1;
-        if (self.waiting_last) |last| last.next = block else self.waiting_first = block;
-        self.waiting_last = block;
-    }
-
-    /// The parcels that wait follow what was sent. True if there were any. What there is no page
-    /// for waits on, in order, for the pages the end of the tick frees.
-    pub fn enterParcels(self: *OutputLog) bool {
-        var entered = false;
-        while (self.waiting_first) |block| {
-            const audience = self.blocks.values(u64, block.audience);
-            var anyone = false;
-            for (audience) |word| anyone = anyone or word != 0;
-            if (anyone) {
-                self.enter(.parcel, .{ .audience = audience }, .{}, std.mem.sliceAsBytes(&block.firsts)) catch return entered;
-                block.entry = self.last;
-                entered = true;
-            }
-            if (block.names.length != 0) for (self.blocks.values(u32, block.names)) |id| {
-                const named = &self.blocks.blocks[id];
-                named.waiting -= 1;
-                if (anyone) named.entry = self.last;
-            };
-            block.waiting -= 1;
-            self.waiting_first = block.next;
-            block.next = null;
-            if (self.waiting_first == null) self.waiting_last = null;
+        try self.enter(.parcel, .{ .audience = audience }, .{}, std.mem.sliceAsBytes(&writer.firsts));
+        writer.block.entry = self.last;
+        for (names) |named| {
+            assert(named.held);
+            named.entry = self.last;
         }
-        return entered;
-    }
-
-    /// The parcels that wait are no longer for a connection slot, whatever its generation.
-    pub fn forget(self: *OutputLog, index: u32) void {
-        var at = self.waiting_first;
-        while (at) |block| : (at = block.next) self.blocks.values(u64, block.audience)[index / 64] &= ~(@as(u64, 1) << @intCast(index % 64));
     }
 
     // The network thread's.
@@ -619,14 +621,12 @@ test "each connection is given exactly what is for it, in order, however far beh
         const random = prng.random();
         const connections = 6;
         var memory = try Memory.init(allocator, 64 * Pages.page_bytes);
-        var log = try OutputLog.init(allocator, connections, &memory, 256 * 1024);
-        // What another thread prepares goes in parcels, entered as each tick ends, less what was forgotten.
+        var log = try OutputLog.init(allocator, connections, &memory, &memory, 256 * 1024);
+        // Packets and parcels, one after another in any order, as a tick sends them.
         const room = parcel.Writer.bytesFor(.{ .packets = 1, .recipients = connections, .bytes = 256 * 1024 }, connections, 1);
         log.parcel_reserve = parcel.Blocks.pagesFor(room);
-        var side_due: [connections]std.ArrayList(u32) = @splat(.empty);
         var refused: usize = 0;
-        var spliced: usize = 0;
-        var forgotten_count: usize = 0;
+        var parcels: usize = 0;
         var clients: [connections]Client = @splat(.{});
         const buffer = try allocator.alloc(u8, 256 * 1024);
         const scratch = try allocator.alloc(u8, 256 * 1024);
@@ -652,24 +652,19 @@ test "each connection is given exactly what is for it, in order, however far beh
             }
             // Some ticks send to one connection alone, so that pages hold nothing for the rest.
             const only: ?usize = if (random.boolean()) random.uintLessThan(usize, connections) else null;
-            for (0..random.uintLessThan(usize, 12)) |_| {
-                var recipients: [connections]Handle = undefined;
-                var count: usize = 0;
-                for (&clients, 0..) |*client, index| if (client.open and aimed(random, only, index)) {
-                    recipients[count] = .{ .index = @intCast(index), .generation = client.generation };
-                    count += 1;
-                    try client.due.append(allocator, number);
-                };
-                try log.append(recipients[0..count], metaOf(number), packetOf(number, buffer));
-                number += 1;
-            }
-            for (0..random.uintLessThan(usize, 6)) |_| {
+            for (0..random.uintLessThan(usize, 17)) |_| {
                 var recipients: [connections]Handle = undefined;
                 var count: usize = 0;
                 for (&clients, 0..) |*client, index| if (client.open and aimed(random, only, index)) {
                     recipients[count] = .{ .index = @intCast(index), .generation = client.generation };
                     count += 1;
                 };
+                if (random.uintLessThan(u8, 3) != 0) {
+                    for (recipients[0..count]) |handle| try clients[handle.index].due.append(allocator, number);
+                    try log.append(recipients[0..count], metaOf(number), packetOf(number, buffer));
+                    number += 1;
+                    continue;
+                }
                 if (count == 0) continue;
                 const block = log.takeBlock(room) orelse {
                     refused += 1;
@@ -681,28 +676,17 @@ test "each connection is given exactly what is for it, in order, however far beh
                 writer.packet(packetOf(number, buffer), slots[0..count]);
                 var bits: u64 = 0;
                 for (slots[0..count]) |slot| bits |= @as(u64, 1) << @intCast(slot);
-                log.addParcel(&writer, &.{}, &.{bits});
+                try log.appendParcel(&writer, &.{}, &.{bits});
                 log.blocks.letGo(block);
-                for (recipients[0..count]) |handle| try side_due[handle.index].append(allocator, number);
+                for (recipients[0..count]) |handle| try clients[handle.index].due.append(allocator, number);
+                parcels += 1;
                 number += 1;
-            }
-            if (random.uintLessThan(u8, 4) == 0) {
-                const index = random.uintLessThan(u32, connections);
-                log.forget(index);
-                forgotten_count += side_due[index].items.len;
-                side_due[index].clearRetainingCapacity();
-            }
-            spliced += @intFromBool(log.enterParcels());
-            try testing.expectEqual(null, log.waiting_first);
-            for (&clients, &side_due) |*client, *due| {
-                try client.due.appendSlice(allocator, due.items);
-                due.clearRetainingCapacity();
             }
             var cut: [connections]Handle = undefined;
             const gone = cut[0..log.finishTick(&cut)];
             // Those cut off come furthest behind first, and nobody who lags is left while room is short.
             for (gone, 0..) |handle, at| if (at > 0) try testing.expect(log.cursor(gone[at - 1]) <= log.cursor(handle));
-            if (memory.pool.freeCount() + log.pending() < log.reserve + log.parcel_reserve) for (log.slots) |*slot| {
+            if (memory.pool.freeCount() + log.pending() < log.tickRoom()) for (log.slots) |*slot| {
                 if (slot.open and !slot.cut.load(.monotonic)) try testing.expect(slot.cursor.load(.monotonic) / Pages.page_bytes >= log.end / Pages.page_bytes and !log.blocks.keeps(slot.cursor.load(.monotonic)));
             };
             for (gone) |handle| {
@@ -760,7 +744,7 @@ test "each connection is given exactly what is for it, in order, however far beh
         _ = log.finishTick(&.{});
         // The page being written is all that stays.
         try testing.expect(memory.pool.pageCount() - memory.pool.freeCount() <= 1);
-        try testing.expect(cuts > 0 and spanned > 20 and spliced > 500 and refused < spliced and forgotten_count > 100);
+        try testing.expect(cuts > 0 and spanned > 20 and parcels > 500 and refused < parcels);
     }
 }
 
@@ -768,7 +752,7 @@ test "a tick that adds more than there is memory for fails, and adds nothing by 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var memory = try Memory.init(arena.allocator(), 8 * Pages.page_bytes);
-    var log = try OutputLog.init(arena.allocator(), 2, &memory, 3 * Pages.page_bytes);
+    var log = try OutputLog.init(arena.allocator(), 2, &memory, &memory, 3 * Pages.page_bytes);
     const handle: Handle = .{ .index = 1, .generation = 3 };
     log.open(handle);
     const packet = try arena.allocator().alloc(u8, 3 * Pages.page_bytes);
@@ -799,7 +783,7 @@ test "a thread reads what another sends, in order and whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var memory = try Memory.init(arena.allocator(), 32 * Pages.page_bytes);
-    var log = try OutputLog.init(arena.allocator(), 1, &memory, 256);
+    var log = try OutputLog.init(arena.allocator(), 1, &memory, &memory, 256);
     const handle: Handle = .{ .index = 0, .generation = 1 };
     log.open(handle);
     const total = 20_000;
@@ -890,7 +874,7 @@ test "logs of two threads draw on one memory, and neither sees the other's" {
     };
     var senders: [2]Sender = undefined;
     for (&senders, 1..) |*sender, mark| {
-        sender.* = .{ .log = try .init(arena.allocator(), 1, &memory, 5000), .mark = @intCast(mark) };
+        sender.* = .{ .log = try .init(arena.allocator(), 1, &memory, &memory, 5000), .mark = @intCast(mark) };
         sender.log.open(.{ .index = 0, .generation = 1 });
     }
     const thread = try std.Thread.spawn(.{}, Sender.run, .{&senders[0]});
@@ -904,7 +888,7 @@ test "a parcel is read in order with the packets about it, by each share" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var memory: Memory = try .init(arena.allocator(), 32 * Pages.page_bytes);
-    var log: OutputLog = try .init(arena.allocator(), 8, &memory, 1000);
+    var log: OutputLog = try .init(arena.allocator(), 8, &memory, &memory, 1000);
     const room = parcel.Writer.bytesFor(.{ .packets = 2, .recipients = 16, .bytes = 8 }, 8, 2);
     log.parcel_reserve = parcel.Blocks.pagesFor(room);
     const both = [_]Handle{ .{ .index = 1, .generation = 1 }, .{ .index = 6, .generation = 1 } };
@@ -914,8 +898,7 @@ test "a parcel is read in order with the packets about it, by each share" {
     var writer: parcel.Writer = .{ .blocks = &log.blocks, .block = block, .shares = .{ .count = 2, .slots = 4 } };
     writer.packet("one", &.{ 1, 6 });
     writer.packet("two", &.{6});
-    log.addParcel(&writer, &.{}, &.{0b100_0010});
-    try testing.expect(log.enterParcels());
+    try log.appendParcel(&writer, &.{}, &.{0b100_0010});
     log.blocks.letGo(block);
     try log.append(&both, .{}, "after");
     log.publish();
@@ -935,10 +918,10 @@ test "a slow client in the way of the largest parcel holds the others up one tic
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const largest = 5 * Pages.page_bytes;
-    // What a tick may add, the largest parcel, and the page being written: nothing to spare.
-    const pages = reserveBytes(4, 1000) / Pages.page_bytes + 5 + 1;
+    // What is kept free for a tick, and the page being written: nothing to spare.
+    const pages = 2 * reserveBytes(4, 1000) / Pages.page_bytes + 5 + 1;
     var memory: Memory = try .init(arena.allocator(), pages * Pages.page_bytes);
-    var log: OutputLog = try .init(arena.allocator(), 4, &memory, 1000);
+    var log: OutputLog = try .init(arena.allocator(), 4, &memory, &memory, 1000);
     log.parcel_reserve = 5;
     const slow: Handle = .{ .index = 0, .generation = 1 };
     const quick: Handle = .{ .index = 1, .generation = 1 };
@@ -955,8 +938,7 @@ test "a slow client in the way of the largest parcel holds the others up one tic
             sent += 1;
             var writer: parcel.Writer = .{ .blocks = &log.blocks, .block = block, .shares = .{ .slots = 4 } };
             for (0..4) |_| writer.packet(&@as([60_000]u8, @splat(3)), if (slow_reads) &.{ 0, 1 } else &.{1});
-            log.addParcel(&writer, &.{}, if (slow_reads) &.{0b11} else &.{0b10});
-            try testing.expect(log.enterParcels());
+            try log.appendParcel(&writer, &.{}, if (slow_reads) &.{0b11} else &.{0b10});
             log.blocks.letGo(block);
         } else {
             refused_in_a_row += 1;
@@ -974,4 +956,102 @@ test "a slow client in the way of the largest parcel holds the others up one tic
         }
     }
     try testing.expect(!slow_reads and sent >= 38);
+}
+
+test "the tick finds room for its largest parcel after packets of its own, whoever is behind" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const largest = 5 * Pages.page_bytes;
+    const pages = 2 * reserveBytes(4, 1000) / Pages.page_bytes + 5 + 1;
+    var memory: Memory = try .init(arena.allocator(), pages * Pages.page_bytes);
+    var log: OutputLog = try .init(arena.allocator(), 4, &memory, &memory, 1000);
+    log.parcel_reserve = 5;
+    const both = [_]Handle{ .{ .index = 0, .generation = 1 }, .{ .index = 1, .generation = 1 } };
+    for (both) |handle| log.open(handle);
+    var cut: [4]Handle = undefined;
+    var readers: []const Handle = &both;
+    for (0..40) |_| {
+        try log.append(readers, .{}, &@as([1000]u8, @splat(1)));
+        const block = log.takeBlock(largest).?;
+        var writer: parcel.Writer = .{ .blocks = &log.blocks, .block = block, .shares = .{ .slots = 4 } };
+        for (0..4) |_| writer.packet(&@as([60_000]u8, @splat(3)), if (readers.len == 2) &.{ 0, 1 } else &.{1});
+        try log.appendParcel(&writer, &.{}, if (readers.len == 2) &.{0b11} else &.{0b10});
+        log.blocks.letGo(block);
+        try log.append(readers, .{}, &@as([1000]u8, @splat(2)));
+        // The second reads everything, the first nothing.
+        log.publish();
+        log.advance(both[1], log.published.load(.monotonic));
+        for (cut[0..log.finishTick(&cut)]) |handle| {
+            try testing.expectEqual(both[0], handle);
+            readers = both[1..];
+            log.letGo(handle);
+            log.close(handle);
+        }
+    }
+    try testing.expectEqual(1, readers.len);
+}
+
+test "a parcel there is no memory to enter is not sent, and holds nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var memory: Memory = try .init(arena.allocator(), 8 * Pages.page_bytes);
+    var log: OutputLog = try .init(arena.allocator(), 2, &memory, &memory, 1000);
+    log.parcel_reserve = 1;
+    const handle: Handle = .{ .index = 1, .generation = 1 };
+    log.open(handle);
+    const frame = log.takeFrames(5).?;
+    _ = log.frames.put(frame, "frame");
+    const block = log.takeBlock(1000).?;
+    var writer: parcel.Writer = .{ .blocks = &log.blocks, .block = block, .shares = .{ .slots = 2 } };
+    writer.packet("lost", &.{1});
+    while (true) log.append(&.{handle}, .{}, "x") catch break;
+    const before = log.position();
+    try testing.expectError(error.MemoryExhausted, log.appendParcel(&writer, &.{frame}, &.{0b10}));
+    try testing.expectEqual(before, log.position());
+    log.blocks.letGo(block);
+    log.frames.letGo(frame);
+    log.free();
+    try testing.expectEqual(0, log.blocks.count + log.frames.count);
+}
+
+test "frames come from the pages shared, as many as they are guaranteed at least, and nobody goes for them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var shared: Pages.Pool = try .init(allocator, 10 * Pages.page_bytes);
+    var other: Pages.Pool = undefined;
+    try other.begin(allocator, .{ .name = "other", .fixed = null, .shared = &shared, .guaranteed = 0 });
+    var frame_memory: Memory = .{ .pool = undefined };
+    try frame_memory.pool.begin(allocator, .{ .name = "frames", .fixed = null, .shared = &shared, .guaranteed = 4 * Pages.page_bytes });
+    var memory: Memory = try .init(allocator, (2 + 2 * 1 + 1) * Pages.page_bytes);
+    var log: OutputLog = try .init(allocator, 2, &memory, &frame_memory, 1000);
+    log.parcel_reserve = 1;
+    const slow: Handle = .{ .index = 0, .generation = 1 };
+    log.open(slow);
+    // Another owner takes all it can, and what is guaranteed stays.
+    var taken: usize = 0;
+    while (other.freeCount() != 0) : (taken += 1) _ = try other.take();
+    try testing.expectEqual(6, taken);
+    var cut: [2]Handle = undefined;
+    var frames: [4]*parcel.Block = undefined;
+    for (&frames) |*frame| {
+        frame.* = log.takeFrames(5).?;
+        _ = log.frames.put(frame.*, "frame");
+        log.frames.trim(frame.*);
+    }
+    try testing.expectEqual(null, log.takeFrames(5));
+    try testing.expectEqual(0, log.finishTick(&cut));
+    // A parcel names one of them: it stays until the slow one has read it, though let go of.
+    const block = log.takeBlock(1000).?;
+    var writer: parcel.Writer = .{ .blocks = &log.blocks, .block = block, .shares = .{ .slots = 2 } };
+    writer.packet("read", &.{0});
+    try log.appendParcel(&writer, frames[0..1], &.{0b01});
+    log.blocks.letGo(block);
+    for (&frames) |frame| log.frames.letGo(frame);
+    try testing.expectEqual(0, log.finishTick(&cut));
+    try testing.expectEqual(1, log.frames.count);
+    log.advance(slow, log.published.load(.monotonic));
+    try testing.expectEqual(0, log.finishTick(&cut));
+    try testing.expectEqual(0, log.frames.count);
+    try testing.expectEqual(4, frame_memory.pool.freeCount());
 }

@@ -589,16 +589,16 @@ pub const Floods = struct {
         }
         self.stalled = null;
         const index = self.geometry.active orelse begin: {
-            const index = (self.nextFlood() orelse return false).index;
-            const source = &self.sources[index];
-            const dimension = self.deps.worlds.get(self.eyes[index].world).?.dimension;
+            const next = (self.nextFlood() orelse return false).index;
+            const source = &self.sources[next];
+            const dimension = self.deps.worlds.get(self.eyes[next].world).?.dimension;
             const timing = self.cpu.flood.start();
             defer timing.end();
-            self.geometry.begin(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.radius(index));
-            source.origin = self.geometry.sourceSnapshot(index);
+            self.geometry.begin(next, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.radius(next));
+            source.origin = self.geometry.sourceSnapshot(next);
             source.stalled = null;
             // One from a head walled in within its section has ended already.
-            break :begin index;
+            break :begin next;
         };
         // What the flood learns is read, so the advances of a call bound it.
         for (0..maximum_batches) |batch| {
@@ -696,7 +696,7 @@ pub const Floods = struct {
     pub fn holdsTile(self: *Floods, world: u32, at: Position) bool {
         if (self.named) |waiting| if (waiting.world == world and std.meta.eql(waiting.at, at)) return true;
         if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return true;
-        return self.deps.lighting.handedIn(world, at.x * warm_tile, at.z * warm_tile);
+        return self.deps.lighting.askHandedIn(world, at.x * warm_tile, at.z * warm_tile);
     }
 
     /// Learns the sections around a head from their records, or from their blocks.

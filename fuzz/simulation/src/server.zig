@@ -14,7 +14,6 @@ const protocols = @import("protocols");
 const tps = @import("tps");
 const game_data = @import("game_data");
 const entities = @import("entities");
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
 const GenerationWorker = @import("chunks").GenerationWorker;
@@ -38,6 +37,8 @@ pub var checking_tracking = false;
 pub var wire_streams: []u64 = &.{};
 /// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
 pub var measured_bytes: u64 = 0;
+/// What of the tick time so far was terrain's pass, which a server runs beside the tick.
+pub var terrain_time: u64 = 0;
 pub var measuring = false;
 /// Where server opens and releases are counted and timed, for whoever reports them.
 pub var starts: ?*Starts = null;
@@ -340,7 +341,7 @@ pub const Server = struct {
         errdefer self.catalog.deinit(backing);
         const selected = &self.catalog.values;
         const maximum = @max(options.slots, count);
-        self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
+        self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .protocols = selected });
         errdefer self.service.deinit();
         // Players apart each keep 441 rows, a flat column 7.4 KiB of blocks and their lists and 2.5
         // KiB of light as measured on columns fuzz seed 4, beside the pages the pool keeps free to
@@ -403,7 +404,7 @@ pub const Server = struct {
         if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = self.handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
         if (options.stepped) try self.keeper.start() else try self.apart.start(self);
         self.memory.seal();
-        self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
+        self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .io = io };
         if (options.stream) {
             self.terrain.start();
             streamed = &self.terrain;
@@ -639,7 +640,9 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
         if (recording) |target| try target.keepInputs(simulation.inputs.record());
     }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
+    const terrain_started = std.Io.Clock.now(.awake, simulation.io).nanoseconds;
     if (streamed) |terrain| if (!stepping) try terrain.pass();
+    terrain_time += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - terrain_started);
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     if (waits) |measured| if (streamed) |terrain| try measured.observe(simulation, terrain);

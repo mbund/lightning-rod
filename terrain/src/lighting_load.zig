@@ -3,6 +3,7 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const Domains = @import("domains").domains.Domains;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const BlockEdit = @import("world_blocks").world_blocks.Edit;
 const chunks = @import("chunks");
 const storage = @import("storage");
 const records = @import("records");
@@ -16,16 +17,17 @@ const packets = @import("minecraft_packets");
 const Players = @import("players").players.Players;
 const Lighting = @import("lighting.zig").Lighting;
 const Streaming = @import("streaming.zig").Streaming;
-const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
+const BlockChanges = @import("block_changes.zig").BlockChanges;
+const Preparing = @import("preparing.zig").Preparing;
 const Terrain = @import("terrain.zig").Terrain;
 const section_views = @import("lighting").section_views;
 const chunk_horizon = @import("occlusion").chunk_horizon;
 
 /// Sections streaming and the lighting solver each read at once in these pipelines.
 const load_budget = 24;
-/// The default edit and simulation budgets, streaming, the solver and block sync, and one
-/// column more that nothing holds.
-const load_cache = 24 + 64 + 2 * load_budget + 8 + 24;
+/// The default edit and simulation budgets, streaming, the solver, and one column more that nothing
+/// holds.
+const load_cache = 24 + 64 + 2 * load_budget + 24;
 const wire = @import("wire_1_21_5");
 
 // Prepared packets are zlib streams. The oracle needs only the id and coordinates at their start.
@@ -37,6 +39,19 @@ fn idleInputs(allocator: std.mem.Allocator) !*lightning_rod.Inputs {
     const inputs = try allocator.create(lightning_rod.Inputs);
     inputs.* = .{};
     return inputs;
+}
+
+/// A tick with nothing in it but what streaming does as it begins and as it ends.
+fn streamingTick(service: *sessions.Service, streaming: *Streaming) !void {
+    service.beginTick();
+    try streaming.tick();
+    try streaming.endTick();
+    service.endTick(true);
+}
+
+/// The sections of a column hidden from a player who holds it.
+fn hiddenFrom(streaming: *const Streaming, player: usize, at: Streaming.Position) u32 {
+    return streaming.choosing.occluded[streaming.choosing.index(player, at)];
 }
 
 fn packetPrefix(packet: sessions.Service.Taken) ![]const u8 {
@@ -200,15 +215,13 @@ test "cold lighting streams do not block a ready player behind a paused generato
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const block_properties = try test_blocks.vanilla(allocator);
     const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = light_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
-    terrain.attach();
-    defer terrain.stop();
+    defer streaming.close(undefined);
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .io = io };
+    background.start();
+    defer background.stop();
     bounded.fail_index = bounded.alloc_index;
     bounded.resize_fail_index = bounded.resize_index;
-    service.beginTick();
-    streaming.endTick(true);
-    service.endTick(true);
+    try streamingTick(service, streaming);
     var deliveries: [2]usize = @splat(0);
     var chunk_id: ?i32 = null;
     inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
@@ -220,10 +233,8 @@ test "cold lighting streams do not block a ready player behind a paused generato
                 _ = try terrain.generation.processBatch(io);
                 try terrain.poll();
             }
-            service.beginTick();
-            streaming.endTick(true);
-            service.endTick(true);
-            _ = try streaming.poll(io);
+            try streamingTick(service, streaming);
+            try background.pass();
             var output = service.outputBatch();
             while (output.next()) |packet| {
                 streaming.clientsTook(packet);
@@ -323,11 +334,9 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     digests.* = .{};
     const inputs = try idleInputs(allocator);
     const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .digests = digests, .inputs = inputs });
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
-    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
-    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .world_blocks = loaded, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
+    defer streaming.close(undefined);
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .io = io };
     background.start();
     defer background.stop();
     var light_id: ?i32 = null;
@@ -364,8 +373,8 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         service.beginTick();
         domains.tick();
         try loaded.tick();
-        streaming.endTick(true);
-        blocks.endTick(true);
+        try streaming.tick();
+        try streaming.endTick();
         service.endTick(true);
         try background.poll();
         while (try terrain.generation.processOne(io)) {}
@@ -373,8 +382,8 @@ test "edited light reaches holders at the edge of their view exactly, and only w
         var output = service.outputBatch();
         while (output.next()) |taken| streaming.clientsTook(taken);
         delivered = true;
-        for (streaming.streams) |stream| delivered = delivered and stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
-        if (delivered and !streaming.pending) break;
+        for (streaming.choosing.delivered) |sent| delivered = delivered and sent == Streaming.Horizon.count(radius);
+        if (delivered and streaming.allSettled()) break;
     }
     try std.testing.expect(delivered);
     // The section under the floor is hidden from both players but in the columns around them,
@@ -382,7 +391,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     for (0..count) |player| for (0..window * window) |index| {
         const at: Streaming.Position = .{ .x = @as(i32, @intCast(index % window)) - radius, .z = @as(i32, @intCast(index / window)) - radius };
         const near = @abs(at.x) <= 1 and @abs(at.z) <= 1;
-        try std.testing.expectEqual(!near, streaming.occludedMask(player, at) & 1 != 0);
+        try std.testing.expectEqual(!near, hiddenFrom(streaming, player, at) & 1 != 0);
     };
 
     const glowstone: u16 = @intCast(game_data.registry.block_glowstone_default_state);
@@ -478,6 +487,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             service.beginTick();
             domains.tick();
             try loaded.tick();
+            try streaming.tick();
             for (tick) |edit| {
                 try terrain.setBlock(world, .{ .x = edit.x, .y = edit.y, .z = edit.z }, edit.state);
                 const column = [2]i32{ @divFloor(edit.x, 16), @divFloor(edit.z, 16) };
@@ -488,8 +498,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     touched_count += 1;
                 }
             }
-            streaming.endTick(true);
-            blocks.endTick(true);
+            try streaming.endTick();
             service.endTick(true);
         }
         edited_columns += touched_count;
@@ -533,13 +542,13 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
                 }
             }
-            settled = !streaming.pending and streaming.lightSettled();
+            settled = streaming.allSettled() and streaming.lightSettled();
             if (settled) break;
             service.beginTick();
             domains.tick();
             try loaded.tick();
-            streaming.endTick(true);
-            blocks.endTick(true);
+            try streaming.tick();
+            try streaming.endTick();
             service.endTick(true);
         }
         try std.testing.expect(settled);
@@ -552,13 +561,13 @@ test "edited light reaches holders at the edge of their view exactly, and only w
             const z = @as(i32, @intCast(index / window)) - radius;
             try solveColumn(reference, terrain, io, world, x, z, dimension, truth);
             for (0..count) |player| {
-                try std.testing.expect(streaming.visibleView(player, streaming.views[player], world, x, z));
+                try std.testing.expect(streaming.choosing.hasSent(player, .{ .x = x, .z = z }));
                 const client = &clients[Harness.slot(player, x, z)];
                 // The client relit it from the block changes it was sent.
                 if (!Harness.border(x, z)) client.* = truth.*;
                 // Light section i lies over world section i - 1. One hidden from the player the
                 // client holds as air lit 0, which nothing shows it.
-                const hidden = streaming.occludedMask(player, .{ .x = x, .z = z }) << 1;
+                const hidden = hiddenFrom(streaming, player, .{ .x = x, .z = z }) << 1;
                 for (0..2) |layer| for (0..light_sections) |section| {
                     if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
                     if (std.mem.eql(u8, &truth.layers[layer][section], &client.layers[layer][section])) continue;
@@ -570,7 +579,6 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     }
     // Updating all nine columns around each edit for both players would take far more.
     try std.testing.expect(light_packets != 0);
-    try std.testing.expect(streaming.light_edit_counts.relit_by_client.value() != 0);
     try std.testing.expect(light_packets < edited_columns * 4);
     try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
 }
@@ -625,18 +633,13 @@ test "a column larger than a page goes alone with room for it, and its player st
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const block_properties = try test_blocks.vanilla(allocator);
     const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
-    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
-    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    defer streaming.close(undefined);
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .io = io };
     background.start();
     defer background.stop();
     var largest: usize = 0;
     for (0..2048) |_| {
-        service.beginTick();
-        streaming.endTick(true);
-        blocks.endTick(true);
-        service.endTick(true);
+        try streamingTick(service, streaming);
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
         try background.poll();
@@ -646,7 +649,7 @@ test "a column larger than a page goes alone with room for it, and its player st
             streaming.clientsTook(packet);
         }
         // The first column a player is sent is the one it stands in.
-        if (streaming.streams[0].delivered != 0) break;
+        if (streaming.choosing.delivered[0] != 0) break;
     } else return error.ColumnNeverSent;
     try std.testing.expect(largest > page_bytes);
     try std.testing.expectEqual(@as(u64, 0), service.oversized.load(.monotonic));
@@ -689,31 +692,30 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     const block_properties = try test_blocks.vanilla(allocator);
     const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions });
     const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = lighting });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
+    defer streaming.close(undefined);
     terrain.attach();
     defer terrain.stop();
+    const flooding = &streaming.preparing.floods;
     const Pass = struct {
-        /// A tick, generation and the store's work, then the producer's steps if asked and a send.
+        /// A tick, generation and the store's work, then the producer's steps if asked, frames and floods.
         fn run(server: *sessions.Service, streams: *Streaming, store_: *chunks.Chunks, producing: bool) !void {
-            server.beginTick();
-            streams.endTick(true);
-            server.endTick(true);
+            try streamingTick(server, streams);
             while (try store_.generation.processOne(std.testing.io)) {}
             try store_.poll();
-            if (producing) for (std.enums.values(Streaming.Produce)) |stage| {
-                _ = try streams.produce(stage);
+            if (producing) for (std.enums.values(Preparing.Produce)) |stage| {
+                _ = try streams.preparing.produce(stage);
             };
-            _ = try streams.send(std.testing.io);
+            _ = try streams.preparing.prepare();
             var taken = server.outputBatch();
             while (taken.next()) |packet| streams.clientsTook(packet);
         }
 
         /// The flood stalled and the columns it read, at most one batch.
-        fn stalled(streams: *Streaming, server: *sessions.Service, store_: *chunks.Chunks, batch: []chunks.classification.Column) !struct { @TypeOf(streams.floods.stalled.?), usize } {
+        fn stalled(streams: *Streaming, server: *sessions.Service, store_: *chunks.Chunks, batch: []chunks.classification.Column) !struct { @TypeOf(streams.preparing.floods.stalled.?), usize } {
+            const floods = &streams.preparing.floods;
             for (0..256) |_| {
-                if (streams.floods.stalled) |stall| {
-                    const read = streams.floods.geometry.missing[0..streams.floods.geometry.missing_count];
+                if (floods.stalled) |stall| {
+                    const read = floods.geometry.missing[0..floods.geometry.missing_count];
                     @memcpy(batch[0..read.len], read);
                     return .{ stall, read.len };
                 }
@@ -724,7 +726,7 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
 
         /// What the flood knows of each column.
         fn known(streams: *const Streaming, columns: []const chunks.classification.Column, output: []u32) void {
-            for (columns, output[0..columns.len]) |column, *mask| mask.* = streams.floods.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count);
+            for (columns, output[0..columns.len]) |column, *mask| mask.* = streams.preparing.floods.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count);
         }
     };
     var batch: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
@@ -734,21 +736,21 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     // With no tile made, the flood names one and waits on it. Generation it asked for wakes it to
     // read again, and once none is queued, it reads nothing meanwhile.
     for (0..256) |_| {
-        if (streaming.floods.stalled) |stall| if (terrain.generation.queued_count == 0 and stall.generated == terrain.generation.version()) break;
+        if (flooding.stalled) |stall| if (terrain.generation.queued_count == 0 and stall.generated == terrain.generation.version()) break;
         try Pass.run(service, streaming, terrain, false);
     } else return error.GenerationNeverDone;
     const named, const count = try Pass.stalled(streaming, service, terrain, &batch);
-    try std.testing.expect(streaming.floods.holdsTile(named.world, named.at));
+    try std.testing.expect(flooding.holdsTile(named.world, named.at));
     Pass.known(streaming, batch[0..count], &before);
     for (0..4) |_| try Pass.run(service, streaming, terrain, false);
-    try std.testing.expectEqual(named, streaming.floods.stalled.?);
+    try std.testing.expectEqual(named, flooding.stalled.?);
     // Producer steps keep its tile, and the read after learns its columns.
     for (0..256) |_| {
-        if (!streaming.floods.holdsTile(named.world, named.at)) break;
+        if (!flooding.holdsTile(named.world, named.at)) break;
         try Pass.run(service, streaming, terrain, true);
     } else return error.TileNeverKept;
     try Pass.run(service, streaming, terrain, false);
-    if (streaming.floods.stalled) |stall| try std.testing.expect(stall.kept != named.kept);
+    if (flooding.stalled) |stall| try std.testing.expect(stall.kept != named.kept);
     Pass.known(streaming, batch[0..count], &after);
     try std.testing.expect(!std.mem.eql(u32, before[0..count], after[0..count]));
 
@@ -764,29 +766,30 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
     } else return error.TileNeverKept;
-    try std.testing.expect(streaming.floods.holdsTile(waiting.world, waiting.at));
+    try std.testing.expect(flooding.holdsTile(waiting.world, waiting.at));
     try Pass.run(service, streaming, terrain, false);
-    if (streaming.floods.stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
+    if (flooding.stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
     Pass.known(streaming, &.{beside}, &after);
     try std.testing.expect(before[0] != after[0]);
 
-    // While the window of a flood's tile generates, the tile another read missed is made.
+    // While the window of a flood's tile generates, the tile a column asked for is parked on is made.
+    const preparing = &streaming.preparing;
     for (0..256) |_| {
-        if (streaming.floods.producing == null and streaming.floods.named == null and streaming.misses.count == 0) break;
+        if (flooding.producing == null and flooding.named == null and preparing.parked_count == 0) break;
         try Pass.run(service, streaming, terrain, true);
     } else return error.TileNeverKept;
     const far = 64;
     for (0..8) |_| {
         if (try lighting.prepareTile(world, far * section_views.tile, 0, dimension, .{}) == .generating) break;
     } else return error.NotGenerating;
-    streaming.floods.named = .{ .world = world, .at = .{ .x = far, .z = 0 }, .priority = .{}, .flood = true };
-    streaming.misses.entries[0] = .{ .world = named.world, .at = named.at, .priority = .{} };
-    streaming.misses.count = 1;
+    flooding.named = .{ .world = world, .at = .{ .x = far, .z = 0 }, .priority = .{}, .flood = true };
+    preparing.parked[0] = .{ .ask = .{ .slot = 0, .world = named.world, .x = named.at.x * section_views.tile, .z = named.at.z * section_views.tile, .player = 0, .lit = false }, .memory = false };
+    preparing.parked_count = 1;
     for (0..8) |_| {
-        for (std.enums.values(Streaming.Produce)) |stage| _ = try streaming.produce(stage);
+        for (std.enums.values(Preparing.Produce)) |stage| _ = try preparing.produce(stage);
     }
-    try std.testing.expectEqual(@as(usize, 0), streaming.misses.count);
-    try std.testing.expect(streaming.floods.named != null);
+    try std.testing.expectEqual(@as(usize, 0), preparing.parked_count);
+    try std.testing.expect(flooding.named != null);
 }
 
 /// Players whose views are floods of one server, each terrain step of a pass run by the test.
@@ -810,8 +813,12 @@ fn Viewers(comptime count: usize) type {
         /// The columns each player was sent.
         columns: [count]usize,
         column_id: i32,
+        space: storage.Space,
+        /// The blocks around players, and those who tell clients of what changes in them.
+        memory: ?struct { domains: *Domains, blocks: *WorldBlocks, changes: *BlockChanges },
+        digests: lightning_rod.Digests,
 
-        fn init(self: *Self) !void {
+        fn init(self: *Self, in_memory: bool) !void {
             self.columns = @splat(0);
             self.deterministic = try .init(std.testing.allocator, .{});
             errdefer self.deterministic.deinit();
@@ -839,20 +846,25 @@ fn Viewers(comptime count: usize) type {
             self.players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = self.world, .records = &self.records, .dig_handlers = &.{} };
             try self.players.initIndexes(allocator);
             try self.players.rebuildIndexes();
-            self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = try self.store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+            self.space = try self.store.openSpace("chunks");
+            const loads: usize = if (in_memory) @import("world_blocks").arrivals.sections_max else 0;
+            self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + loads, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = self.space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
             self.source = .{};
             self.terrain.setSource(chunks.Source.init(&self.source, Scene.read));
             const encoding = try packets.Packets.init(allocator, .{ .sessions = self.service });
             const properties = try test_blocks.vanilla(allocator);
-            const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = dimensions });
-            self.streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .players = &self.players, .chunks = self.terrain, .sessions = self.service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = properties, .lighting = lighting });
+            self.digests = .{};
+            const domains = try Domains.init(allocator, .{}, .{ .players = &self.players });
+            const loaded: ?*WorldBlocks = if (in_memory) try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = self.terrain, .domains = domains, .worlds = dimensions, .digests = &self.digests, .inputs = try idleInputs(allocator) }) else null;
+            const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = dimensions, .world_blocks = loaded });
+            self.streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .players = &self.players, .chunks = self.terrain, .sessions = self.service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = properties, .lighting = lighting, .world_blocks = loaded });
+            self.memory = if (loaded) |blocks| .{ .domains = domains, .blocks = blocks, .changes = try BlockChanges.init(allocator, .{ .world_blocks = blocks, .streaming = self.streaming, .players = &self.players, .sessions = self.service, .packets = encoding }) } else null;
             self.terrain.attach();
         }
 
         fn deinit(self: *Self) void {
             self.terrain.stop();
-            self.terrain.unsubscribeReady(self.streaming.changed);
-            self.service.unsubscribeOutput(self.streaming.changed);
+            self.streaming.close(undefined);
             if (self.service.tick_active) self.service.endTick(false);
             var remaining = self.service.outputBatch();
             while (remaining.next()) |_| {}
@@ -864,12 +876,13 @@ fn Viewers(comptime count: usize) type {
             self.deterministic.deinit();
         }
 
-        /// Every terrain step once. The packets it sent.
+        /// Every terrain step once. The packets sent since the last.
         fn pass(self: *Self) !usize {
             while (try self.terrain.generation.processOne(std.testing.io)) {}
             try self.terrain.poll();
-            for (std.enums.values(Streaming.Produce)) |stage| _ = try self.streaming.produce(stage);
-            _ = try self.streaming.send(std.testing.io);
+            for (std.enums.values(Preparing.Produce)) |stage| _ = try self.streaming.preparing.produce(stage);
+            _ = try self.streaming.preparing.prepare();
+            _ = self.streaming.deps.lighting.readColumns();
             var taken = self.service.outputBatch();
             var sent: usize = 0;
             while (taken.next()) |packet| : (sent += 1) {
@@ -882,24 +895,43 @@ fn Viewers(comptime count: usize) type {
             return sent;
         }
 
-        fn tick(self: *Self) void {
+        fn tick(self: *Self) !void {
+            return self.tickWith(&.{});
+        }
+
+        /// A tick in a tick's order, blocks in memory changed in it.
+        fn tickWith(self: *Self, edits: []const BlockEdit) !void {
+            const memory = self.memory orelse return streamingTick(self.service, self.streaming);
             self.service.beginTick();
-            self.streaming.endTick(true);
+            memory.domains.tick();
+            try memory.blocks.tick();
+            try self.streaming.tick();
+            if (edits.len != 0) {
+                try memory.blocks.set(self.world, edits, .{});
+                try memory.blocks.write();
+            }
+            try memory.changes.finish();
+            try self.streaming.endTick();
             self.service.endTick(true);
+            try self.terrain.checkpoint(self.space);
         }
 
         /// Ticks, with a pass in each gap, until each player's stream sent its whole view.
         fn settle(self: *Self) !void {
             for (0..4096) |_| {
-                self.tick();
+                try self.tick();
                 _ = try self.pass();
-                if (!self.streaming.pending and self.seeing() == count) return;
+                if (self.streaming.allSettled() and self.seeing() == count) return;
             }
+            var text: [16 * 1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&text);
+            self.streaming.choosing.explain(&writer) catch {};
+            std.debug.print("{s}", .{writer.buffered()});
             return error.NeverSettled;
         }
 
         fn sees(self: *const Self, index: usize) bool {
-            return self.streaming.floods.knows(index);
+            return self.streaming.preparing.floods.knows(index);
         }
 
         fn seeing(self: *const Self) usize {
@@ -910,10 +942,10 @@ fn Viewers(comptime count: usize) type {
 
         /// The passes after a tick until everyone sees.
         fn passes(self: *Self) !ViewWait {
-            const before = self.streaming.floods.geometry.completed;
-            self.tick();
+            const before = self.streaming.preparing.floods.geometry.completed;
+            try self.tick();
             for (0..count + 256) |sent| {
-                if (sent != 0 and self.seeing() == count) return .{ .passes = sent, .floods = self.streaming.floods.geometry.completed - before };
+                if (sent != 0 and self.seeing() == count) return .{ .passes = sent, .floods = self.streaming.preparing.floods.geometry.completed - before };
                 _ = try self.pass();
             }
             return error.NeverSeen;
@@ -935,7 +967,7 @@ const ViewWaits = struct { arriving: ViewWait, together: ViewWait, apart: ViewWa
 fn viewWaits(comptime count: usize) !ViewWaits {
     const viewers = try std.testing.allocator.create(Viewers(count));
     defer std.testing.allocator.destroy(viewers);
-    try viewers.init();
+    try viewers.init(false);
     defer viewers.deinit();
     var waits: ViewWaits = undefined;
     try viewers.settle();
@@ -966,7 +998,7 @@ test "a flood goes on in every pass while players cross column borders and are s
     const count = 64;
     const viewers = try std.testing.allocator.create(Viewers(count));
     defer std.testing.allocator.destroy(viewers);
-    try viewers.init();
+    try viewers.init(false);
     defer viewers.deinit();
     // Each in a section of their own of three in a row, which they go round, so none shares a flood.
     var place: [count]usize = @splat(0);
@@ -977,7 +1009,7 @@ test "a flood goes on in every pass while players cross column borders and are s
     }
     // Every pass a player in four crosses, and every player crosses each four passes.
     const passes = 4 * count;
-    const before = viewers.streaming.floods.geometry.completed;
+    const before = viewers.streaming.preparing.floods.geometry.completed;
     var unseeing: [count]usize = @splat(0);
     var longest: usize = 0;
     var sent: usize = 0;
@@ -986,14 +1018,14 @@ test "a flood goes on in every pass while players cross column borders and are s
             at.* = (at.* + 1) % 3;
             putViewer(player, index, at.*);
         };
-        viewers.tick();
+        try viewers.tick();
         sent += @intFromBool(try viewers.pass() != 0);
         for (&unseeing, 0..) |*waited, index| {
             waited.* = if (viewers.sees(index)) 0 else waited.* + 1;
             longest = @max(longest, waited.*);
         }
     }
-    const floods = viewers.streaming.floods.geometry.completed - before;
+    const floods = viewers.streaming.preparing.floods.geometry.completed - before;
     try std.testing.expect(floods >= passes - 1);
     try std.testing.expect(longest <= count);
     try std.testing.expectEqual(passes, sent);
@@ -1007,10 +1039,10 @@ test "a flood goes on in every pass while players cross column borders and are s
 fn walledIn(comptime count: usize, feet: f64, bottom: i32, blocks: i32) !void {
     const viewers = try std.testing.allocator.create(Viewers(count));
     defer std.testing.allocator.destroy(viewers);
-    try viewers.init();
+    try viewers.init(false);
     defer viewers.deinit();
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
-    const floods = &viewers.streaming.floods;
+    const floods = &viewers.streaming.preparing.floods;
     const own: chunk_horizon.Position = .{ .x = 0, .z = 0 };
     const beside = [_]chunk_horizon.Position{ .{ .x = 1, .z = 0 }, .{ .x = -1, .z = 0 }, .{ .x = 0, .z = 1 }, .{ .x = 0, .z = -1 } };
     for (viewers.records[1..], 1..) |*player, index| player.position = .{ .x = 8.5, .y = 71, .z = 8.5 + 3 * @as(f64, @floatFromInt(index)) };
@@ -1077,7 +1109,7 @@ test "a player walled in beside others leaves what they see as it was" {
 test "a player walled in with a block about their head is sent every column" {
     const viewers = try std.testing.allocator.create(Viewers(1));
     defer std.testing.allocator.destroy(viewers);
-    try viewers.init();
+    try viewers.init(false);
     defer viewers.deinit();
     try viewers.settle();
     try viewers.terrain.setBlock(viewers.world, .{ .x = 8, .y = 72, .z = 8 }, game_data.registry.block_stone_default_state);
@@ -1087,11 +1119,65 @@ test "a player walled in with a block about their head is sent every column" {
     try std.testing.expectEqual(Streaming.Horizon.count(viewers.players.config.render_distance), viewers.columns[0]);
 }
 
+const busy_asks = 16;
+
+/// The passes until a player who comes to land nobody made yet was sent all of their view, another
+/// standing far off. If `busy`, a lamp in the floor under the other goes on and off every tick, and
+/// the frames of half the columns about them are asked for in turn, so light in memory waits to be made
+/// into frames in every pass. What the other sees stays, so no flood of theirs takes a turn.
+fn coldView(busy: bool) !usize {
+    const viewers = try std.testing.allocator.create(Viewers(2));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init(true);
+    defer viewers.deinit();
+    try viewers.settle();
+    const lamp: u16 = @intCast(game_data.registry.block_glowstone_default_state);
+    const lighting = viewers.streaming.deps.lighting;
+    viewers.records[1].position.x += 16 * 64;
+    viewers.columns = @splat(0);
+    var made: usize = 0;
+    for (1..512) |passes| {
+        const before = lighting.handed_frames.value();
+        if (busy) for (0..busy_asks) |index| if (index % 2 == passes % 2) {
+            _ = lighting.frameComing(viewers.world, @as(i32, @intCast(index % 4)) - 2, @as(i32, @intCast(index / 4)) - 2);
+        };
+        try viewers.tickWith(if (busy) &.{.{ .position = .{ .x = 8, .y = 56, .z = 8 }, .state = if (passes % 2 == 0) 0 else lamp }} else &.{});
+        _ = try viewers.pass();
+        made += @intFromBool(lighting.handed_frames.value() != before);
+        if (viewers.columns[1] < Streaming.Horizon.count(viewers.players.config.render_distance)) continue;
+        // Light was there to make a frame of in every pass, but as the first asks wait for a tick to end.
+        if (busy) try std.testing.expect(made + 2 >= passes);
+        return passes;
+    }
+    return error.NeverViewed;
+}
+
+test "land nobody made yet goes on coming while light handed for frames never runs out" {
+    // Tiles go on in every pass. A column of the player's own that light in memory answers waits for
+    // the frames asked for before it at most, of which a pass makes one or more.
+    try std.testing.expect(try coldView(true) <= try coldView(false) + busy_asks);
+}
+
+test "one player's asks for tiles do not put off another's, and each has their nearest first" {
+    const viewers = try std.testing.allocator.create(Viewers(2));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init(false);
+    defer viewers.deinit();
+    const preparing = &viewers.streaming.preparing;
+    for (0..20) |index| preparing.parked[index] = .{ .ask = .{ .slot = @intCast(index), .world = viewers.world, .x = 20 - @as(i32, @intCast(index)), .z = 0, .player = @intFromBool(index == 5), .lit = false }, .memory = false };
+    preparing.parked_count = 20;
+    defer preparing.parked_count = 0;
+    preparing.served = 0;
+    try std.testing.expectEqual(5, preparing.askedTile().?.slot);
+    preparing.served = 1;
+    try std.testing.expectEqual(19, preparing.askedTile().?.slot);
+}
+
 test "a long pass has many floods, for as long as the rest of it took and no longer" {
     const count = 64;
     const viewers = try std.testing.allocator.create(Viewers(count));
     defer std.testing.allocator.destroy(viewers);
-    try viewers.init();
+    try viewers.init(false);
     defer viewers.deinit();
     // Once in each place, so the terrain is known in both, then everyone is due where none shares.
     for ([_]usize{ 1, 0 }) |at| {
@@ -1099,14 +1185,14 @@ test "a long pass has many floods, for as long as the rest of it took and no lon
         try viewers.settle();
     }
     for (&viewers.records, 0..) |*player, index| putViewer(player, index, 1);
-    viewers.tick();
+    try viewers.tick();
     // The clock moves by a nanosecond when read, which is once a flood at least.
     const long = 16;
-    const before = viewers.streaming.floods.geometry.completed;
+    const before = viewers.streaming.preparing.floods.geometry.completed;
     const began = viewers.deterministic.elapsed;
-    viewers.streaming.spent = long;
+    viewers.streaming.preparing.spent = long;
     _ = try viewers.pass();
-    const floods = viewers.streaming.floods.geometry.completed - before;
+    const floods = viewers.streaming.preparing.floods.geometry.completed - before;
     const took: u64 = @intCast(viewers.deterministic.elapsed - began);
     try std.testing.expect(floods > 1);
     try std.testing.expect(floods < count);
@@ -1126,6 +1212,74 @@ test "players due a view at once each have it in a pass where it can be shared o
         try std.testing.expectEqual(0, waits.kept.floods);
         try std.testing.expect(waits.apart.passes <= count * few.together.passes);
     }
+}
+
+/// How long 64 who join at once take to have their views, half in each of two places, where a player
+/// stands already and a block of every column in view changes every tick or none does.
+const Crowded = struct { ticks: usize, left: u64 };
+
+fn joinCrowded(edited: bool) !Crowded {
+    const standing = 2;
+    const count = standing + 64;
+    const radius = 2;
+    const apart = 2 * radius + 3;
+    const viewers = try std.testing.allocator.create(Viewers(count));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init(true);
+    defer viewers.deinit();
+    const streaming = viewers.streaming;
+    for (&viewers.records, 0..) |*player, index| {
+        player.position.x += @floatFromInt(16 * apart * (index % 2));
+        if (index >= standing) player.handle = null;
+    }
+    try viewers.players.rebuildIndexes();
+    // Under the floor, where nobody sees, so views are not worked out again meanwhile.
+    var edits: [2 * (2 * radius + 1) * (2 * radius + 1)]BlockEdit = undefined;
+    for (&edits, 0..) |*edit, index| {
+        const side = 2 * radius + 1;
+        const at = index / 2;
+        edit.* = .{ .position = .{ .x = 16 * (@as(i32, @intCast(at % side + apart * (index % 2))) - radius) + 8, .y = 56, .z = 16 * (@as(i32, @intCast(at / side)) - radius) + 8 }, .state = undefined };
+    }
+    const memory = viewers.memory.?;
+    for (0..4096) |_| {
+        const there = for (edits) |edit| {
+            const row = memory.domains.simulation.find(.{ .world = viewers.world, .x = @divFloor(edit.position.x, 16), .z = @divFloor(edit.position.z, 16) });
+            if (row == @import("domains").domains.none or !memory.blocks.thereRow(row)) break false;
+        } else true;
+        if (there and streaming.allSettled() and streaming.lightSettled()) break;
+        try viewers.tick();
+        _ = try viewers.pass();
+    } else return error.NeverSettled;
+    // As after a tile that took long, so all the frames a tick's asks are answered with are made in
+    // one pass: here a clock moves only as it is read.
+    streaming.preparing.tile_time = std.time.ns_per_s;
+    const left = streaming.counts.left.value();
+    for (0..1024) |ticks| {
+        // They join once the ticks that edit are under way.
+        if (ticks == 4) {
+            for (viewers.records[standing..], standing..) |*player, index| player.handle = .{ .index = index, .generation = 1 };
+            try viewers.players.rebuildIndexes();
+        }
+        for (&edits) |*edit| edit.state = if (ticks % 2 == 0) @intCast(game_data.registry.block_stone_default_state) else 0;
+        try viewers.tickWith(if (edited) &edits else &.{});
+        _ = try viewers.pass();
+        const viewed = ticks >= 4 and for (streaming.choosing.delivered) |delivered| {
+            if (delivered != Streaming.Horizon.count(radius)) break false;
+        } else true;
+        if (viewed) return .{ .ticks = ticks, .left = streaming.counts.left.value() - left };
+    } else return error.NeverViewed;
+}
+
+test "64 who join where every column is edited every tick have their views as many ticks later as making them current takes" {
+    const still = try joinCrowded(false);
+    try std.testing.expectEqual(0, still.left);
+    const edited = try joinCrowded(true);
+    // Every column landed behind, more of them at once than one tick makes current.
+    try std.testing.expect(edited.left != 0);
+    // A column is asked for once, and made current in the tick it is sent, those asked for first
+    // before the others. The first, that a player stands in, goes a tick ahead of the rest.
+    const columns = 2 * Streaming.Horizon.count(2);
+    try std.testing.expect(edited.ticks <= still.ticks + 1 + try std.math.divCeil(usize, columns, @import("repair.zig").Repair.columns_max));
 }
 
 const join_radius = 2;
@@ -1206,7 +1360,8 @@ const JoinOptions = struct {
     /// put out, where nobody sees it. On the border: over their heads on the west face of the column
     /// east of theirs, which changes their column's light and the blocks its frame hides by.
     place: enum { under, beside, cellar, border } = .under,
-    /// Once quiet, every frame kept around the block is held to light solved fresh.
+    /// Once quiet, every frame kept around the block that says it is current is held to light solved
+    /// fresh.
     frames: bool = false,
     /// As the block stops changing both players go far away, so the columns around it leave
     /// memory while their frames are behind, and the frames are held to light solved fresh.
@@ -1217,8 +1372,8 @@ const JoinOptions = struct {
     reveal: bool = false,
     /// Whether the block changes at all.
     edits: bool = true,
-    /// The block stops changing once the joining player was sent a column whose light trails its
-    /// blocks, and what its client then holds is held to light solved fresh.
+    /// The block stops changing once a column landed behind its blocks and was sent the joining
+    /// player as they are, and what its client then holds is held to light solved fresh.
     quiet: bool = false,
     /// The block starts changing before the first player was sent the light of its columns, so the
     /// patches of the edits queue behind those of the light still coming in.
@@ -1228,9 +1383,9 @@ const JoinOptions = struct {
     lasting: u32 = 0,
 };
 
-/// The ticks the joining player's view took, the passes that sent some of it, and the columns
-/// sent it from frames whose light trails their blocks.
-const Joined = struct { ticks: u32, batches: u32, trailing: u64 };
+/// The ticks the joining player's view took, those that sent some of it, and the frames that landed
+/// behind and were made current as they were sent.
+const Joined = struct { ticks: u32, batches: u32, repaired: u64 };
 
 /// A player stands where a block changes every tick and a second joins there.
 fn joinWhereEdited(options: JoinOptions) !Joined {
@@ -1280,11 +1435,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     const digests = try allocator.create(lightning_rod.Digests);
     digests.* = .{};
     const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .digests = digests, .inputs = try idleInputs(allocator) });
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
-    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
-    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = true, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = light_rules, .world_blocks = loaded, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
+    defer streaming.close(undefined);
+    const changes = try BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = &players, .sessions = service, .packets = encoding });
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .io = io };
     background.start();
     defer background.stop();
     var client: JoinClient = .{ .inflated = try allocator.alloc(u8, sessions.packet_bytes_max), .chunk_id = undefined, .light_id = undefined, .sections = dimension.sectionCount() + 2 };
@@ -1301,7 +1455,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         domains: *Domains,
         memory: *WorldBlocks,
         streams: *Streaming,
-        sync: *BlockSynchronization,
+        changes: *BlockChanges,
         terrain: *chunks.Chunks,
         background: *Terrain,
         client: *JoinClient,
@@ -1326,6 +1480,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             self.server.beginTick();
             self.domains.tick();
             try self.memory.tick();
+            try self.streams.tick();
             if (self.editing) {
                 const state: u16 = if (self.ticks % 2 == 0) self.state else 0;
                 try self.memory.set(self.world, &.{.{ .position = .{ .x = self.x, .y = self.y, .z = 8 }, .state = state }}, .{});
@@ -1337,8 +1492,8 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
                 self.hole = null;
             }
             self.ticks += 1;
-            self.streams.endTick(true);
-            self.sync.endTick(true);
+            try self.changes.finish();
+            try self.streams.endTick();
             self.server.endTick(true);
             try self.terrain.checkpoint(self.space);
             if (self.ticks % self.period != 0) return;
@@ -1354,11 +1509,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         }
 
         fn viewed(self: *const @This(), index: usize) bool {
-            const stream = self.streams.streams[index];
-            return stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
+            return self.streams.choosing.delivered[index] == Streaming.Horizon.count(radius);
         }
     };
-    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .sync = blocks, .terrain = terrain, .background = &background, .client = &client, .first = first, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .changes = changes, .terrain = terrain, .background = &background, .client = &client, .first = first, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
         .under => 8,
         .beside, .cellar => 40,
         .border => 16,
@@ -1367,7 +1521,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     // unless cold, all the light the tick holds was sent.
     for (0..2048) |_| {
         const edited = domains.simulation.find(.{ .world = world, .x = @divFloor(run.x, 16), .z = 0 });
-        if (run.viewed(0) and edited != @import("domains").domains.none and loaded.thereRow(edited) and (options.cold or (streaming.lightSettled() and !streaming.pending))) break;
+        if (run.viewed(0) and edited != @import("domains").domains.none and loaded.thereRow(edited) and (options.cold or (streaming.lightSettled() and streaming.allSettled()))) break;
         try run.step(io);
     } else return error.NeverReady;
     run.editing = options.edits;
@@ -1380,16 +1534,16 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     player_records[1].uuid = 2;
     try players.rebuildIndexes();
     const joined = run.ticks;
-    const trailing_before = streaming.deliveries.trailing.value();
+    const repaired_before = streaming.counts.repaired.value();
     var batches: u32 = 0;
     for (0..1024) |_| {
         if (run.viewed(1)) break;
-        const cursor = streaming.streams[1].cursor;
+        const delivered = streaming.choosing.delivered[1];
         try run.step(io);
-        batches += @intFromBool(streaming.streams[1].cursor != cursor);
-        if (options.quiet and options.lasting == 0 and streaming.deliveries.trailing.value() != trailing_before) run.editing = false;
+        batches += @intFromBool(streaming.choosing.delivered[1] != delivered);
+        if (options.quiet and options.lasting == 0 and streaming.counts.repaired.value() != repaired_before) run.editing = false;
     } else return error.NeverViewed;
-    const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .trailing = streaming.deliveries.trailing.value() - trailing_before };
+    const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .repaired = streaming.counts.repaired.value() - repaired_before };
     if (options.reveal) {
         // The glowstone starts changing once the player holds its column, and the patches, which
         // the player does not see, queue behind each other.
@@ -1397,7 +1551,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         for (0..48) |_| try run.step(io);
         run.editing = false;
         // The section under the floor is hidden from the player until the hole.
-        try std.testing.expect(streaming.occludedMask(1, .{ .x = 2, .z = 0 }) & 1 != 0);
+        try std.testing.expect(hiddenFrom(streaming, 1, .{ .x = 2, .z = 0 }) & 1 != 0);
         run.hole = .{ 40, 64, 8 };
         try run.step(io);
         const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
@@ -1414,14 +1568,14 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             } else true;
             if (revealed and !same) return error.RevealedLightSetBack;
             revealed = revealed or same;
-            if (revealed and !streaming.pending and streaming.lightSettled()) break;
+            if (revealed and streaming.allSettled() and streaming.lightSettled()) break;
         }
         try std.testing.expect(revealed and streaming.lightSettled());
         return result;
     }
     if (!options.quiet) return result;
-    // It was sent light that trails its blocks, and is owed the light of them.
-    try std.testing.expect(streaming.deliveries.trailing.value() != trailing_before);
+    // A column of it landed behind its blocks, and was sent as they are.
+    try std.testing.expect(result.repaired != 0);
     // Building goes on a while, as players who never stop do, in the columns it was sent.
     if (options.lasting != 0) {
         run.editing = true;
@@ -1437,14 +1591,11 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     var settled = false;
     for (0..if (options.leave) 1024 else 256) |_| {
         try run.step(io);
-        settled = !streaming.pending and streaming.lightSettled() and (!options.leave or (run.viewed(0) and run.viewed(1)));
+        settled = streaming.allSettled() and streaming.lightSettled() and (!options.leave or (run.viewed(0) and run.viewed(1)));
         if (settled) break;
     }
     try std.testing.expect(settled);
-    // With a pass each tick, light settles a few ticks after the last patch: the delta of its
-    // column the pass before sent, the mail taken, the last delta sent, and light that trails
-    // asked of memory, answered as the tick ends and sent. Deltas that queued one a tick behind
-    // each other would go out one a pass for as long as the building went on.
+    // Light is sent in the tick that patched it, so what is left once it is quiet is a view on its way.
     if (!options.cold and !options.leave) try std.testing.expect(run.ticks - quiet_from <= 4);
     // Once quiet, nobody is sent light again: a column with nothing changing owes none.
     if (!options.leave) {
@@ -1456,15 +1607,17 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
     const truth = try allocator.create(ClientLight);
     // Every frame kept around the block is of its neighbourhood as it is, with the light solved
-    // fresh: made again once quiet, or as its column went, not left for each later delivery.
+    // fresh: made again as its column went. While the column is here, one that is behind says so.
     if (options.frames or options.leave) for (0..JoinClient.side * JoinClient.side) |index| {
         const x = @as(i32, @intCast(index % JoinClient.side)) - radius;
         const z = @as(i32, @intCast(index / JoinClient.side)) - radius;
         try solveColumn(reference, terrain, io, world, x, z, dimension, truth);
         const frame = (try streaming.deps.lighting.storedFrame(world, x, z, dimension)) orelse {
+            if (!options.leave) continue;
             std.debug.print("frame behind period={d} place={t} column={d},{d}\n", .{ options.period, options.place, x, z });
             return error.FrameBehind;
         };
+        if (frame.header.trailing and !options.leave) continue;
         try std.testing.expect(!frame.header.trailing);
         const levels = try allocator.create([2048]u8);
         for (0..2) |layer| for (0..client.sections) |section| {
@@ -1492,7 +1645,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             if (inside and (model.player == 0 or options.lasting != 0)) model.light[index] = truth.*;
             // Light section i lies over world section i - 1. One hidden from the player the client
             // holds as air lit 0, which nothing shows it.
-            const hidden = streaming.occludedMask(model.player, .{ .x = x, .z = z }) << 1;
+            const hidden = hiddenFrom(streaming, model.player, .{ .x = x, .z = z }) << 1;
             for (0..2) |layer| for (0..model.sections) |section| {
                 if (hidden & (@as(u32, 1) << @intCast(section)) != 0) continue;
                 if (std.mem.eql(u8, &truth.layers[layer][section], &model.light[index].layers[layer][section])) continue;
@@ -1507,7 +1660,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
 /// The second player's view as long as it takes with nothing changing, a terrain pass each period.
 fn joinUnedited(period: u32) !Joined {
     const joined = try joinWhereEdited(.{ .period = period, .edits = false });
-    try std.testing.expectEqual(@as(u64, 0), joined.trailing);
+    try std.testing.expectEqual(@as(u64, 0), joined.repaired);
     return joined;
 }
 
@@ -1515,16 +1668,15 @@ test "a player joining where a block changes every tick gets its view from one t
     for ([_]u32{ 1, 2, 3 }) |period| {
         const unedited = try joinUnedited(period);
         const edited = try joinWhereEdited(.{ .period = period });
-        // The view goes out in the batches it goes in unedited, a pass each, and each batch waits
-        // longer. Each holds columns around the block, whose frames each tick's edit leaves stale:
-        // such a column asks memory, which hands its light as the tick ends, and the next pass
-        // makes its frame and sends it, the light trailing if an edit since left it stale. That is
-        // one pass for the first batch. What the players see is worked out from the section their
-        // heads are in, which holds the block, so each edit has it worked out again, two passes,
-        // which each later batch waits for as well as for light. Before trailing light, with a
-        // pass less often than a tick, the column the player stands in was never sent.
+        // The view goes out in the batches it goes in unedited, and each batch waits longer. Each
+        // holds columns around the block, whose frames each tick's edit leaves stale: such a column
+        // asks memory, which hands its light as the tick ends, and the next pass makes its frame,
+        // which the tick makes current as it sends it. That is one pass for the first batch. What
+        // the players see is worked out from the section their heads are in, which holds the block,
+        // so each edit has it worked out again, two passes, which each later batch waits for as
+        // well.
         try std.testing.expect(edited.ticks <= unedited.ticks + period * (1 + 3 * (unedited.batches - 1)));
-        if (period > 1) try std.testing.expect(edited.trailing != 0);
+        if (period > 1) try std.testing.expect(edited.repaired != 0);
     }
 }
 
@@ -1536,11 +1688,11 @@ test "a player joining beside a block that changes every tick gets each batch of
         // out from, and the first batch, the column the player stands in, is not around it. Each
         // later batch waits a pass for light at most.
         try std.testing.expect(edited.ticks <= unedited.ticks + period * (unedited.batches - 1));
-        if (period > 1) try std.testing.expect(edited.trailing != 0);
+        if (period > 1) try std.testing.expect(edited.repaired != 0);
     }
 }
 
-test "a player sent light that trails its blocks holds the light of them once the block is quiet" {
+test "a player joining where a block changes holds the light of its blocks once it is quiet" {
     for ([_]u32{ 2, 3 }) |period| {
         // Cold, the second player is sent columns while patches older than their frames still
         // queue, and is not sent those.

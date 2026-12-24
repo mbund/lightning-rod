@@ -102,8 +102,7 @@ test "a player is sent all their land where the pool has no room for it to run, 
             if (index == 0) try std.testing.expect(count > vanilla.WorldBlocks.light_asks);
             continue;
         }
-        const stream = &streaming.streams[0];
-        if (stream.setup == .streaming and stream.cursor >= land and !streaming.pending) break;
+        if (streaming.choosing.delivered[0] == land and streaming.allSettled()) break;
     } else return error.LandNeverSent;
     // The case is met: some of it does not run.
     try std.testing.expect(memory.light.lit < simulated.count());

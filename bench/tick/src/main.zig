@@ -11,9 +11,9 @@ const sessions = @import("sessions");
 const network = @import("networking");
 const protocols = @import("protocols");
 const tps = @import("tps");
+const crowd = @import("crowd.zig");
 const game_data = @import("game_data");
 const entities = @import("entities");
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
 const fuzz_library = @import("simulation_fuzz");
@@ -207,6 +207,11 @@ const Options = struct {
     cannon_rain: bool = false,
     /// Each measured tick's wall time, a line each.
     tick_times: bool = false,
+    /// A crowd in place of every other scene, chunks streamed: blocks between its players, who walk
+    /// or place and take a block each so many ticks.
+    crowd: usize = 0,
+    crowd_walk: bool = false,
+    crowd_build: usize = 0,
 };
 
 const EditLayout = enum { cluster, spread, grid };
@@ -874,6 +879,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     var server: Server = undefined;
     try server.open(allocator, io, setupOf(options), count, mode, path, .fresh, false);
     defer server.close();
+    if (options.crowd > 0) return crowd.run(allocator, &server, count, .{ .ticks = options.ticks, .spacing = options.crowd, .walk = options.crowd_walk, .build_interval = options.crowd_build }, writer);
     const simulation = server.simulation;
     const service = server.service;
     const handles = server.handles;
@@ -1464,6 +1470,13 @@ pub fn main(init: std.process.Init) !void {
             options.cannon_arrows = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--cannon-rain")) {
             options.cannon_rain = true;
+        } else if (std.mem.startsWith(u8, argument, "--crowd=")) {
+            options.crowd = try std.fmt.parseInt(usize, argument[8..], 10);
+            options.stream = true;
+        } else if (std.mem.eql(u8, argument, "--crowd-walk")) {
+            options.crowd_walk = true;
+        } else if (std.mem.startsWith(u8, argument, "--crowd-build=")) {
+            options.crowd_build = try std.fmt.parseInt(usize, argument[14..], 10);
         } else if (std.mem.eql(u8, argument, "--tick-times")) {
             options.tick_times = true;
         } else if (std.mem.eql(u8, argument, "--no-instrumentation")) {

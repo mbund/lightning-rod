@@ -42,11 +42,9 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
             compression_threshold: ?usize = 256,
             settings: sessions.Settings = .{},
             endpoints: []const EndpointConfiguration,
-            /// Threads that tick a simulation, and that work in the background for one (terrain), each
-            /// writing its packets in a lane of its own: one each, but where simulations share
-            /// workers.
+            /// Threads that tick a simulation, each writing its packets in a lane of its own: one,
+            /// but where simulations share workers.
             tick_threads: usize = 1,
-            background_threads: usize = 1,
             /// Pages a tick's sends hold at once: a group of packets of a page each, at the most.
             tick_pages: usize = 8,
             plugin_memory_bytes: usize = 64 * 1024,
@@ -93,13 +91,8 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
                 maximum_packet = @max(maximum_packet, endpoint.page_bytes);
                 maximum_recipients = @max(maximum_recipients, endpoint.connections);
             }
-            {
-                const lanes = try owned.alloc(@typeInfo(@FieldType(sessions.Staging.Configuration, "lanes")).pointer.child, config.tick_threads + config.background_threads);
-                defer owned.free(lanes);
-                // A background batch holds a batch of packets of a page each.
-                for (lanes, 0..) |*lane, at| lane.* = if (at < config.tick_threads) .{ .bytes = config.tick_pages * maximum_packet + sessions.packet_bytes_max, .role = .tick } else .{ .bytes = sessions.Service.batch_max * maximum_packet + sessions.packet_bytes_max, .role = .background };
-                self.staging = try .init(owned, .{ .lanes = lanes });
-            }
+            // A lane for each thread that ticks, holding what a tick sends at once and one packet of any size.
+            self.staging = try .init(owned, .{ .lanes = config.tick_threads, .bytes = config.tick_pages * maximum_packet + sessions.packet_bytes_max });
             errdefer self.staging.deinit(owned);
             // What every endpoint.s output waits in for the clients furthest behind, as
             // `output_log.memoryBytes` derives it from the connections and the longest packet.
@@ -142,6 +135,7 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
                     .protocols = &config.protocols.values,
                     .staging = &self.staging,
                     .output_memory = &self.output_memory,
+                    .frame_pages = try options.memory.pages(),
                     .page_bytes = endpoint_config.page_bytes,
                     .compression_threshold = compression,
                 });
@@ -231,7 +225,7 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
             if (self.worker.started) self.worker.deinit() else self.worker.deinitUnstarted();
             self.hooks.deinit(io);
             // What each lane held at its peak against what it was given, which sizes it.
-            for (self.staging.lanes) |lane| std.log.info("event=staging_peak role={t} peak={d} of={d}", .{ lane.role, lane.peak, lane.bytes.len });
+            for (self.staging.lanes) |lane| std.log.info("event=staging_peak peak={d} of={d}", .{ lane.peak, lane.bytes.len });
             for (self.routing.endpoints) |endpoint| endpoint.deinit();
             self.output_memory.pool.deinit(self.allocator);
             self.staging.deinit(self.allocator);

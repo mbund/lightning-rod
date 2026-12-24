@@ -220,6 +220,11 @@ const Tile = struct {
     stone: u32 = 0,
     open: u32 = 0,
     closed: u32 = 0,
+    /// Sections that may be all air or all stone and not marked so: the palette they were learned
+    /// from had entries no cell is of, or they came from a frame's metadata or the stored
+    /// classification, where nobody knows whether it had. For checks, so what a palette leaves over
+    /// is only looked for where safety is checked.
+    loose: u32 = 0,
     previous: ?usize = null,
     next: ?usize = null,
     sections: [section_views.maximum_sections]u32 = @splat(no_section),
@@ -243,6 +248,8 @@ const Summary = struct {
     closed: u32,
     air: u32,
     stone: u32,
+    /// As a tile's.
+    loose: u32 = 0,
     count: u8,
 
     fn section(self: *const Summary, offset: usize) ?*const visibility.Section {
@@ -470,7 +477,7 @@ const FuzzTruth = struct {
     fn init(properties: []const u8) !FuzzTruth {
         var self: FuzzTruth = undefined;
         for (0..FuzzKind.count) |index| {
-            const kind: FuzzKind = @enumFromInt(index);
+            const kind: FuzzKind = @fromBackingInt(@intCast(index));
             var common: u8 = 0xff;
             var solid: [64]u64 = @splat(0);
             for (0..4096) |block| {
@@ -518,10 +525,10 @@ const FuzzBlocks = struct {
         for (self.kinds[index], 0..) |kind, offset| {
             const bit = @as(u32, 1) << @intCast(offset);
             if (known & bit == 0) continue;
-            result.common[offset] = truth.common[@intFromEnum(kind)];
-            if (truth.common[@intFromEnum(kind)] & (open_property | occluder_property) != 0) continue;
+            result.common[offset] = truth.common[@backingInt(kind)];
+            if (truth.common[@backingInt(kind)] & (open_property | occluder_property) != 0) continue;
             result.prefixed |= bit;
-            result.prefixes[offset][0..visibility.Section.prefix_bytes].* = truth.prefixes[@intFromEnum(kind)];
+            result.prefixes[offset][0..visibility.Section.prefix_bytes].* = truth.prefixes[@backingInt(kind)];
         }
         return result;
     }
@@ -555,7 +562,7 @@ fn checkFuzzWorld(world: *World, blocks: *const FuzzBlocks, truth: *const FuzzTr
                 entries += 1;
                 try std.testing.expect(world.mixed[entry].tile.? == slot and world.mixed[entry].offset == offset);
             }
-            const kind = @intFromEnum(blocks.kinds[index][offset]);
+            const kind = @backingInt(blocks.kinds[index][offset]);
             if (tile.topology_known & bit != 0) try std.testing.expectEqual(truth.topology[kind], tile.topology.get(offset));
             if (tile.known & bit == 0) continue;
             try std.testing.expectEqual(truth.common[kind] & open_property != 0, tile.open & bit != 0);
@@ -584,7 +591,7 @@ fn checkFuzzWorld(world: *World, blocks: *const FuzzBlocks, truth: *const FuzzTr
         try std.testing.expect(value.open & value.closed == 0 and value.air & ~value.open == 0 and value.stone & ~value.closed == 0);
         for (0..FuzzBlocks.sections) |offset| {
             const bit = @as(u32, 1) << @intCast(offset);
-            const kind = @intFromEnum(blocks.kinds[index][offset]);
+            const kind = @backingInt(blocks.kinds[index][offset]);
             if (value.topology_known & bit != 0) try std.testing.expectEqual(truth.topology[kind], value.topology.get(offset));
             if (value.open & bit != 0) try std.testing.expect(truth.common[kind] & open_property != 0);
             if (value.closed & bit != 0) try std.testing.expect(truth.common[kind] & occluder_property != 0);
@@ -612,12 +619,12 @@ fn fuzzGeometry(_: void, smith: *std.testing.Smith) !void {
         switch (operation % 8) {
             0, 7 => world.learnSection(column, FuzzBlocks.sections, offset, blocks.kinds[index][offset].view()),
             1 => {
-                const kind: FuzzKind = @enumFromInt(argument % FuzzKind.count);
+                const kind: FuzzKind = @fromBackingInt(@intCast(argument % FuzzKind.count));
                 const before = blocks.kinds[index][offset];
                 blocks.kinds[index][offset] = kind;
                 // Streaming tells the geometry only of edits that change what occludes.
-                if (std.mem.eql(u64, &truth.solid[@intFromEnum(before)], &truth.solid[@intFromEnum(kind)]) and
-                    truth.common[@intFromEnum(before)] == truth.common[@intFromEnum(kind)]) continue;
+                if (std.mem.eql(u64, &truth.solid[@backingInt(before)], &truth.solid[@backingInt(kind)]) and
+                    truth.common[@backingInt(before)] == truth.common[@backingInt(kind)]) continue;
                 const low: [3]i32 = .{ column.x * 16, @as(i32, offset) * 16, column.z * 16 };
                 const relearned = argument & 0x80 != 0;
                 world.changed(0, 0, .{ .minimum = low, .maximum = .{ low[0] + 16, low[1] + 16, low[2] + 16 } }, relearned);
@@ -1002,6 +1009,7 @@ pub const World = struct {
             .closed = tile.closed & known_bits,
             .air = tile.air & known_bits,
             .stone = tile.stone & known_bits,
+            .loose = tile.loose & known_bits,
             .count = @intCast(tile.count),
         };
     }
@@ -1164,6 +1172,7 @@ pub const World = struct {
             self.tiles[slot].stone = 0;
             self.tiles[slot].open = 0;
             self.tiles[slot].closed = 0;
+            self.tiles[slot].loose = 0;
             if (self.summary(column, count)) |value| {
                 const tile = &self.tiles[slot];
                 tile.classified = value.classified;
@@ -1175,6 +1184,7 @@ pub const World = struct {
                 tile.closed = value.closed;
                 tile.air = value.air;
                 tile.stone = value.stone;
+                tile.loose = value.loose;
             }
             break :new slot;
         };
@@ -1204,6 +1214,7 @@ pub const World = struct {
             const classified = view.encoded.classify(self.properties, occluder_property) catch unreachable;
             const properties = classified.common;
             self.learnClassified(tile, column, offset, &classified.selected, properties & stone_property != 0, properties & air_property != 0);
+            if (std.debug.runtime_safety and self.leftover(view.encoded, properties)) tile.loose |= @as(u32, 1) << @intCast(offset);
             return;
         }
         var solid: [64]u64 = @splat(0);
@@ -1234,6 +1245,17 @@ pub const World = struct {
             solid[row / 4] |= @as(u64, bits) << @intCast(row % 4 * 16);
         }
         self.learnClassified(tile, column, offset, &solid, stone, air);
+    }
+
+    /// Whether the cells are all air or all stone where the palette does not say so: an edit leaves
+    /// in it what no cell is of any more.
+    fn leftover(self: *const World, encoded: chunks.encoding.Packed, common: u8) bool {
+        var exact = (air_property | stone_property) & ~common;
+        for (0..4096) |index| {
+            if (exact == 0) return false;
+            exact &= self.properties[encoded.get(@intCast(index))];
+        }
+        return exact != 0;
     }
 
     pub fn learnColumnTopology(self: *World, columns: []const chunks.classification.Column, summaries: []const chunks.classification.ColumnSummary) !bool {
@@ -1286,6 +1308,7 @@ pub const World = struct {
                     target.closed |= bit * @intFromBool(!open);
                     target.air |= bit * @intFromBool(common & air_property != 0);
                     target.stone |= bit * @intFromBool(common & stone_property != 0);
+                    target.loose |= bit;
                 } else if (summary_.prefixed & bit != 0) {
                     target.topology.set(offset, try visibility.Section.prefixTopology(summary_.prefixes[offset][0..summary_.prefix_bytes]));
                     self.restored += 1;
@@ -1309,7 +1332,7 @@ pub const World = struct {
         const air = std.mem.readInt(u32, bytes[12..16], .little);
         const stone = std.mem.readInt(u32, bytes[16..20], .little);
         if (known_bits & ~all != 0 or (open | closed) & ~known_bits != 0 or open & closed != 0 or air & ~open != 0 or stone & ~closed != 0) return error.Corrupt;
-        var value: Summary = .{ .count = @intCast(count), .classified = known_bits, .topology_known = known_bits, .open = open, .closed = closed, .air = air, .stone = stone };
+        var value: Summary = .{ .count = @intCast(count), .classified = known_bits, .topology_known = known_bits, .open = open, .closed = closed, .air = air, .stone = stone, .loose = open | closed };
         for (&value.topology.paths, 0..) |*pair, index| {
             pair.* = std.mem.readInt(u32, bytes[20 + index * 4 ..][0..4], .little);
             if (pair.* & ~known_bits != 0 or pair.* & closed != 0 or open & ~pair.* != 0) return error.Corrupt;
@@ -1350,6 +1373,7 @@ pub const World = struct {
             while (mixed != 0) : (mixed &= mixed - 1) assert(tile.sections[@ctz(mixed)] != no_section);
             tile.air = air;
             tile.stone = stone;
+            tile.loose = uniform;
             self.remember(tile);
             return true;
         }
@@ -1405,6 +1429,7 @@ pub const World = struct {
         if (common & (open_property | occluder_property) != 0) {
             const solid: [64]u64 = @splat(if (common & occluder_property != 0) std.math.maxInt(u64) else 0);
             self.learnClassified(tile, tile.column.?, offset, &solid, common & stone_property != 0, common & air_property != 0);
+            tile.loose |= bit;
         } else tile.classified |= bit;
     }
 
@@ -1425,6 +1450,7 @@ pub const World = struct {
             }
         }
         try self.learnMetadata(tile, tile.column.?, offset, &classification.selected, properties & stone_property != 0, properties & air_property != 0, prepared);
+        tile.loose |= @as(u32, 1) << @intCast(offset);
     }
 
     fn learnClassified(self: *World, tile: *Tile, column: Column, offset: usize, solid: *const [64]u64, stone: bool, air: bool) void {
@@ -1489,6 +1515,7 @@ pub const World = struct {
         tile.stone = (tile.stone & ~bit) | (bit * @intFromBool(stone));
         tile.open = (tile.open & ~bit) | (bit * @intFromBool(open));
         tile.closed = (tile.closed & ~bit) | (bit * @intFromBool(closed));
+        tile.loose &= ~bit;
         assert(tile.open & tile.closed == 0);
     }
 
@@ -1533,6 +1560,7 @@ pub const World = struct {
             target.topology.set(offset, if (closed) .closed else .open);
             target.topology_known |= bit;
             target.open = (target.open & ~bit) | (bit * @intFromBool(!closed));
+            target.loose &= ~bit;
             target.closed = (target.closed & ~bit) | (bit * @intFromBool(closed));
             target.air = (target.air & ~bit) | (bit * @intFromBool(properties & air_property != 0));
             target.stone = (target.stone & ~bit) | (bit * @intFromBool(properties & stone_property != 0));
@@ -2252,6 +2280,7 @@ pub const World = struct {
                     value.closed &= ~changed_bits;
                     value.air &= ~changed_bits;
                     value.stone &= ~changed_bits;
+                    value.loose &= ~changed_bits;
                 }
                 const slot = self.lookup.get(column) orelse {
                     unresolved = true;
@@ -2337,7 +2366,17 @@ pub const World = struct {
         return self.skyAir(column, count);
     }
 
-    fn skyAirMask(air: u32, count: usize) u32 {
+    /// Of sections whose states all share these properties, what they are.
+    pub fn isAir(common: u8) bool {
+        return common & air_property != 0;
+    }
+
+    pub fn isStone(common: u8) bool {
+        return common & stone_property != 0;
+    }
+
+    /// The sections of air with nothing but air above.
+    pub fn skyAirMask(air: u32, count: usize) u32 {
         assert(count > 0 and count <= 32);
         const all: u32 = @truncate((@as(u64, 1) << @intCast(count)) - 1);
         const blocked = all & ~air;

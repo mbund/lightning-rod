@@ -127,8 +127,6 @@ const Settled = enum { done, spent, waits };
 const Unsent = struct {
     sections: [2]u32 = .{ 0, 0 },
     beside: [4]u32 = @splat(0),
-    /// All its light was asked for, for those sent it from a trailing frame.
-    whole: bool = false,
 
     /// The four beside a column of the nine around an edit, in `beside`'s order, if among them.
     fn besideIndex(index: usize, side: usize) ?usize {
@@ -159,15 +157,17 @@ pub const Handed = struct {
     stale: bool = false,
     /// The frame kept is of other blocks, so one is made from this light.
     dirty: bool,
-    /// None of the columns around it is in memory: the terrain thread makes its frame.
-    /// `turn` is its place in `Handover.ready` then.
+    /// None of the columns around it is in memory: the terrain thread makes its frame. It stands in
+    /// line in `Handover.ready` then, between these two.
     ready: bool = false,
-    turn: u32 = undefined,
+    before: u32 = none,
+    after: u32 = none,
     /// Handed for a column in memory: if an edit near changes its light before its frame is made,
     /// the frame is kept with its light trailing (`chunks.Light.Header.trailing`), and made again
-    /// once the column is quiet.
+    /// as the column goes.
     trails: bool = false,
-    /// Asked for by a read that found no frame: it may take the room kept for asks.
+    /// Somebody waits for its frame, a read that found none or whoever needs its tile. Handed for a
+    /// read, it may take the room kept for asks.
     asked: bool = false,
 
     pub const Reason = enum {
@@ -177,8 +177,6 @@ pub const Handed = struct {
         stopping,
         /// A read found no frame.
         asked,
-        /// Its frame was behind, and edits near it went quiet.
-        quiet,
     };
 };
 
@@ -192,10 +190,6 @@ const Request = struct {
 
     const Answer = enum { asked, handed, declined };
 };
-
-/// A column sent from a trailing frame, whose light is asked of memory for its holders. Under
-/// `mutex`. Declined if the column is not in memory.
-const LightRequest = struct { key: Key, declined: bool = false };
 
 /// Where the light of a handed column is: each section's level, or for a dense one its place in
 /// `sections`, which holds where in the pool it lies.
@@ -211,7 +205,8 @@ const HandedLight = struct {
 /// move of a column across both axes readies at once, and for a delivery batch of columns asked for.
 /// Dense sections lie in pages of the blocks' pool, the owner's budget the light in memory lives in
 /// too, a page taken as sections need one and given back once all of its are free. More light than
-/// the slots or the pages allowed hold is not handed, and its tile is solved when next needed.
+/// the slots or the pages allowed hold is not handed, and its tile is solved when next needed. So
+/// light nobody waits for may wait for its frame for good: a column has one here, and the newest.
 ///
 /// Light a read asked for is answered the tick it is heard, as its column is never solved: the
 /// handover holds pages for `kept` asks at their densest from the start, and other light leaves
@@ -220,11 +215,12 @@ const HandedLight = struct {
 const Handover = struct {
     entries: []Handed,
     light: []HandedLight,
-    /// A ring of where the light ready for its frame is, in the order it became so. Only the first is
-    /// let go, so what comes next is found without a look at the rest.
-    ready: []u32,
-    first: usize = 0,
+    /// The light ready for its frame, in the order it became so: that nobody asked for, then that
+    /// somebody waits for, whose frames are made first.
+    ready: [2]Line = @splat(.{}),
     ready_count: usize = 0,
+    /// The stamp of the light the terrain thread makes a frame of, 0 while of none.
+    borrowed: u64 = 0,
     count: usize = 0,
     pool: *Pages.Pool,
     /// By page of the pool, the sections free of a page held here, a bit each.
@@ -245,6 +241,8 @@ const Handover = struct {
     }
     const all_free: u32 = std.math.maxInt(u32);
 
+    const Line = struct { first: u32 = none, last: u32 = none };
+
     /// The bound light found no room under.
     const Full = error{ HandoverSlotsFull, HandoverMemoryFull };
 
@@ -259,7 +257,6 @@ const Handover = struct {
         var self: Handover = .{
             .entries = try system.Reserved(Handed).places(allocator, slot_count),
             .light = try system.Reserved(HandedLight).places(allocator, slot_count),
-            .ready = try system.Reserved(u32).places(allocator, slot_count),
             .pool = pool,
             .free = try system.Reserved(u32).places(allocator, pool.pageCount()),
             .held = try system.Reserved(u32).places(allocator, pool.pageCount()),
@@ -318,20 +315,51 @@ const Handover = struct {
         if (entry.ready) self.makeReady(self.count - 1);
     }
 
-    /// The terrain thread makes the frame of the light at `at`, after those before it. Under `mutex`.
+    /// The terrain thread makes the frame of the light at `at`, after those ready before it, and if
+    /// it was asked for, before all that was not. Under `mutex`.
     fn makeReady(self: *Handover, at: usize) void {
         const entry = &self.entries[at];
         assert(at < self.count and entry.dirty);
         if (entry.ready) return;
         entry.ready = true;
-        entry.turn = @intCast((self.first + self.ready_count) % self.ready.len);
-        self.ready[entry.turn] = @intCast(at);
+        const line = &self.ready[@intFromBool(entry.asked)];
+        entry.before = line.last;
+        entry.after = none;
+        if (line.last == none) line.first = @intCast(at) else self.entries[line.last].after = @intCast(at);
+        line.last = @intCast(at);
         self.ready_count += 1;
     }
 
-    /// The light that became ready `after` others, or null if no more did.
+    fn leaveLine(self: *Handover, at: usize) void {
+        const entry = &self.entries[at];
+        assert(entry.ready);
+        const line = &self.ready[@intFromBool(entry.asked)];
+        if (entry.before == none) line.first = entry.after else self.entries[entry.before].after = entry.after;
+        if (entry.after == none) line.last = entry.before else self.entries[entry.after].before = entry.before;
+        entry.ready = false;
+        self.ready_count -= 1;
+    }
+
+    /// Somebody waits for the frame of the light at `at`. Under `mutex`.
+    fn ask(self: *Handover, at: usize) void {
+        const entry = &self.entries[at];
+        if (entry.asked and entry.ready) return;
+        if (entry.ready) self.leaveLine(at);
+        entry.asked = true;
+        self.makeReady(at);
+    }
+
+    /// The light whose frame is made `after` others, or null if there is none.
     fn nextReady(self: *const Handover, after: usize) ?usize {
-        return if (after < self.ready_count) self.ready[(self.first + after) % self.ready.len] else null;
+        var left = after;
+        for ([_]Line{ self.ready[1], self.ready[0] }) |line| {
+            var at = line.first;
+            while (at != none) : (at = self.entries[at].after) {
+                if (left == 0) return at;
+                left -= 1;
+            }
+        }
+        return null;
     }
 
     fn makeRoom(self: *Handover, dense: usize, spare_pages: usize, evict: bool, asked: bool) Full!void {
@@ -395,11 +423,7 @@ const Handover = struct {
     /// Lets the light at `at` go, the last taking its place. Under `mutex`, any thread.
     fn remove(self: *Handover, at: usize) void {
         assert(at < self.count);
-        if (self.entries[at].ready) {
-            assert(self.nextReady(0) == at);
-            self.first = (self.first + 1) % self.ready.len;
-            self.ready_count -= 1;
-        }
+        if (self.entries[at].ready) self.leaveLine(at);
         const light = &self.light[at];
         for (light.sections[0..light.dense_count]) |place| {
             const page = place / per_page;
@@ -410,8 +434,13 @@ const Handover = struct {
         }
         self.count -= 1;
         self.entries[at] = self.entries[self.count];
-        if (at < self.count and self.entries[at].ready) self.ready[self.entries[at].turn] = @intCast(at);
         self.light[at] = self.light[self.count];
+        if (at == self.count or !self.entries[at].ready) return;
+        // Its neighbours in line find it where it went.
+        const moved = self.entries[at];
+        const line = &self.ready[@intFromBool(moved.asked)];
+        if (moved.before == none) line.first = @intCast(at) else self.entries[moved.before].after = @intCast(at);
+        if (moved.after == none) line.last = @intCast(at) else self.entries[moved.after].before = @intCast(at);
     }
 
     /// Gives the pool back the pages no light here holds, beside the asks' room. Under `mutex`,
@@ -432,6 +461,15 @@ const Handover = struct {
         }
     }
 
+    /// Newer light of the column is handed: what was ready for its frame goes, unless the frame is
+    /// being made. Answers whether somebody waited for that frame.
+    fn dropEarlier(self: *Handover, key: Key) bool {
+        const at = self.find(key, true) orelse return false;
+        const entry = self.entries[at];
+        if (entry.stamp != self.borrowed) self.remove(at);
+        return entry.asked;
+    }
+
     fn find(self: *Handover, key: Key, ready: bool) ?usize {
         for (self.live(), 0..) |entry, at| {
             if (entry.ready == ready and std.meta.eql(entry.key, key)) return at;
@@ -446,7 +484,7 @@ const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 /// handed for want of room, and of it `slots_full` and `memory_full` light whose frame an edit left
 /// stale, by the bound it found no room under. `evicted` counts light handed only in case an edit
 /// beside it might, let go for light whose frame one did.
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, slots_full: u64 = 0, memory_full: u64 = 0, evicted: u64 = 0 };
 
 /// Columns that should tick, those that do, and the ticks since they last were alike.
 const Ticking = struct { simulated: metrics.Gauge, ticking: metrics.Gauge, short: metrics.Gauge, short_ticks: u64 = 0, told: bool = false };
@@ -494,11 +532,10 @@ pub const MemoryLight = struct {
     solver_uniforms: [window_columns * window_columns * window_sections]?u16 = undefined,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
-    /// Light sections patches changed that the sink has not taken yet, by row, and the rows with
-    /// some, oldest first: a tick offers what there is room for, the rest waits.
+    /// Light sections patches changed that the sink was not told of yet, by row, and the rows with
+    /// some, oldest first.
     unsent: []Unsent,
     unsent_rows: []u32,
-    unsent_head: usize = 0,
     unsent_count: usize = 0,
     unsent_listed: std.DynamicBitSetUnmanaged,
     counters: Counters = .{},
@@ -510,12 +547,8 @@ pub const MemoryLight = struct {
     /// Rows whose kept frame is behind: an edit near changed blocks since their light was read from
     /// it, light was solved or taken back here since, or light handed for it went stale before its
     /// frame was made, which is then kept with its light trailing. Made again from the light here
-    /// at the end of a tick no edit near changed light in, and as the column goes.
+    /// when a read finds none, and else once, as the column goes.
     frame_stale: std.DynamicBitSetUnmanaged,
-    frame_stale_count: usize = 0,
-    /// Rows an edit near changed the light of this tick, kept only while some row's frame is behind.
-    stirred: std.DynamicBitSetUnmanaged,
-    stirred_any: bool = false,
     /// Light handed to the terrain thread for frames, under `mutex`.
     handover: Handover,
     handed_any: bool = false,
@@ -528,10 +561,6 @@ pub const MemoryLight = struct {
     /// Columns the terrain thread found no frame for, a delivery batch of them at the most.
     requests: [lighting_module.Lighting.delivery_batch_max]Request = undefined,
     request_count: usize = 0,
-    /// Columns sent from trailing frames whose light their holders are owed, a delivery batch of
-    /// them at the most. Under `mutex`.
-    light_requests: [lighting_module.Lighting.delivery_batch_max]LightRequest = undefined,
-    light_request_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, owner: *Lighting, blocks: *WorldBlocks, patch_cells: usize, patch_steps: u64) !*MemoryLight {
         assert(patch_steps != 0);
@@ -561,7 +590,6 @@ pub const MemoryLight = struct {
             .unsent_listed = try .initEmpty(allocator, rows),
             .scratch = &(try system.Reserved([capacity][section_bytes]u8).places(allocator, 1))[0],
             .frame_stale = try .initEmpty(allocator, rows),
-            .stirred = try .initEmpty(allocator, rows),
             .leaving = try allocator.alloc(Key, rows),
             .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius), asks),
             .ticking = .{
@@ -602,8 +630,6 @@ pub const MemoryLight = struct {
             }
         }
         self.frame_stale.setRangeValue(.{ .start = 0, .end = self.frame_stale.bit_length }, false);
-        self.frame_stale_count = 0;
-        self.clearStirred();
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
             self.unsent[change.row] = .{};
@@ -675,11 +701,10 @@ pub const MemoryLight = struct {
             // Edits it had still to patch reach the columns around it, which stay: they are solved again.
             if (self.pending_counts[change.row] != 0) self.relightFromFrames(key);
             // Light patched and not sent yet goes with the column: whoever holds it is owed it from
-            // frames. Light asked for whole is asked again, and declined.
+            // frames.
             const unsent = self.unsent[change.row];
             self.unsent[change.row] = .{};
             if (unsent.sections[0] | unsent.sections[1] != 0) self.tellUnlit(key);
-            self.stirred.unset(change.row);
             // Its frame is made again from the light it has, not solved from its blocks, as is one
             // an edit beside it may yet leave stale.
             if (self.frame_stale.isSet(change.row) or self.besideMemory(key)) self.hand(key, change.row, self.frame_stale.isSet(change.row));
@@ -699,12 +724,9 @@ pub const MemoryLight = struct {
             self.returned(key);
         }
         self.settle();
-        // Light asked whole goes after this tick's patches, so no older patch follows it.
-        self.answerLight();
         self.offer();
         // Asked for after this tick's edits are patched, so the light handed is of its blocks.
-        const remade = self.remakeStale();
-        const answered = self.answerRequests() or remade;
+        const answered = self.answerRequests();
         // What was handed is made into frames on the terrain thread, and what was not into tiles.
         const handed = self.readyHanded();
         const arrivals = self.blocks.arrivals;
@@ -892,28 +914,23 @@ pub const MemoryLight = struct {
         self.unsent_listed.set(row);
         // Every row is listed at most once, and there are no more rows.
         assert(self.unsent_count < self.unsent_rows.len);
-        self.unsent_rows[(self.unsent_head + self.unsent_count) % self.unsent_rows.len] = row;
+        self.unsent_rows[self.unsent_count] = row;
         self.unsent_count += 1;
     }
 
-    /// Offers the sink each column's changed light, oldest first, until one is not taken.
+    /// Tells the sink of each column's changed light, oldest first.
     fn offer(self: *MemoryLight) void {
-        while (self.unsent_count > 0) {
-            const row = self.unsent_rows[self.unsent_head];
+        const sink = self.sink orelse return;
+        for (self.unsent_rows[0..self.unsent_count]) |row| {
             const unsent = self.unsent[row];
-            if (unsent.sections[0] | unsent.sections[1] != 0 or unsent.whole) {
-                const sink = self.sink orelse break;
-                const column = self.domains.simulation.columnOf(row);
-                if (!sink.patched(sink.context, column.world, column.x, column.z, unsent.sections, unsent.beside, unsent.whole)) {
-                    self.counters.waited += 1;
-                    return;
-                }
-                self.unsent[row] = .{};
-            }
+            self.unsent[row] = .{};
             self.unsent_listed.unset(row);
-            self.unsent_head = (self.unsent_head + 1) % self.unsent_rows.len;
-            self.unsent_count -= 1;
+            // Gone with its column since.
+            if (unsent.sections[0] | unsent.sections[1] == 0) continue;
+            const column = self.domains.simulation.columnOf(row);
+            sink.patched(sink.context, column.world, column.x, column.z, unsent.sections, unsent.beside);
         }
+        self.unsent_count = 0;
     }
 
     fn queueRow(self: *MemoryLight, row: u32) void {
@@ -970,7 +987,6 @@ pub const MemoryLight = struct {
                 }
                 if (change.old < registry.states.len and change.new < registry.states.len and registry.alike(change.old, change.new)) continue;
                 if (self.handed_any) self.staleHanded(key);
-                self.stir(key);
                 const shape = self.shapeOf(key.world) orelse continue;
                 const section = (@as(i32, change.y) >> 4) - shape.minimum;
                 if (section < 0 or section >= shape.count) continue;
@@ -1290,7 +1306,6 @@ pub const MemoryLight = struct {
         const key: Key = .{ .world = world, .x = position.x >> 4, .z = position.z >> 4 };
         self.staleFrames(key);
         if (self.handed_any) self.staleHanded(key);
-        self.stir(key);
     }
 
     /// The frames of the columns around an edit are of other blocks.
@@ -1330,11 +1345,13 @@ pub const MemoryLight = struct {
     }
 
     /// Copies a row's light into the handover. Light whose frame an edit left stale takes the room of
-    /// light handed only in case one beside it might. Under `mutex`. Answers whether there was room.
+    /// light handed only in case one beside it might, and that of an earlier time the column was here
+    /// goes for it. Under `mutex`. Answers whether there was room.
     fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { reason: Handed.Reason, dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false, asked: bool = false }) bool {
         var sections: Sections = .{};
         self.light.view(row, &sections);
-        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .reason = flags.reason, .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails, .asked = flags.asked };
+        const earlier = self.handover.dropEarlier(key);
+        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .reason = flags.reason, .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails, .asked = flags.asked or earlier };
         defer self.counters.evicted = self.handover.evicted;
         self.handover.put(entry, &sections, self.handoverPages(), flags.dirty) catch |full| {
             self.counters.unhanded += 1;
@@ -1459,7 +1476,10 @@ pub const MemoryLight = struct {
     pub fn askFrame(self: *MemoryLight, key: Key) Coming {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        if (self.handover.find(key, true) != null) return .coming;
+        if (self.handover.find(key, true)) |at| {
+            self.handover.ask(at);
+            return .coming;
+        }
         for (self.requests[0..self.request_count], 0..) |request, at| {
             if (!std.meta.eql(request.key, key)) continue;
             if (request.answer == .asked) return .coming;
@@ -1501,7 +1521,7 @@ pub const MemoryLight = struct {
             const entry = &self.handover.entries[at];
             if (entry.stale) return .declined;
             entry.dirty = true;
-            self.handover.makeReady(at);
+            self.handover.ask(at);
             return .handed;
         }
         const row = self.rowOf(key) orelse return .declined;
@@ -1512,7 +1532,7 @@ pub const MemoryLight = struct {
         if (!self.light.isLit(row)) return if (self.blocks.arrivals.wanted(row) == .light and self.blocks.lightComing()) .asked else .declined;
         const shape = self.shapeOf(key.world) orelse return .declined;
         // Light being solved again, or with patches near it waiting, is handed as it is: the frame
-        // made from it is kept with its light trailing and made again once the column is quiet,
+        // made from it is kept with its light trailing and made again as the column goes,
         // so a column edited every tick is still sent a tick after it is asked for. It takes the room
         // kept for asks, short only while asks hold it, which the terrain thread frees as it makes
         // their frames.
@@ -1535,96 +1555,12 @@ pub const MemoryLight = struct {
         }
     }
 
-    /// An edit at a column changed light this tick: the rows around it are not quiet. Kept only
-    /// while some row's frame is behind.
-    fn stir(self: *MemoryLight, key: Key) void {
-        if (self.frame_stale_count == 0) return;
-        for (0..9) |index| if (self.rowOf(key.neighbour(index) orelse continue)) |row| self.stirred.set(row);
-        self.stirred_any = true;
-    }
-
-    fn clearStirred(self: *MemoryLight) void {
-        if (!self.stirred_any) return;
-        self.stirred.setRangeValue(.{ .start = 0, .end = self.stirred.bit_length }, false);
-        self.stirred_any = false;
-    }
-
-    /// The light of each row whose frame is behind is handed for the frame again at the end of a
-    /// tick no edit near changed light in, once nothing near waits to be patched: once for the
-    /// edits of a quiet spell, not once for each delivery. As many as the handover has room for,
-    /// the rest at the next tick's end. Answers whether any was handed.
-    fn remakeStale(self: *MemoryLight) bool {
-        defer self.clearStirred();
-        if (self.frame_stale_count == 0) return false;
-        var handed = false;
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        var rows = self.frame_stale.iterator(.{});
-        while (rows.next()) |row| {
-            if (self.stirred.isSet(row)) continue;
-            const column = self.domains.simulation.columnOf(@intCast(row));
-            const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
-            const shape = self.handable(key, @intCast(row)) orelse continue;
-            if (!self.store(key, @intCast(row), shape, .{ .reason = .quiet, .dirty = true, .ready = true, .trails = true })) break;
-            self.clearStale(@intCast(row));
-            handed = true;
-        }
-        return handed;
-    }
-
     fn markStale(self: *MemoryLight, row: u32) void {
-        if (self.frame_stale.isSet(row)) return;
         self.frame_stale.set(row);
-        self.frame_stale_count += 1;
     }
 
     fn clearStale(self: *MemoryLight, row: u32) void {
-        if (!self.frame_stale.isSet(row)) return;
         self.frame_stale.unset(row);
-        self.frame_stale_count -= 1;
-    }
-
-    /// Terrain thread. A column was sent from a trailing frame. Answers whether its light comes
-    /// whole through the sink as a tick ends, or the column is not in memory, or too many are asked
-    /// for, and it is to come from a frame.
-    pub fn askLight(self: *MemoryLight, key: Key) Coming {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.light_requests[0..self.light_request_count], 0..) |request, at| {
-            if (!std.meta.eql(request.key, key)) continue;
-            if (!request.declined) return .coming;
-            self.light_request_count -= 1;
-            self.light_requests[at] = self.light_requests[self.light_request_count];
-            return .solve;
-        }
-        if (self.light_request_count == self.light_requests.len) return .solve;
-        self.light_requests[self.light_request_count] = .{ .key = key };
-        self.light_request_count += 1;
-        return .coming;
-    }
-
-    /// The light asked for of columns here goes to the sink whole, after this tick's patches, once it
-    /// is the light of its blocks: lit, not solved again, nothing near waiting to be patched.
-    fn answerLight(self: *MemoryLight) void {
-        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
-        defer self.mutex.unlock(self.owner.deps.chunks.io);
-        var kept: usize = 0;
-        for (self.light_requests[0..self.light_request_count]) |request| {
-            const row = self.rowOf(request.key);
-            if (request.declined or row == null or !self.domains.simulation.reachedRow(row.?, .readable)) {
-                self.light_requests[kept] = .{ .key = request.key, .declined = true };
-                kept += 1;
-                continue;
-            }
-            if (!self.light.isLit(row.?) or self.relighting.isSet(row.?) or self.handable(request.key, row.?) == null) {
-                self.light_requests[kept] = request;
-                kept += 1;
-                continue;
-            }
-            self.unsent[row.?].whole = true;
-            self.addUnsent(row.?, .{ 0, 0 }, @splat(0));
-        }
-        self.light_request_count = kept;
     }
 
     /// Terrain thread. The columns of the light `nextHanded` gives next, in its order, as many as
@@ -1637,11 +1573,16 @@ pub const MemoryLight = struct {
         return output[0..count];
     }
 
-    /// Terrain thread. The light longest ready for its frame, borrowed until `releaseHanded`.
-    pub fn nextHanded(self: *MemoryLight, output: *Sections) ?Handed {
+    /// Terrain thread. The light longest ready for its frame, of that somebody waits for or if `any`
+    /// and there is none, of all, as it is while the server stops, which waits for all. Borrowed until
+    /// `releaseHanded`, first in line until then.
+    pub fn nextHanded(self: *MemoryLight, any: bool, output: *Sections) ?Handed {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const at = self.handover.nextReady(0) orelse return null;
+        if (!any and self.home == null and !self.handover.entries[at].asked) return null;
+        self.handover.ask(at);
+        self.handover.borrowed = self.handover.entries[at].stamp;
         self.handover.view(at, output);
         return self.handover.entries[at];
     }
@@ -1656,7 +1597,8 @@ pub const MemoryLight = struct {
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const at = self.handover.nextReady(0).?;
         const entry = self.handover.entries[at];
-        assert(entry.stamp == stamp);
+        assert(entry.stamp == stamp and stamp == self.handover.borrowed);
+        self.handover.borrowed = 0;
         self.handover.remove(at);
         // As the server stops, no tick wakes the terrain thread for the next.
         if (self.home) |home| {
@@ -1666,15 +1608,18 @@ pub const MemoryLight = struct {
         return if (!entry.stale) .current else if (entry.trails) .trailing else .stale;
     }
 
-    /// Terrain thread. Whether light handed for a column of the tile at this first column is ready,
-    /// whose frame comes from it next.
-    pub fn handedIn(self: *MemoryLight, world: u32, x: i32, z: i32, side: i32) bool {
+    /// Terrain thread. The tile at this first column is wanted. Whether light handed for any of its
+    /// columns is ready: their frames come from it next.
+    pub fn askHandedIn(self: *MemoryLight, world: u32, x: i32, z: i32, side: i32) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        for (self.handover.live()) |entry| {
-            if (entry.ready and entry.key.world == world and entry.key.x - x >= 0 and entry.key.x - x < side and entry.key.z - z >= 0 and entry.key.z - z < side) return true;
+        var any = false;
+        for (self.handover.live(), 0..) |entry, at| {
+            if (!entry.ready or entry.key.world != world or entry.key.x - x < 0 or entry.key.x - x >= side or entry.key.z - z < 0 or entry.key.z - z >= side) continue;
+            self.handover.ask(at);
+            any = true;
         }
-        return false;
+        return any;
     }
 
     fn tellUnlit(self: *MemoryLight, key: Key) void {
@@ -1704,7 +1649,7 @@ fn testLight(bytes: *[capacity][section_bytes]u8, dense: usize, seed: u8) Sectio
 }
 
 fn testEntry(x: i32, stamp: u64, dirty: bool) Handed {
-    return .{ .key = .{ .world = 0, .x = x, .z = 0 }, .shape = test_shape, .stamp = stamp, .reason = .quiet, .dirty = dirty };
+    return .{ .key = .{ .world = 0, .x = x, .z = 0 }, .shape = test_shape, .stamp = stamp, .reason = .leaving, .dirty = dirty };
 }
 
 fn expectHandedLight(handover: *Handover, x: i32, expected: *const Sections) !void {
@@ -1750,7 +1695,7 @@ test "handed light keeps its dense sections in pages of the pool, each given bac
     try std.testing.expectEqual(@as(usize, 0), handover.free_sections);
 }
 
-test "handed light is made into frames in the order it became ready, whatever comes and goes around it" {
+test "handed light somebody waits for is made into frames first, then the rest, each in its order, whatever comes and goes around it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var pool = try Pages.Pool.init(arena.allocator(), 4 * Pages.page_bytes);
@@ -1759,18 +1704,33 @@ test "handed light is made into frames in the order it became ready, whatever co
     const uniform = testLight(&bytes, 0, 0);
     var generator = std.Random.DefaultPrng.init(0x5eed);
     const random = generator.random();
+    // Those ready, the ones asked for before the others.
     var expected: [16]i32 = undefined;
     var ready: usize = 0;
+    var asked: usize = 0;
     for (0..4096) |turn| {
         const x: i32 = @intCast(turn);
-        switch (random.uintLessThan(u8, 4)) {
+        switch (random.uintLessThan(u8, 5)) {
             0 => if (handover.count < handover.entries.len) try handover.put(testEntry(x, turn, true), &uniform, 0, false),
             // The first ready is let go.
             1 => if (handover.nextReady(0)) |at| {
-                try std.testing.expectEqual(expected[0], handover.entries[at].key.x);
                 handover.remove(at);
                 ready -= 1;
+                asked -|= 1;
                 std.mem.copyForwards(i32, expected[0..ready], expected[1 .. ready + 1]);
+            },
+            // Any is asked for, ready or not.
+            2 => if (handover.count > 0) {
+                const at = random.uintLessThan(usize, handover.count);
+                const key = handover.entries[at].key.x;
+                const stood = std.mem.indexOfScalar(i32, expected[0..ready], key);
+                handover.ask(at);
+                if (stood != null and stood.? < asked) continue;
+                const from = stood orelse ready;
+                std.mem.copyBackwards(i32, expected[asked + 1 .. from + 1], expected[asked..from]);
+                expected[asked] = key;
+                asked += 1;
+                ready += @intFromBool(stood == null);
             },
             // Any not ready becomes so, or goes back to its column.
             else => |choice| if (handover.count > 0) {
@@ -1787,6 +1747,7 @@ test "handed light is made into frames in the order it became ready, whatever co
         }
         try std.testing.expectEqual(ready, handover.ready_count);
         for (expected[0..ready], 0..) |key, after| try std.testing.expectEqual(key, handover.entries[handover.nextReady(after).?].key.x);
+        try std.testing.expectEqual(null, handover.nextReady(ready));
     }
 }
 

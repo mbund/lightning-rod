@@ -6,7 +6,7 @@
 //! It sends at its turn, which follows the packets players sent, and again as the tick ends, while
 //! every column changed is still in memory: what that sends is what vanilla's next step 8 would. A
 //! section hidden from a player is not sent: its column is sent again once the player may see it.
-//! Edits to columns not in memory are told by block synchronization, from the store.
+//! An edit to a column not in memory has it sent again to all who hold it, by `streaming`.
 
 const std = @import("std");
 const chunks = @import("chunks");
@@ -16,10 +16,12 @@ const wire_1_21_5 = @import("wire_1_21_5");
 const world_blocks_module = @import("world_blocks");
 const Players = @import("players").players.Players;
 const Streaming = @import("streaming.zig").Streaming;
-const block_sync = @import("block_sync.zig");
+const game_data = @import("game_data");
+const section_hull = @import("occlusion").section_hull;
 const block_entity_data = @import("block_entity_data.zig");
 
 const assert = std.debug.assert;
+const View = world_blocks_module.world_blocks.View;
 const WorldBlocks = world_blocks_module.WorldBlocks;
 
 pub const BlockChanges = struct {
@@ -75,6 +77,7 @@ pub const BlockChanges = struct {
     /// The tick's end: what changed since, then the acknowledgements, as vanilla's step 15 sends them.
     pub fn finish(self: *BlockChanges) !void {
         try self.send();
+        try self.sendNear();
         for (self.deps.players.activeSlots()) |slot| {
             const wanted = &self.acknowledgments[slot];
             if (wanted.sequence < 0) continue;
@@ -144,8 +147,8 @@ pub const BlockChanges = struct {
                 // A block opened may show its neighbours, which clients hold as hull filler: their
                 // true states go too.
                 var mask: [64]u64 = @splat(0);
-                var others: [6]block_sync.Exposed = undefined;
-                block_sync.exposure(section, &.{.{ .index = chunks.localIndex(position), .state = change.new }}, &mask, &others);
+                var others: [6]Exposed = undefined;
+                exposure(section, &.{.{ .index = chunks.localIndex(position), .state = change.new }}, &mask, &others);
                 try self.addMask(section, &mask);
                 for (&others) |*other| if (other.used) try self.addMask(other.section, &other.mask);
             }
@@ -164,17 +167,10 @@ pub const BlockChanges = struct {
         const visibility = self.deps.streaming.snapshotVisibility();
         for (changed) |*entry_changed| {
             const section = entry_changed.section;
-            const mask = &entry_changed.mask;
-            var count: usize = 0;
-            var first: u12 = 0;
-            for (mask, 0..) |bits, index| {
-                if (count == 0 and bits != 0) first = @intCast(index * 64 + @ctz(bits));
-                count += @popCount(bits);
-            }
-            assert(count > 0);
-            // Only what is in memory is read here: the rest is told from the store.
+            // Only what is in memory is read here: the rest is told of from the store.
             const place = self.deps.world_blocks.place(section.world, section.x, section.y, section.z) orelse continue;
-            const view = self.deps.world_blocks.view(place);
+            // One on its way to a player is behind, and whoever it is hidden from is sent it once seen.
+            self.deps.streaming.sectionChanged(section, true);
             var target_count: usize = 0;
             for (self.deps.players.activeSlots()) |slot| {
                 const player = &self.deps.players.records[slot];
@@ -184,18 +180,90 @@ pub const BlockChanges = struct {
                 target_count += 1;
             }
             if (target_count == 0) continue;
-            const targets = self.targets[0..target_count];
-            const delivered = self.delivered[0..target_count];
-            self.blocks += count;
-            if (count == 1) {
-                const position: chunks.Position = .{ .x = section.x * 16 + @as(i32, first % 16), .y = section.y * 16 + @as(i32, first / 256), .z = section.z * 16 + @as(i32, first / 16 % 16) };
-                try self.deps.packets.fanout(writeBlock, targets, .{ position, view.get(first) }, 32, delivered);
-            } else {
-                self.sections += 1;
-                try self.deps.packets.fanout(writeSection, targets, .{ section, view, mask }, 16 + 4096 * 4, delivered);
-            }
-            try self.sendData(section, view, mask, targets);
+            try self.sendCells(section, self.deps.world_blocks.view(place), &entry_changed.mask, self.targets[0..target_count]);
         }
+    }
+
+    /// Blocks of a section as they are now, one as a block update, more as a section update.
+    fn sendCells(self: *BlockChanges, section: chunks.Section, view: View, mask: *const [64]u64, targets: []const sessions.Service.Target) !void {
+        var count: usize = 0;
+        var first: u12 = 0;
+        for (mask, 0..) |bits, index| {
+            if (count == 0 and bits != 0) first = @intCast(index * 64 + @ctz(bits));
+            count += @popCount(bits);
+        }
+        assert(count > 0);
+        const delivered = self.delivered[0..targets.len];
+        self.blocks += count;
+        if (count == 1) {
+            const position: chunks.Position = .{ .x = section.x * 16 + @as(i32, first % 16), .y = section.y * 16 + @as(i32, first / 256), .z = section.z * 16 + @as(i32, first / 16 % 16) };
+            try self.deps.packets.fanout(writeBlock, targets, .{ position, view.get(first) }, 32, delivered);
+        } else {
+            self.sections += 1;
+            try self.deps.packets.fanout(writeSection, targets, .{ section, view, mask }, 16 + 4096 * 4, delivered);
+        }
+        try self.sendData(section, view, mask, targets);
+    }
+
+    /// Clients hold hull filler in the terrain they are sent. A section within reach of a player
+    /// (`Streaming.reach`) gets the true states of its filled cells once, so its client predicts
+    /// mining and building against real blocks, until its column is sent anew.
+    fn sendNear(self: *BlockChanges) !void {
+        const streaming = self.deps.streaming;
+        for (self.deps.players.activeSlots()) |slot| {
+            const view = streaming.views[slot];
+            // Its client is still told where its columns are now.
+            if (!view.ready or !view.same(self.deps.players.records[slot])) continue;
+            const reach = view.reachSections();
+            var x = reach.min[0];
+            while (x <= reach.max[0]) : (x += 1) {
+                var z = reach.min[2];
+                while (z <= reach.max[2]) : (z += 1) {
+                    var y = reach.min[1];
+                    while (y <= reach.max[1]) : (y += 1) {
+                        const section: chunks.Section = .{ .world = view.world, .x = x, .y = y, .z = z };
+                        if (!streaming.takeTruth(slot, section)) continue;
+                        var mask: [64]u64 = undefined;
+                        if (!self.filledCells(section, &mask)) continue;
+                        const blocks = self.deps.world_blocks.view(self.deps.world_blocks.place(section.world, x, y, z).?);
+                        self.targets[0] = .{ .handle = view.handle.?, .protocol = view.protocol };
+                        try self.sendCells(section, blocks, &mask, self.targets[0..1]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cells of a section in memory that sent terrain holds filler in, judged as the bake does
+    /// by the section and its face neighbours as they are now, or all of them where a neighbour is
+    /// not in memory. Whether there are any. An edit since it was sent can only make this miss filler
+    /// that is hidden still, and exposure sends true states once it is not.
+    fn filledCells(self: *BlockChanges, section: chunks.Section, mask: *[64]u64) bool {
+        const loaded = self.deps.world_blocks;
+        const repair = &self.deps.streaming.repair;
+        const cells = loaded.view(loaded.place(section.world, section.x, section.y, section.z).?).blocks;
+        if (cells == .uniform) return false;
+        var planes: section_hull.Faces = @splat(@splat(0));
+        inline for (0..6) |side| {
+            const step: i32 = if (side % 2 == 0) -1 else 1;
+            var beside = section;
+            switch (side / 2) {
+                0 => beside.x += step,
+                1 => beside.y += step,
+                else => beside.z += step,
+            }
+            if (self.deps.streaming.inWorld(beside)) {
+                const place = loaded.place(beside.world, beside.x, beside.y, beside.z) orelse {
+                    mask.* = @splat(std.math.maxInt(u64));
+                    return true;
+                };
+                // The neighbour's cells that touch this section: its +x plane for the -x face.
+                planes[side] = repair.plane(loaded.view(place).blocks, side / 2, if (side % 2 == 0) section_hull.side - 1 else 0);
+            }
+        }
+        var states: [section_hull.volume]u16 = undefined;
+        for (&states, 0..) |*state, cell| state.* = cells.get(@intCast(cell));
+        return section_hull.changedCells(&states, &planes, repair.baking.table, mask) != 0;
     }
 
     /// After a section's update, what clients are sent of the block entities among the blocks sent,
@@ -272,6 +340,35 @@ pub const BlockChanges = struct {
         return (try packet.sequence(sequence)).finish();
     }
 };
+
+const Exposed = struct { section: chunks.Section, mask: [64]u64, used: bool };
+
+/// Adds the face neighbours of every edit that leaves a non-occluder: inside `section` to
+/// `mask`, across a face to the matching entry of `others`.
+fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64, others: *[6]Exposed) void {
+    for (others) |*other| other.used = false;
+    for (edits) |edit| {
+        if (game_data.physics.rendering(edit.state).occluder) continue;
+        const at = [3]i32{ edit.index % 16, edit.index / 256, edit.index / 16 % 16 };
+        inline for (0..6) |side| {
+            var next = at;
+            next[side / 2] += if (side % 2 == 0) -1 else 1;
+            const local: u12 = @intCast(@mod(next[1], 16) * 256 + @mod(next[2], 16) * 16 + @mod(next[0], 16));
+            const bit = @as(u64, 1) << @intCast(local % 64);
+            if (next[side / 2] >= 0 and next[side / 2] < 16) {
+                mask[local / 64] |= bit;
+            } else {
+                const other = &others[side];
+                if (!other.used) {
+                    other.* = .{ .section = section, .mask = @splat(0), .used = true };
+                    const offsets = [3]*i32{ &other.section.x, &other.section.y, &other.section.z };
+                    offsets[side / 2].* += if (side % 2 == 0) -1 else 1;
+                }
+                other.mask[local / 64] |= bit;
+            }
+        }
+    }
+}
 
 /// Sections changed and which of their blocks, as vanilla keeps them per chunk holder, in order by
 /// column and then height.

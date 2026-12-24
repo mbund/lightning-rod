@@ -44,13 +44,16 @@ pub const Configuration = struct {
     connections: usize = 32,
     page_bytes: usize = 384 * 1024,
     /// Where packets are written before they go into the log, every endpoint of a core sharing
-    /// one. Without it, an endpoint has its own: a tick lane of `tick_pages` pages and a
-    /// background lane of a batch of them.
+    /// one. Without it, an endpoint has its own: one lane, for the thread that ticks.
     staging: ?*staging_module.Staging = null,
     tick_pages: usize = 8,
     /// Memory the output log draws on, its own unless worlds share one: what one tick may add, and
     /// a largest packet for each connection to be behind by, as `output_log.memoryBytes` derives.
     output_memory: ?*output_log.Memory = null,
+    /// The pages of the process, which frames are lent from, `output_log.frameBytes` guaranteed.
+    /// Whoever gives them reserves frames and lets go of them on the tick's thread alone, as only
+    /// one thread takes those pages. Without them frames have as much memory as the log.
+    frame_pages: ?*output_log.Pages.Pool = null,
     max_input_bytes: usize = 512 * 1024 - 3,
     input_work: system.work.Limits = Service.default_input_work,
     protocols: []const engine.Protocol,
@@ -117,14 +120,11 @@ pub const Service = struct {
     /// What is left of the parcel whoever takes packets by hand stands in, and whom a packet of it is for.
     taking: ?struct { records: parcel.Records, audience: []const u64 } = null,
     take_audience: []u64,
-    /// Whom the parcel being made is for, a bit each, and the slots of one record. Under `publication`.
+    /// Whom the parcel being published is for, a bit each. Under `publication`.
     parcel_for: []u64,
-    parcel_slots: []u16,
-    /// Slots whose player went to another world or life this tick: what was prepared for them
-    /// before is not sent, and nothing more until the tick ends. Held under `publication`.
-    forgotten: []bool,
     log_arena: std.heap.ArenaAllocator,
     owned_memory: ?*output_log.Memory,
+    frame_memory: *output_log.Memory,
 
     /// Recipients as the log keeps them, gathered before they are appended.
     log_recipients: []output_log.Handle,
@@ -158,15 +158,8 @@ pub const Service = struct {
     published_early: bool = false,
     /// The tick under way takes its events from a record, not from the connections.
     replayed: bool = false,
-    /// A tick's packets are published and the next has not begun, held under `publication`: what
-    /// the background publishes now is made from the tick that ended, so it goes straight out
-    /// after it, as a tick's end would splice it, instead of waiting for the next tick to end.
-    between_ticks: bool = false,
     published_since_flush: std.atomic.Value(usize) = .init(0),
     publication: std.Io.Mutex = .init,
-    /// Which tick's state background work is made from: it rises as each tick ends.
-    epoch: std.atomic.Value(u64) = .init(0),
-    background_retry: std.atomic.Value(bool) = .init(false),
     /// Columns no packet could hold.
     oversized: std.atomic.Value(u64) = .init(0),
 
@@ -234,10 +227,7 @@ pub const Service = struct {
         const owned_staging: ?*staging_module.Staging = if (config.staging == null) owned: {
             const made = try allocator.create(staging_module.Staging);
             errdefer allocator.destroy(made);
-            made.* = try .init(allocator, .{ .lanes = &.{
-                .{ .bytes = config.tick_pages * config.page_bytes + packet_bytes_max, .role = .tick },
-                .{ .bytes = batch_max * config.page_bytes + packet_bytes_max, .role = .background },
-            } });
+            made.* = try .init(allocator, .{ .lanes = 1, .bytes = config.tick_pages * config.page_bytes + packet_bytes_max });
             break :owned made;
         } else null;
         errdefer if (owned_staging) |made| {
@@ -279,16 +269,17 @@ pub const Service = struct {
             memory.* = try .init(log_arena.allocator(), output_log.memoryBytes(config.connections, packet_bytes_max, parcelBytes(config.connections, config.page_bytes), 1));
             break :owned memory;
         } else null;
-        var log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, packet_bytes_max);
-        log.parcel_reserve = parcel.Blocks.pagesFor(parcelBytes(config.connections, config.page_bytes));
+        const largest = parcelBytes(config.connections, config.page_bytes);
+        const frame_memory = try log_arena.allocator().create(output_log.Memory);
+        frame_memory.* = .{ .pool = undefined };
+        try frame_memory.pool.begin(log_arena.allocator(), .{ .name = "frames", .fixed = null, .shared = config.frame_pages, .guaranteed = output_log.frameBytes(config.connections, largest), .alone = output_log.memoryBytes(config.connections, packet_bytes_max, largest, 1) });
+        errdefer frame_memory.pool.leave();
+        var log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, frame_memory, packet_bytes_max);
+        log.parcel_reserve = parcel.Blocks.pagesFor(largest);
         // Until a worker reads it.
         log.hand = 0;
         const take_audience = try log_arena.allocator().alloc(u64, output_log.audienceWords(config.connections));
         const parcel_for = try log_arena.allocator().alloc(u64, take_audience.len);
-        @memset(parcel_for, 0);
-        const parcel_slots = try log_arena.allocator().alloc(u16, config.connections);
-        const forgotten = try log_arena.allocator().alloc(bool, config.connections);
-        @memset(forgotten, false);
         // Whoever takes packets in a test may have counted what is allocated.
         const take_scratch: []u8 = if (@import("builtin").is_test) try log_arena.allocator().alloc(u8, packet_bytes_max) else &.{};
         const disconnects = try allocator.alloc(std.atomic.Value(u32), config.connections);
@@ -342,10 +333,9 @@ pub const Service = struct {
             .shares = .{ .slots = config.connections },
             .take_audience = take_audience,
             .parcel_for = parcel_for,
-            .parcel_slots = parcel_slots,
-            .forgotten = forgotten,
             .log_arena = log_arena,
             .owned_memory = owned_memory,
+            .frame_memory = frame_memory,
             .log_recipients = log_recipients,
             .cut_off = cut_off,
             .profiles = profiles,
@@ -403,6 +393,7 @@ pub const Service = struct {
         self.allocator.free(self.credit);
         self.allocator.free(self.log_recipients);
         self.allocator.free(self.cut_off);
+        self.frame_memory.pool.leave();
         self.log_arena.deinit();
         self.allocator.free(self.disconnects);
         self.allocator.free(self.events);
@@ -416,9 +407,7 @@ pub const Service = struct {
         self.allocator.destroy(self);
     }
 
-    pub const SendError = error{ InvalidPacketSize, Closed, OutputExhausted };
-    /// Work in the background is for the tick it began in: past it, what it made goes nowhere.
-    pub const BackgroundError = SendError || error{Stale};
+    pub const SendError = error{ InvalidPacketSize, Closed };
 
     /// The most one parcel takes: a batch of columns or packets of a page each, with one packet past
     /// that, for everyone, and for each connection the start and end of its batch.
@@ -429,7 +418,7 @@ pub const Service = struct {
     pub fn memoryBytes(self: *const Service) usize {
         return @sizeOf(Service) + (if (self.owned_staging) |made| made.memoryBytes() else 0) +
             (self.events.len + self.batch.len) * @sizeOf(Event) + self.pending_inputs.len * @sizeOf(PendingInput) +
-            self.group_recipients.len * @sizeOf(network.Handle) + (if (self.owned_memory) |memory| memory.pool.memory.len else 0) +
+            self.group_recipients.len * @sizeOf(network.Handle) + (if (self.owned_memory) |memory| memory.pool.memory.len else 0) + (if (self.frame_memory.pool.source == null) self.frame_memory.pool.memory.len else 0) +
             self.credit.len * @sizeOf(std.atomic.Value(u64)) + (self.disconnects.len + self.releases.len + self.departed.len) * @sizeOf(std.atomic.Value(u32)) +
             (self.routes.len + self.heard.len) * @sizeOf(?network.Handle) + self.occupied.len * @sizeOf(std.atomic.Value(bool)) + self.moves.len * @sizeOf(Move) + (self.committed_moves.len + self.activity.len) * @sizeOf(std.atomic.Value(usize)) +
             self.profiles.len * @sizeOf(PlayerProfile);
@@ -510,28 +499,17 @@ pub const Service = struct {
 
     pub const Packet = struct {
         owner: *Service,
-        /// What it took of its lane, given back as it goes.
-        taken: []u8,
-        role: staging_module.Staging.Role,
+        /// What it took of its thread's lane, given back as it goes.
         bytes: []u8,
-        epoch: ?u64 = null,
-
-        pub fn limit(self: *Packet, maximum: usize) void {
-            assert(self.taken.len != 0);
-            assert(maximum > 0 and maximum <= self.bytes.len);
-            self.bytes = self.bytes[0..maximum];
-        }
 
         pub fn cancel(self: *Packet) void {
-            if (self.taken.len != 0) self.owner.staging.give(self.role, self.taken);
-            self.taken = &.{};
+            if (self.bytes.len != 0) self.owner.staging.give(self.bytes);
             self.bytes = &.{};
         }
 
         /// Consumes the packet on success AND failure. Recipients must be unique.
-        pub fn publish(self: *Packet, length: usize, recipients: []const network.Handle) BackgroundError!void {
+        pub fn publish(self: *Packet, length: usize, recipients: []const network.Handle) SendError!void {
             defer self.cancel();
-            assert(self.taken.len != 0 and self.bytes.ptr == self.taken.ptr);
             assert(length > 0);
             assert(length <= self.bytes.len);
             assert(recipients.len > 0);
@@ -539,11 +517,8 @@ pub const Service = struct {
 
             self.owner.publication.lockUncancelable(self.owner.io);
             defer self.owner.publication.unlock(self.owner.io);
-            if (self.owner.isStale(self)) return error.Stale;
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
-            if (self.role == .tick) return self.owner.append(recipients, .{}, self.bytes[0..length]);
-            var writer = self.owner.takeParcel(.{ .packets = 1, .recipients = self.owner.config.connections, .bytes = length }) orelse return error.Stale;
-            if (self.owner.addPacket(&writer, self.bytes[0..length], recipients) != 0) self.owner.sendParcel(&writer, &.{}) else self.owner.log.blocks.letGo(writer.block);
+            return self.owner.append(recipients, .{}, self.bytes[0..length]);
         }
 
         /// Consumes the packet. Compacts recipients to exactly those admitted.
@@ -569,21 +544,7 @@ pub const Service = struct {
         if (self.stopping.load(.acquire)) return error.Closed;
         if (length == 0 or length > packet_bytes_max) return error.InvalidPacketSize;
 
-        return self.stage(.tick, length);
-    }
-
-    pub fn reserveMany(self: *Service, length: usize, packets: []Packet) SendError!usize {
-        assert(packets.len <= batch_max);
-        if (self.stopping.load(.acquire)) return error.Closed;
-        if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
-        for (packets) |*packet| packet.* = self.stage(.tick, length);
-        return packets.len;
-    }
-
-    /// `length` bytes of the calling thread's lane: a tick's sends, or work in the background.
-    fn stage(self: *Service, role: staging_module.Staging.Role, length: usize) Packet {
-        const bytes = self.staging.take(role, length);
-        return .{ .owner = self, .taken = bytes, .role = role, .bytes = bytes };
+        return .{ .owner = self, .bytes = self.staging.take(length) };
     }
 
     /// Whether shutdown began, after which every reservation fails as closed.
@@ -591,21 +552,6 @@ pub const Service = struct {
         return self.stopping.load(.acquire);
     }
 
-    pub fn reserveBatch(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
-        assert(lengths.len == packets.len and packets.len <= batch_max);
-        if (self.stopping.load(.acquire)) return error.Closed;
-        var large: usize = 0;
-        for (lengths) |length| {
-            if (length == 0 or length > packet_bytes_max) return error.InvalidPacketSize;
-            large += @intFromBool(length > self.config.page_bytes);
-        }
-        // A background lane holds a batch of a page each and one larger.
-        assert(large <= 1);
-        for (lengths, packets) |length, *packet| packet.* = self.stage(.background, length);
-        return packets.len;
-    }
-
-    pub const Publication = struct { packet: *Packet, length: usize, recipients: []network.Handle };
     pub const GroupPacket = struct { packet: *Packet, length: usize };
 
     pub const GroupPublication = struct {
@@ -624,7 +570,6 @@ pub const Service = struct {
             const packets = group.packets;
             assert(packets.len > 0 and packets.len <= batch_max);
             assert(group.targets.len <= self.config.connections and group.targets.len == group.delivered.len);
-            if (self.isStale(packets[0].packet)) continue;
             var count: usize = 0;
             for (group.targets, group.delivered) |target, *result| {
                 if (target.protocol != group.protocol) continue;
@@ -636,18 +581,10 @@ pub const Service = struct {
             if (count == 0) continue;
             for (packets) |entry| {
                 assert(entry.packet.owner == self and entry.length > 0 and entry.length <= entry.packet.bytes.len);
-                self.append(self.group_recipients[0..count], .{ .protocol = group.protocol }, entry.packet.bytes[0..entry.length]) catch |err| {
-                    self.exhausted(err);
-                    break;
-                };
+                // Closed, as the server stops.
+                self.append(self.group_recipients[0..count], .{ .protocol = group.protocol }, entry.packet.bytes[0..entry.length]) catch break;
             }
         }
-    }
-
-    /// Whether background work is past the tick it was made for.
-    fn isStale(self: *const Service, packet: *const Packet) bool {
-        const epoch = packet.epoch orelse return false;
-        return self.epoch.load(.acquire) != epoch;
     }
 
     /// Whether a connection is there to be sent anything.
@@ -663,39 +600,18 @@ pub const Service = struct {
         const kept = self.log_recipients[0..recipients.len];
         for (recipients, kept) |handle, *entry| entry.* = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
         if (kept.len == 0) return;
-        self.log.append(kept, meta, bytes) catch {
-            // The tick added more than the memory holds while others are behind. Whoever it was for
-            // goes, named, rather than playing on without it.
-            for (recipients) |handle| {
-                std.log.warn("event=session_output_exhausted connection={d}:{d} bytes={d}", .{ handle.index, handle.generation, self.log.memory.pool.pageCount() * output_log.Pages.page_bytes });
-                self.disconnect(handle);
-            }
-            return;
-        };
+        self.log.append(kept, meta, bytes) catch return self.goWithout(recipients);
         _ = self.published_since_flush.fetchAdd(1, .release);
     }
 
-    /// The tick. A player went to another world or life: what the background prepared for their
-    /// slot before is not sent, and what it prepares until the tick ends is not either.
-    pub fn forgetBackground(self: *Service, index: usize) void {
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        self.forgotten[index] = true;
-        self.log.forget(@intCast(index));
-    }
-
-    /// The tick's end: what the background prepared follows what the tick sent.
-    fn splice(self: *Service) void {
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        if (self.log.enterParcels()) _ = self.published_since_flush.fetchAdd(1, .release);
-        @memset(self.forgotten, false);
-        _ = self.epoch.fetchAdd(1, .release);
-    }
-
-    /// One tick sent more than there is memory for, with everyone behind cut off already.
-    fn exhausted(self: *Service, err: SendError) void {
-        if (err == error.OutputExhausted) std.log.err("event=output_exhausted bytes={d}", .{self.log.memory.pool.pageCount() * output_log.Pages.page_bytes});
+    /// The tick added more than the memory holds while others are behind. Whoever it was for goes,
+    /// named, rather than playing on without it.
+    fn goWithout(self: *Service, recipients: []const network.Handle) void {
+        for (recipients) |handle| {
+            if (!self.reaches(handle)) continue;
+            std.log.warn("event=session_output_exhausted connection={d}:{d} bytes={d}", .{ handle.index, handle.generation, self.log.memory.pool.pageCount() * output_log.Pages.page_bytes });
+            self.disconnect(handle);
+        }
     }
 
     /// The network thread. A connection is sent what is appended from now on.
@@ -731,59 +647,14 @@ pub const Service = struct {
         }
     }
 
-    pub fn publishManyReady(self: *Service, publications: []const Publication, accepted: []usize) void {
-        assert(publications.len <= batch_max);
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        self.publishLocked(publications, accepted);
-    }
-
-    /// Room for a parcel of so many chunks, packets and bytes, holding `publication`. None while it
-    /// is full: whoever asked tries again once the tick under way ends.
-    fn takeParcel(self: *Service, content: parcel.Writer.Content) ?parcel.Writer {
-        const block = self.log.takeBlock(parcel.Writer.bytesFor(content, self.config.connections, self.shares.count)) orelse {
-            self.background_retry.store(true, .release);
-            return null;
-        };
-        return .{ .blocks = &self.log.blocks, .block = block, .shares = self.shares };
-    }
-
-    /// A packet in a parcel, for whoever is not forgotten, and how many those are.
-    fn addPacket(self: *Service, writer: *parcel.Writer, bytes: []const u8, recipients: []const network.Handle) usize {
-        const slots = self.parcel_slots[0..recipients.len];
-        var count: usize = 0;
-        for (recipients) |handle| {
-            if (self.forgotten[handle.index]) continue;
-            slots[count] = @intCast(handle.index);
-            count += 1;
-            self.parcel_for[handle.index / 64] |= @as(u64, 1) << @intCast(handle.index % 64);
-        }
-        if (count != 0) writer.packet(bytes, slots[0..count]);
-        return count;
-    }
-
-    /// A parcel done, for everyone a record of it is for, holding `publication`. It goes out now when
-    /// no tick is between it and the tick it was made from, else as the tick under way ends.
-    fn sendParcel(self: *Service, writer: *parcel.Writer, names: []const *parcel.Block) void {
-        self.log.addParcel(writer, names, self.parcel_for);
-        self.log.blocks.letGo(writer.block);
-        @memset(self.parcel_for, 0);
-        self.sendParcels();
-    }
-
-    fn sendParcels(self: *Service) void {
-        if (!self.between_ticks or !self.log.enterParcels()) return;
-        _ = self.published_since_flush.fetchAdd(1, .release);
-        self.flushLocked();
-    }
-
-    /// Any thread that chooses chunks. Room for a parcel, or none, as `takeParcel`, filled with
-    /// nothing held. Then it is published, or given back.
+    /// The tick. Room for a parcel of so many chunks, packets and bytes, filled with nothing held,
+    /// then published or given back. None when the tick sent the room kept for one already.
     pub fn reserveParcel(self: *Service, content: parcel.Writer.Content) ?parcel.Writer {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         if (self.stopping.load(.acquire)) return null;
-        return self.takeParcel(content);
+        const block = self.log.takeBlock(parcel.Writer.bytesFor(content, self.config.connections, self.shares.count)) orelse return null;
+        return .{ .blocks = &self.log.blocks, .block = block, .shares = self.shares };
     }
 
     /// The most bytes a parcel, or frames taken at once, may ask for.
@@ -791,102 +662,54 @@ pub const Service = struct {
         return self.log.parcel_reserve * output_log.Pages.page_bytes;
     }
 
-    /// Room for frames, which parcels of this tick or later ones name until it is let go of.
+    /// Room for frames, which parcels of this tick or later ones name until it is let go of. None
+    /// when the pages they are lent from have no more: nobody is cut off for them.
     pub fn reserveFrames(self: *Service, bytes: usize) ?*parcel.Block {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         if (self.stopping.load(.acquire)) return null;
-        return self.log.takeBlock(bytes) orelse {
-            self.background_retry.store(true, .release);
-            return null;
-        };
+        return self.log.takeFrames(bytes);
     }
 
+    /// Frames held on to have nothing more put in: what they did not fill goes back.
+    pub fn trimFrames(self: *Service, block: *parcel.Block) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.log.frames.trim(block);
+    }
+
+    /// A parcel given back, with nothing sent of it.
+    pub fn cancelParcel(self: *Service, writer: *parcel.Writer) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.log.blocks.letGo(writer.block);
+    }
+
+    /// Whoever reserved frames names them no more: they go once every parcel that does was sent.
     pub fn letGoOf(self: *Service, blocks: []const *parcel.Block) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        for (blocks) |block| self.log.blocks.letGo(block);
+        for (blocks) |block| self.log.frames.letGo(block);
     }
 
-    /// Sends a parcel, naming the blocks its chunks lie in, to whom its records are for. `made_for`
-    /// is the tick a thread beside the tick's made it from: past it the parcel goes nowhere, and
-    /// nothing of it was sent. The tick's own has none.
-    pub fn publishParcel(self: *Service, writer: *parcel.Writer, names: []const *parcel.Block, recipients: []const network.Handle, made_for: ?u64) bool {
+    /// Sends a parcel, naming the blocks its chunks lie in, to whom its records are for, after what
+    /// the tick sent so far. With no memory for it whom it is for goes, as for a packet.
+    pub fn publishParcel(self: *Service, writer: *parcel.Writer, names: []const *parcel.Block, recipients: []const network.Handle) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        const stale = if (made_for) |epoch| self.epoch.load(.acquire) != epoch else false;
-        var count: usize = 0;
-        if (!stale) for (recipients) |handle| {
-            if (self.forgotten[handle.index] or !self.reaches(handle)) continue;
-            self.parcel_for[handle.index / 64] |= @as(u64, 1) << @intCast(handle.index % 64);
-            count += 1;
-        };
-        if (count != 0) self.sendParcel(writer, names) else self.log.blocks.letGo(writer.block);
-        return !stale;
-    }
-
-    /// Packets made beside the tick, in one parcel. All go or, with no room, none.
-    fn publishBackground(self: *Service, publications: []const Publication, accepted: []usize) void {
-        var total: usize = 0;
-        var recipients_total: usize = 0;
-        for (publications) |publication| {
-            total += publication.length;
-            recipients_total += publication.recipients.len;
-        }
-        var writer = self.takeParcel(.{ .packets = publications.len, .recipients = recipients_total, .bytes = total }) orelse return;
-        var anyone = false;
-        for (publications, accepted) |publication, *admitted| {
-            assert(publication.packet.role == .background);
-            if (self.isStale(publication.packet)) continue;
-            const recipients = self.keepReached(publication.recipients);
-            if (recipients == 0) continue;
-            anyone = self.addPacket(&writer, publication.packet.bytes[0..publication.length], publication.recipients[0..recipients]) != 0 or anyone;
-            admitted.* = recipients;
-        }
-        if (anyone) self.sendParcel(&writer, &.{}) else self.log.blocks.letGo(writer.block);
-    }
-
-    /// Compacts recipients to those there, and how many they are.
-    fn keepReached(self: *const Service, recipients: []network.Handle) usize {
+        @memset(self.parcel_for, 0);
         var count: usize = 0;
         for (recipients) |handle| {
             if (!self.reaches(handle)) continue;
-            recipients[count] = handle;
+            self.parcel_for[handle.index / 64] |= @as(u64, 1) << @intCast(handle.index % 64);
             count += 1;
         }
-        return count;
-    }
-
-    fn publishLocked(self: *Service, publications: []const Publication, accepted: []usize) void {
-        assert(publications.len == accepted.len);
-        @memset(accepted, 0);
-        defer for (publications) |publication| publication.packet.cancel();
-        if (publications.len != 0 and publications[0].packet.role == .background) return self.publishBackground(publications, accepted);
-        for (publications, accepted) |publication, *admitted| {
-            const packet = publication.packet;
-            assert(packet.owner == self and publication.length > 0 and publication.length <= packet.bytes.len);
-            if (self.isStale(packet)) continue;
-            const recipients = self.keepReached(publication.recipients);
-            if (recipients == 0) continue;
-            self.append(publication.recipients[0..recipients], .{}, packet.bytes[0..publication.length]) catch |err| {
-                self.exhausted(err);
-                continue;
-            };
-            admitted.* = recipients;
+        if (count != 0) {
+            if (self.log.appendParcel(writer, names, self.parcel_for)) |_| {
+                _ = self.published_since_flush.fetchAdd(1, .release);
+            } else |_| self.goWithout(recipients);
         }
-    }
-
-    pub fn backgroundEpoch(self: *const Service) u64 {
-        return self.epoch.load(.acquire);
-    }
-
-    pub fn reserveBackground(self: *Service, length: usize, epoch: u64) BackgroundError!Packet {
-        if (self.epoch.load(.acquire) != epoch) return error.Stale;
-        if (self.stopping.load(.acquire)) return error.Closed;
-        if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
-        var packet = self.stage(.background, length);
-        packet.epoch = epoch;
-        return packet;
+        self.log.blocks.letGo(writer.block);
     }
 
     /// A group of packets a tick sends, written together.
@@ -894,7 +717,7 @@ pub const Service = struct {
         assert(lengths.len == packets.len and packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
         for (lengths) |length| if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
-        for (lengths, packets) |length, *packet| packet.* = self.stage(.tick, length);
+        for (lengths, packets) |length, *packet| packet.* = .{ .owner = self, .bytes = self.staging.take(length) };
         return packets.len;
     }
 
@@ -1095,24 +918,12 @@ pub const Service = struct {
         for (self.output_notifications) |event| if (event) |target| target.set(io);
     }
 
-    /// Background work made from a tick that has ended since is done again, from the next. Work
-    /// made for the state of the tick ending now is done again once it has ended.
-    pub fn retryBackground(self: *Service, epoch: u64) void {
-        const current = self.epoch.load(.acquire);
-        if (epoch == current) return;
-        if (epoch < current) return self.notifyOutput(self.io);
-        // The exchange orders this against the splice's.
-        _ = self.background_retry.swap(true, .acq_rel);
-        if (self.epoch.load(.acquire) >= epoch and self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
-    }
-
     /// The tick's, after it ends: what it sent may be read.
     pub fn flush(self: *Service) void {
         if (self.tick_active) return;
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         self.flushLocked();
-        self.between_ticks = true;
         // With no worker whoever takes the packets lets go of them.
         if (self.owner == null) return;
         // What everyone was given goes, and whoever is too far behind for the next tick's room.
@@ -1219,7 +1030,7 @@ pub const Service = struct {
                         .packet => |span| return .{ .bytes = self.log.blocks.whole(span, self.take_scratch), .recipients = recipients, .meta = .{} },
                         .chunk => |chunk| {
                             const stitcher = self.stitchers[0].?;
-                            const stitched = stitcher.calls.stitch(stitcher.context, &self.log.blocks, chunk, self.take_scratch) catch |err| {
+                            const stitched = stitcher.calls.stitch(stitcher.context, &self.log.blocks, &self.log.frames, chunk, self.take_scratch) catch |err| {
                                 self.refuseChunk(chunk, record.recipients, taking.audience, err);
                                 continue;
                             };
@@ -1229,8 +1040,6 @@ pub const Service = struct {
                 }
                 self.taking = null;
             }
-            // Taken between ticks, what was chosen beside the tick is sent as if one had ended.
-            if (!self.tick_active) _ = self.log.enterParcels();
             self.log.publish();
             self.log.hand = self.taken;
             const entry = self.log.next(&self.taken) orelse {
@@ -1291,11 +1100,6 @@ pub const Service = struct {
     pub fn beginTick(self: *Service) void {
         assert(!self.tick_active and self.staged_move == null);
         self.tick_active = true;
-        {
-            self.publication.lockUncancelable(self.io);
-            defer self.publication.unlock(self.io);
-            self.between_ticks = false;
-        }
         var count = self.takeJoined();
 
         var events: usize = 0;
@@ -1554,11 +1358,6 @@ pub const Service = struct {
         assert(!self.tick_active and self.staged_move == null);
         self.tick_active = true;
         self.replayed = true;
-        {
-            self.publication.lockUncancelable(self.io);
-            defer self.publication.unlock(self.io);
-            self.between_ticks = false;
-        }
         var reader: std.Io.Reader = .fixed(inputs.session[0..inputs.session_len]);
         const taken = try reader.takeInt(u64, .little);
         self.replayed_asks = @ptrCast(try reader.take(16 * @as(usize, try reader.takeInt(u32, .little))));
@@ -1758,8 +1557,6 @@ pub const Service = struct {
                 notify = true;
             }
         }
-        self.splice();
-        if (self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
         if (notify) self.transport.notify(self.io);
         self.instruments.input_pending.set(self.pending_input_count);
     }

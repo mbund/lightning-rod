@@ -40,7 +40,6 @@ const CommandDispatch = commands.dispatch.CommandDispatch;
 const ChatCommands = commands.chat_commands.ChatCommands;
 const Lighting = @import("terrain").lighting.Lighting;
 const Streaming = @import("terrain").streaming.Streaming;
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 pub const TerrainTickEnd = @import("terrain").terrain.TickEnd;
 pub const BlockChanges = @import("terrain").block_changes.BlockChanges;
 const RecordWorkspaces = records.Workspaces;
@@ -329,7 +328,6 @@ const defaults = lightning_rod.plugin.compose(.{
     // After damage, deaths and the item in use, as aiStep and FoodData.tick close ServerPlayer.doTick
     // before its health packet.
     lightning_rod.plugin.configured(Hunger, .{}),
-    lightning_rod.plugin.configured(BlockSynchronization, BlockSynchronization.Configuration{}),
     // What players' packets changed goes out in their tick, as vanilla's step 8 sends it.
     lightning_rod.plugin.configured(BlockChanges, .{}),
     lightning_rod.plugin.configured(ItemUse, .{}),
@@ -375,7 +373,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(EntitySyncPass, .{}),
     // Last, so what the tick changed is in the store as it ends.
     lightning_rod.plugin.configured(BlockWrites, .{}),
-    // The terrain thread is handed what the tick made once it is all written.
+    // What players are sent of it, and what terrain is asked for next, once it is all written.
     lightning_rod.plugin.configured(TerrainTickEnd, .{}),
     lightning_rod.plugin.configured(MarkersEnd, .{}),
 });

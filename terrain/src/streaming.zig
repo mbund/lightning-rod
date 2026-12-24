@@ -1,60 +1,70 @@
-const geometry_bounds = @import("occlusion").bounds;
-const section_visibility_world = @import("occlusion").section_visibility_world;
-const streaming_debug = @import("streaming_debug.zig");
-const chunk_horizon = @import("occlusion").chunk_horizon;
-const SpatialIndex = @import("players").player_spatial.Grid(64);
-const metrics = @import("metrics");
-const bit_sets = @import("lightning_rod").system.bit_sets;
-const std = @import("std");
-const section_views = @import("lighting").section_views;
-const Light = @import("lighting").patch.Light;
-/// Columns a side of the storage tiles views are prepared by.
-const warm_tile = section_views.tile;
-const wire_1_21_5 = @import("wire_1_21_5");
-const lightning_rod = @import("lightning_rod");
-const Floods = floods.Floods;
-const floods = @import("floods.zig");
-const chunks = @import("chunks");
-const chunk_encoding = @import("chunk_encoding.zig");
-const stitching = @import("stitching.zig");
-const delivery_cache = @import("delivery_cache.zig");
-const game_data = @import("game_data");
-const sessions = @import("sessions");
-const packets = @import("minecraft_packets");
-const worlds = @import("worlds");
-const players = @import("players").players;
-const storage = @import("storage");
-const persistent_records = @import("records");
+//! Sends players their columns, on the tick. As a tick ends, whoever moved is followed, what they left
+//! is unloaded, light that changed goes to those who hold it, and what is wanted next is asked for of
+//! `preparing`. At its place in the next tick, what landed goes out in one parcel. `choosing` knows
+//! who holds what, and the network makes the packets.
 
-const lighting = @import("lighting.zig");
+const std = @import("std");
+const chunks = @import("chunks");
+const game_data = @import("game_data");
+const lightning_rod = @import("lightning_rod");
+const metrics = @import("metrics");
+const packets = @import("minecraft_packets");
+const sessions = @import("sessions");
+const wire_1_21_5 = @import("wire_1_21_5");
+const worlds = @import("worlds");
+const geometry_bounds = @import("occlusion").bounds;
+const chunk_horizon = @import("occlusion").chunk_horizon;
+const section_hull = @import("occlusion").section_hull;
+const players = @import("players").players;
 const BlockProperties = @import("block_properties").BlockProperties;
+const Light = @import("lighting").patch.Light;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
+const chunk_encoding = @import("chunk_encoding.zig");
+const delivery_cache = @import("delivery_cache.zig");
+const lighting = @import("lighting.zig");
 const memory_light = @import("memory_light.zig");
+const stitching = @import("stitching.zig");
+const streaming_debug = @import("streaming_debug.zig");
+const repairing = @import("repair.zig");
+const choosing_module = @import("choosing.zig");
+const preparing_module = @import("preparing.zig");
+
 const assert = std.debug.assert;
+const bit_sets = lightning_rod.system.bit_sets;
+const parcel = sessions.parcel;
+const Ask = preparing_module.Ask;
+const Changed = repairing.Changed;
+const Choice = choosing_module.Choice;
+const Choosing = choosing_module.Choosing;
+const Column = @import("domains").area.Column;
+const Eye = @import("floods.zig").Eye;
+const IndexSet = lightning_rod.system.IndexSet;
+const Place = choosing_module.Place;
+const Preparing = preparing_module.Preparing;
+const Repair = repairing.Repair;
+const Reserved = lightning_rod.system.Reserved;
 
 pub const Streaming = struct {
     pub const id = "minecraft:chunk_streaming";
 
     pub const Configuration = struct {
-        /// Shared workspaces require sequential polling on one worker.
         /// Sections read at once to learn occlusion geometry, generation it waits for included.
-        chunk_sections: usize = section_visibility_world.World.batch_max,
-        delivery_workspace: ?*delivery_cache.Workspace = null,
+        chunk_sections: usize = (Preparing.Configuration{}).chunk_sections,
+        /// Columns sent past what a player sees.
         prefetch: u2 = 0,
         occlusion: bool = true,
-        /// Bound column variants per submission. Complete tiles rotate between observers.
-        work: lightning_rod.system.work.Limits = .{ .guaranteed = .{ .operations = 1 }, .burst = .{ .operations = batch_max - 1 } },
         /// Shown where a chunk source stores no biomes. Plains, as vanilla generates by default.
         fallback_biome: i32 = game_data.registry.biomeId("minecraft:plains").?,
         /// How many columns a player is sent a tick: as many as its client asks for, up to vanilla's
         /// 64, or every column ready. Either way no more go while the batches of ten ticks wait for
         /// the client's acknowledgement, so a client that stops answering stops being sent.
         column_rate: ColumnRate = .client,
-        /// Memory the sections changed between two terrain passes are kept in, two sets of them,
-        /// an owner's budget: with none left, every view is looked at again, as if all had changed.
-        geometry_memory: usize = 4 * 1024 * 1024,
+        /// Memory the sections changed between two passes are kept in, two sets of them, an owner's
+        /// budget: with none left, every view is looked at again, as if all had changed.
+        geometry_memory: usize = (Preparing.Configuration{}).geometry_memory,
     };
 
-    pub const ColumnRate = enum { client, unlimited };
+    pub const ColumnRate = choosing_module.Rate;
 
     pub const Dependencies = struct {
         metrics: *metrics.Registry,
@@ -65,19 +75,12 @@ pub const Streaming = struct {
         worlds: *worlds.Worlds,
         lighting: *lighting.Lighting,
         blocks: *BlockProperties,
-        /// Whether a player's terrain is ready to place it comes from the delivery thread: each tick
+        /// Whether a player's terrain is ready to place it comes from the network's side: each tick
         /// records whom it placed.
         inputs: *lightning_rod.Inputs,
+        /// The blocks in memory. Without them every edit has whoever holds its column sent it again.
+        world_blocks: ?*WorldBlocks = null,
     };
-
-    const batch_max = lighting.Lighting.delivery_batch_max;
-    /// The most a chunk batch's start or end takes: its id and a count, each a varint.
-    const batch_end_bytes = 10;
-    /// A light update before its light: its packet id and the column's x and z, each a varint.
-    const light_update_header = 15;
-
-    const GeometryChange = floods.Change;
-    const Producing = floods.Producing;
 
     pub const Position = chunk_horizon.Position;
     pub const Horizon = chunk_horizon;
@@ -90,6 +93,12 @@ pub const Streaming = struct {
     pub const reach_sections_max = (2 * reach + 15) / 16 + 1;
     pub const Reach = struct { min: [3]i32, max: [3]i32 };
 
+    /// The most a chunk batch's start or end takes: its id and a count, each a varint.
+    const batch_end_bytes = 10;
+    /// A light update before its light: its packet id and the column's x and z, each a varint.
+    const light_update_header = 15;
+
+    /// A player as a tick ended.
     pub const View = struct {
         handle: ?sessions.Handle,
         world: u32,
@@ -104,11 +113,9 @@ pub const Streaming = struct {
         eye_max: i32 = 0,
         occlusion: bool = true,
         frontier_debug: bool = false,
-        /// The chunks around its center the player is sent, as its client asked; the server's own
+        /// The chunks around its center the player is sent, as its client asked. The server's own
         /// limit applies on top. Unlimited for views made without a player.
         view_distance: i32 = std.math.maxInt(i32),
-        batches_received: u32 = 0,
-        chunks_per_tick: f32 = 9,
 
         pub fn eyePoint(self: View) [3]i32 {
             return .{ self.eye_min[0], self.eye_max, self.eye_min[2] };
@@ -122,9 +129,8 @@ pub const Streaming = struct {
         /// The sections holding blocks within `reach` of the player's eye block, as the lowest
         /// and highest section on each axis.
         pub fn reachSections(self: View) Reach {
-            const eye = [3]i32{ self.eye_min[0], self.eye_max, self.eye_min[2] };
             var result: Reach = undefined;
-            for (eye, 0..) |block, axis| {
+            for (self.eyePoint(), 0..) |block, axis| {
                 result.min[axis] = @divFloor(block - reach, 16);
                 result.max[axis] = @divFloor(block + reach, 16);
                 assert(result.max[axis] - result.min[axis] < reach_sections_max);
@@ -134,8 +140,6 @@ pub const Streaming = struct {
 
         pub fn capture(player: players.Players.Player) View {
             return .{
-                .batches_received = player.batches_received,
-                .chunks_per_tick = player.chunks_per_tick,
                 .view_distance = player.view_distance,
                 .eye_min = .{ @intFromFloat(@floor(player.position.x)), @intFromFloat(@floor(player.position.y + @as(f64, @as(f32, 0.2)))), @intFromFloat(@floor(player.position.z)) },
                 .eye_max = @intFromFloat(@floor(player.position.y + @as(f64, @as(f32, 1.62)))),
@@ -153,38 +157,10 @@ pub const Streaming = struct {
                 .center = .{ .x = @intFromFloat(@floor(player.position.x / 16)), .z = @intFromFloat(@floor(player.position.z / 16)) },
             };
         }
-    };
 
-    const LightChanges = struct {
-        bits: []u64,
-        words: lightning_rod.system.IndexSet,
-        /// Columns whose frame was found behind, with the producer asked for it: not read again
-        /// until a frame of their tile is kept or the producer lets the tile go. Marked owed
-        /// again, a column is looked at again.
-        waiting: []u64,
-
-        fn init(allocator: std.mem.Allocator, count: usize) !LightChanges {
-            const bits = try allocator.alloc(u64, count);
-            @memset(bits, 0);
-            const waiting = try allocator.alloc(u64, count);
-            @memset(waiting, 0);
-            return .{ .bits = bits, .words = try lightning_rod.system.IndexSet.init(allocator, count), .waiting = waiting };
-        }
-
-        fn mark(self: *LightChanges, slot: chunk_horizon.Index.Bit) void {
-            self.bits[slot.word] |= slot.mask;
-            self.waiting[slot.word] &= ~slot.mask;
-            self.words.insert(slot.word);
-        }
-    };
-
-    const LightColumn = struct {
-        world: u32,
-        at: Position,
-
-        /// World, then x and z, each flipped to sort as unsigned.
-        fn key(self: LightColumn) u96 {
-            return @as(u96, self.world) << 64 | @as(u96, @as(u32, @bitCast(self.at.x)) ^ 0x8000_0000) << 32 | (@as(u32, @bitCast(self.at.z)) ^ 0x8000_0000);
+        /// Whether a client that held something as this was taken holds it still.
+        pub fn same(self: View, player: players.Players.Player) bool {
+            return self.handle != null and std.meta.eql(self.handle, player.handle) and self.life == player.life and self.world == player.world and !player.configuring;
         }
     };
 
@@ -270,463 +246,20 @@ pub const Streaming = struct {
         }
     };
 
-    /// Light sections a patch changed in one column, with the light they now hold.
-    const LightDelta = struct {
-        world: u32,
-        at: Position,
-        /// Light sections the delta holds, by layer: those the patch changed, or all of them whole.
-        sections: [2]u32,
-        /// Light sections the patch changed, by layer, none if it is only the column's light asked
-        /// whole.
-        changed: [2]u32,
-        /// All the column's light, asked for those sent it from a trailing frame, who are owed it.
-        whole: bool,
-        /// The tick whose end patched it, counted as `Published.ticks` counts ticks.
-        tick: u64,
-        /// Changed sections that hold a buffer in the mail. The rest are one level.
-        dense: [2]u32,
-        /// The level of a uniform section, or the index of its buffer in the mail.
-        slots: [2][memory_light.sections_max]u16,
-        /// What feeds the changed sections from beside them.
-        feeds: Feeds,
-    };
-
-    /// Patched light on its way from the simulation thread to the players who hold the
-    /// columns. The simulation thread copies the changed sections in when it patches.
-    /// The streaming thread sends them in the order they were patched, since a later
-    /// patch of a section replaces what an earlier one put there. A holder sent all the column's
-    /// light from a frame since a patch was made holds newer light, and is not sent that patch.
-    /// One sent some of its sections again since, as they came into view, is owed the column's light
-    /// from a frame instead.
-    const LightMail = struct {
-        deltas: []LightDelta,
-        /// Indices of `deltas` by column, so a column patched again finds its delta.
-        order: []u32,
-        count: usize = 0,
-        /// Deltas before this one were dealt with.
-        next: usize = 0,
-        bytes: [][memory_light.section_bytes]u8,
-        used: usize = 0,
-        /// Columns whose light changed in a way the mail does not carry: an edit no patch
-        /// could follow, or a patch nobody was near. Whoever
-        /// holds one when the deltas before it have been sent gets its light from a solve.
-        /// Without this a player who arrives while an older delta still waits would be
-        /// sent that delta and never the change after it.
-        lost: []LightColumn,
-        /// Of `lost`, those held, sorted by key.
-        lost_count: usize = 0,
-        /// More columns were lost than can be listed. Every holder of any column is owed a solve.
-        lost_all: bool = false,
-
-        fn create(allocator: std.mem.Allocator, slots: usize) !*LightMail {
-            const self = try allocator.create(LightMail);
-            // A patch changes a few sections. A share for each player slot rides on room
-            // for the two largest columns, so an empty mail takes any column, and what does
-            // not fit waits for the next tick.
-            self.* = .{
-                .deltas = try allocator.alloc(LightDelta, 64 + 8 * slots),
-                .order = try allocator.alloc(u32, 64 + 8 * slots),
-                .bytes = try allocator.alloc([memory_light.section_bytes]u8, 2 * 2 * memory_light.sections_max + 8 * slots),
-                .lost = try allocator.alloc(LightColumn, 1024 + 64 * slots),
-            };
-            assert(self.bytes.len <= std.math.maxInt(u16));
-            return self;
-        }
-
-        fn memory(self: *const LightMail) usize {
-            return @sizeOf(LightMail) + self.deltas.len * (@sizeOf(LightDelta) + @sizeOf(u32)) + self.bytes.len * memory_light.section_bytes + self.lost.len * @sizeOf(LightColumn);
-        }
-
-        /// Notes a column whose changed light the mail does not carry.
-        fn lose(self: *LightMail, world: u32, at: Position) void {
-            const column: LightColumn = .{ .world = world, .at = at };
-            if (self.lost_all) return;
-            const held = self.lost[0..self.lost_count];
-            const place = std.sort.lowerBound(LightColumn, held, column.key(), struct {
-                fn order(key: u96, other: LightColumn) std.math.Order {
-                    return std.math.order(key, other.key());
-                }
-            }.order);
-            if (place < held.len and std.meta.eql(held[place], column)) return;
-            if (self.lost_count == self.lost.len) {
-                self.lost_all = true;
-                return;
-            }
-            std.mem.copyBackwards(LightColumn, self.lost[place + 1 .. self.lost_count + 1], self.lost[place..self.lost_count]);
-            self.lost[place] = column;
-            self.lost_count += 1;
-        }
-
-        /// Copies the changed sections of one column in. False without room.
-        fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const memory_light.Sections, feeds: Feeds) bool {
-            return self.put(world, at, sections, sections, false, 0, light, feeds);
-        }
-
-        /// Copies these sections of one column in, of which a patch changed `changed`, all of them
-        /// if whole. A column patched again before its delta went out keeps one delta, of the
-        /// sections of both as they are now: deltas of one column go out one a pass, so a column
-        /// patched every tick would otherwise fall behind by a delta a pass for good. False
-        /// without room.
-        fn put(self: *LightMail, world: u32, at: Position, sections: [2]u32, changed: [2]u32, whole: bool, tick: u64, light: *const memory_light.Sections, feeds: Feeds) bool {
-            assert(sections[0] | sections[1] != 0);
-            assert(changed[0] & ~sections[0] == 0 and changed[1] & ~sections[1] == 0);
-            assert(whole or std.mem.eql(u32, &sections, &changed));
-            // Only the mail a tick fills takes patches, before any of it went out.
-            assert(self.next == 0);
-            const key = (LightColumn{ .world = world, .at = at }).key();
-            const ordered = self.order[0..self.count];
-            const place = std.sort.lowerBound(u32, ordered, LightOrder{ .mail = self, .key = key }, LightOrder.compare);
-            const earlier: ?*LightDelta = if (place < ordered.len and self.columnKey(ordered[place]) == key) &self.deltas[ordered[place]] else null;
-            if (earlier == null and self.count == self.deltas.len) return false;
-            var held = sections;
-            // Dense sections the earlier delta copied in, whose bytes the light now is written over,
-            // so a column patched every tick takes no more room than once.
-            var kept: [2]u32 = .{ 0, 0 };
-            var kept_slots: @FieldType(LightDelta, "slots") = undefined;
-            if (earlier) |delta| {
-                held = .{ held[0] | delta.sections[0], held[1] | delta.sections[1] };
-                kept = delta.dense;
-                kept_slots = delta.slots;
-            }
-            var needed: usize = 0;
-            for (0..2) |layer| {
-                var bits = held[layer] & ~kept[layer];
-                while (bits != 0) : (bits &= bits - 1) needed += @intFromBool(light.light[layer][@ctz(bits)] == .dense);
-            }
-            if (self.bytes.len - self.used < needed) return false;
-            const delta = earlier orelse new: {
-                std.mem.copyBackwards(u32, self.order[place + 1 .. self.count + 1], self.order[place..self.count]);
-                self.order[place] = @intCast(self.count);
-                self.count += 1;
-                break :new &self.deltas[self.count - 1];
-            };
-            if (earlier) |merged| {
-                var joined = feeds;
-                joined.up |= merged.feeds.up;
-                joined.down |= merged.feeds.down;
-                for (&joined.sides, merged.feeds.sides) |*side, other| side.* |= other;
-                delta.* = .{ .world = world, .at = at, .sections = held, .changed = .{ changed[0] | merged.changed[0], changed[1] | merged.changed[1] }, .whole = whole or merged.whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = joined };
-            } else delta.* = .{ .world = world, .at = at, .sections = sections, .changed = changed, .whole = whole, .tick = tick, .dense = .{ 0, 0 }, .slots = undefined, .feeds = feeds };
-            assert(delta.whole or std.mem.eql(u32, &delta.sections, &delta.changed));
-            for (0..2) |layer| {
-                var bits = held[layer];
-                while (bits != 0) : (bits &= bits - 1) {
-                    const section = @ctz(bits);
-                    switch (light.light[layer][section]) {
-                        .uniform => |level| delta.slots[layer][section] = level,
-                        .dense => |levels| {
-                            const bit = @as(u32, 1) << @intCast(section);
-                            const slot: u16 = if (kept[layer] & bit != 0) kept_slots[layer][section] else fresh: {
-                                self.used += 1;
-                                break :fresh @intCast(self.used - 1);
-                            };
-                            @memcpy(&self.bytes[slot], levels);
-                            delta.slots[layer][section] = slot;
-                            delta.dense[layer] |= bit;
-                        },
-                    }
-                }
-            }
-            return true;
-        }
-
-        fn columnKey(self: *const LightMail, index: u32) u96 {
-            const delta = self.deltas[index];
-            return (LightColumn{ .world = delta.world, .at = delta.at }).key();
-        }
-
-        const LightOrder = struct {
-            mail: *const LightMail,
-            key: u96,
-
-            fn compare(context: LightOrder, index: u32) std.math.Order {
-                return std.math.order(context.key, context.mail.columnKey(index));
-            }
-        };
-
-        /// The changed sections of a delta as light packet data reads them. Sections the
-        /// delta does not hold are left undefined.
-        fn view(self: *const LightMail, delta: *const LightDelta, output: *memory_light.Sections) void {
-            for (0..2) |layer| {
-                var bits = delta.sections[layer];
-                while (bits != 0) : (bits &= bits - 1) {
-                    const section = @ctz(bits);
-                    const slot = delta.slots[layer][section];
-                    output.light[layer][section] = if (delta.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(slot) } else .{ .dense = &self.bytes[slot] };
-                }
-            }
-        }
-
-        fn empty(self: *const LightMail) bool {
-            return self.next == self.count and self.lost_count == 0 and !self.lost_all;
-        }
-
-        fn clear(self: *LightMail) void {
-            self.count = 0;
-            self.next = 0;
-            self.used = 0;
-            self.lost_count = 0;
-            self.lost_all = false;
-        }
-    };
-
-    const Published = struct {
-        /// Patched light the streaming thread has not taken yet.
-        light_mail: *LightMail,
-        mutex: std.Io.Mutex = .init,
-        views: []View,
-        streams: []Snapshot,
-        sent: []u64,
-        occluded: []u32,
-        dirty_words: std.DynamicBitSetUnmanaged,
-        changed_views: lightning_rod.system.IndexSet,
-        dirty_streams: lightning_rod.system.IndexSet,
-        geometry_revision: u64 = 0,
-        /// The sections whose blocks changed, two sets in the simulation thread's pool: it adds to
-        /// the one it writes while the terrain thread reads the other, which it empties once the
-        /// terrain thread is done with it. The terrain thread takes the written set whole, when
-        /// the one before is empty.
-        geometry_pool: chunks.section_tables.Pages.Pool,
-        geometry_sets: [2]GeometryChange.Set,
-        geometry_writing: u1 = 0,
-        geometry_reading: enum { idle, reading, done } = .idle,
-        /// The set written ran out of memory: it is taken as if every section changed.
-        geometry_overflow: bool = false,
-        epoch: u64 = 0,
-        /// Ticks completed, each a turn of every client's chunk sender.
-        ticks: u64 = 0,
-        updated: bool = true,
-
-        /// The simulation thread, holding `mutex`: the set the terrain thread is done with is emptied.
-        fn releaseGeometry(self: *Published) void {
-            if (self.geometry_reading != .done) return;
-            self.geometry_sets[self.geometry_writing ^ 1].clear();
-            self.geometry_reading = .idle;
-        }
-
-        /// The simulation thread, holding `mutex`: a section's blocks changed within these bounds.
-        fn addGeometry(self: *Published, section: chunks.Section, bounds: geometry_bounds.Box, occlusion: bool) void {
-            self.releaseGeometry();
-            self.geometry_revision += 1;
-            self.updated = true;
-            // Past its memory, everything is looked at again, so nothing more needs keeping.
-            if (self.geometry_overflow) return;
-            const found = self.geometry_sets[self.geometry_writing].getOrAdd(GeometryChange.key(section)) catch {
-                self.geometry_overflow = true;
-                return;
-            };
-            if (!found.existing) {
-                found.value.* = .{ .bounds = bounds, .occlusion = occlusion };
-                return;
-            }
-            const known = found.value;
-            for (0..3) |axis| {
-                known.bounds.minimum[axis] = @min(known.bounds.minimum[axis], bounds.minimum[axis]);
-                known.bounds.maximum[axis] = @max(known.bounds.maximum[axis], bounds.maximum[axis]);
-            }
-            known.occlusion = known.occlusion or occlusion;
-        }
-
-        const Taken = struct { set: *GeometryChange.Set, overflow: bool };
-
-        /// The terrain thread, holding `mutex`: the set written so far, while the simulation writes
-        /// the other. Null while the one taken before is not emptied yet.
-        fn takeGeometry(self: *Published) ?Taken {
-            if (self.geometry_reading != .idle) return null;
-            const taken: Taken = .{ .set = &self.geometry_sets[self.geometry_writing], .overflow = self.geometry_overflow };
-            self.geometry_overflow = false;
-            self.geometry_reading = .reading;
-            self.geometry_writing ^= 1;
-            return taken;
-        }
-
-        pub fn setStream(self: *Published, index: usize, stream: Snapshot) void {
-            if (std.meta.eql(self.streams[index], stream)) return;
-            self.streams[index] = stream;
-            self.dirty_streams.insert(index);
-        }
-    };
-
-    /// A stream opens by sending its view center. It recenters by unloading what leaves and
-    /// sending the new center.
-    const Setup = enum { opening, center, streaming, unloading };
-
+    /// What a player's client was told of where it is, for those who ask what it holds.
     const Snapshot = struct {
         generation: u32 = 0,
         life: u32 = 0,
+        world: u32 = 0,
         prepared_teleport: i32 = 0,
-        setup: Setup = .opening,
         center: Position = .{ .x = 0, .z = 0 },
-        minimum_section: i32 = -4,
+        minimum_section: i32 = 0,
         section_count: usize = 24,
-        /// Delivery order rank of the next undelivered column, published for load diagnostics.
-        cursor: usize = 0,
-        /// The player's view distance the stream delivers, within the server's.
-        view_distance: i32 = std.math.maxInt(i32),
+        view_distance: i32 = 0,
     };
 
-    const Stream = struct {
-        generation: u32 = 0,
-        life: u32 = 0,
-        prepared_teleport: i32 = 0,
-        setup: Setup = .opening,
-        /// The client was told terrain is loading for this life. Clients from 1.21.4 then wait for
-        /// the chunk under their position, so this follows the position, as vanilla orders them.
-        announced: bool = false,
-        center: Position = .{ .x = 0, .z = 0 },
-        target: Position = .{ .x = 0, .z = 0 },
-        cursor: usize = 0,
-        /// The view distance delivered around `center`, and the one to deliver around `target`.
-        /// The server's limit applies on top.
-        view_distance: i32 = std.math.maxInt(i32),
-        target_view_distance: i32 = std.math.maxInt(i32),
-        departing: chunk_horizon.Difference = .{},
-        minimum_section: i32 = -4,
-        section_count: usize = 24,
-        delivered: usize = 0,
-        visibility_revision: u64 = 0,
-        visibility_origin: Position = .{ .x = 0, .z = 0 },
-        /// Columns sent while a sweep was under way, checked again when one finishes: a sweep an
-        /// edit makes outdated may have decided them otherwise.
-        provisional: usize = 0,
-        debug_history: bool = false,
-        /// How far the tiles of this player's view are known to be prepared: a rank in the spiral of
-        /// tiles around the tile of `center`, for `radius` columns around it.
-        pub fn snapshot(self: *const Stream) Snapshot {
-            return .{ .generation = self.generation, .life = self.life, .prepared_teleport = self.prepared_teleport, .setup = self.setup, .center = self.center, .minimum_section = self.minimum_section, .section_count = self.section_count, .cursor = self.cursor, .view_distance = self.view_distance };
-        }
-    };
-
-    /// Vanilla's PlayerChunkSender, one a connection: a client is sent its columns in batches it
-    /// acknowledges, as many columns a tick as it says it takes, the nearest ready first. Vanilla
-    /// sends a tick's in one batch. A pass here takes what is ready, often a column or two as
-    /// columns wait for their light, so a tick's may go in several, each one of the batches a client
-    /// may have unacknowledged. Columns prepared ahead and sent by the tick end that.
-    const Sender = struct {
-        generation: u32 = 0,
-        received: u32 = 0,
-        desired: f32 = 9,
-        quota: f32 = 0,
-        /// Vanilla sends a tick's columns in one batch and lets `allowed` batches go
-        /// unacknowledged. A tick's columns go out here in a batch a pass, so what is let go
-        /// unacknowledged is ticks: the batches of each not acknowledged yet, oldest first.
-        waiting: [allowed_most]u32 = undefined,
-        oldest: u8 = 0,
-        ticks_waiting: u8 = 0,
-        /// This tick's batches are counted in the newest of `waiting`.
-        opened: bool = false,
-        allowed: u8 = 1,
-        /// The columns this tick may still send, and those planned in this pass.
-        grant: u32 = 0,
-        planned: u32 = 0,
-
-        const allowed_most = 10;
-
-        /// What the client acknowledged since, then `ticks` ticks of sendNextChunks.
-        fn pace(self: *Sender, view: View, ticks: u64, rate: ColumnRate) void {
-            const handle = view.handle orelse return;
-            if (self.generation != handle.generation) self.* = .{ .generation = handle.generation, .received = view.batches_received };
-            var acknowledged = view.batches_received -% self.received;
-            if (acknowledged != 0) {
-                self.received = view.batches_received;
-                // Clients acknowledge batches in the order they were sent.
-                while (acknowledged != 0 and self.ticks_waiting != 0) {
-                    const batches = &self.waiting[self.oldest];
-                    const taken = @min(batches.*, acknowledged);
-                    batches.* -= taken;
-                    acknowledged -= taken;
-                    if (batches.* != 0) break;
-                    self.oldest = (self.oldest + 1) % allowed_most;
-                    self.ticks_waiting -= 1;
-                    if (self.ticks_waiting == 0) self.opened = false;
-                }
-                self.desired = view.chunks_per_tick;
-                if (self.ticks_waiting == 0) self.quota = 1;
-                self.allowed = allowed_most;
-            }
-            if (ticks == 0) return;
-            self.grant = 0;
-            self.opened = false;
-            if (self.ticks_waiting >= self.allowed) return;
-            if (rate == .unlimited) {
-                self.grant = std.math.maxInt(u32);
-                return;
-            }
-            // Each tick adds what the client asks for, up to a tick's worth.
-            const added = self.desired * @as(f32, @floatFromInt(@min(ticks, 64)));
-            self.quota = @min(@max(1, self.desired), self.quota + added);
-            if (self.quota >= 1) self.grant = @intFromFloat(@floor(self.quota));
-        }
-
-        /// A batch of `count` columns went out.
-        fn sent(self: *Sender, count: u32) void {
-            assert(count > 0 and count <= self.grant);
-            if (!self.opened) {
-                // A grant is given only while fewer ticks wait than are allowed.
-                assert(self.ticks_waiting < self.allowed);
-                self.waiting[(self.oldest + self.ticks_waiting) % allowed_most] = 0;
-                self.ticks_waiting += 1;
-                self.opened = true;
-            }
-            self.waiting[(self.oldest + self.ticks_waiting - 1) % allowed_most] += 1;
-            self.quota -= @floatFromInt(count);
-            self.grant -= count;
-        }
-    };
-
-    const DisclosureMasks = struct { visibility: u32, disclosure: u32 };
-    const DisclosureState = struct {
-        column: section_visibility_world.Column,
-        count: u8,
-        masks: DisclosureMasks,
-        stale: u32,
-        disclosed: u32,
-        biomes: u32,
-        frontier: u32,
-        painted: u32,
-        debug: bool,
-    };
-    const DeliveryColumn = struct { world: u32, at: Position };
-    /// Passes before a player whose urgent column waited on generation is tried again.
-    const urgent_retry_passes = 16;
-    const Tile = struct {
-        world: u32,
-        minimum: Position,
-        side: usize,
-        cursor: usize = 0,
-        scanned: usize = 0,
-        audience: ?SpatialIndex.Window = null,
-
-        fn columns(self: Tile) usize {
-            return self.side * self.side;
-        }
-
-        fn at(self: Tile, cursor: usize) Position {
-            assert(cursor < self.columns());
-            return .{ .x = self.minimum.x + @as(i32, @intCast(cursor % self.side)), .z = self.minimum.z + @as(i32, @intCast(cursor / self.side)) };
-        }
-
-        fn contains(self: Tile, world: u32, position: Position) bool {
-            return world == self.world and position.x >= self.minimum.x and position.z >= self.minimum.z and
-                @as(i64, position.x) - self.minimum.x < self.side and @as(i64, position.z) - self.minimum.z < self.side;
-        }
-    };
-
-    /// Protocols in a family take the same packet, byte for byte, for the same column or light:
-    /// the same packet id and layout, the same writer and, for chunks, the same delivery
-    /// variant. One encoding serves every player of a family. A family is named by its first
-    /// protocol implementation.
-    const Family = struct { chunk: u8, light: u8 };
-
-    /// What decides a protocol's chunk and light packets beyond the delivery variant.
-    const ProtocolWire = struct {
-        number: i32,
-        chunk_id: i32,
-        chunk_layout: [32]u8,
-        chunk_writer: usize,
-        light_id: i32,
-        light_layout: [32]u8,
-    };
+    /// What decides a protocol's chunk packets beyond the delivery variant.
+    const ProtocolWire = struct { number: i32, chunk_id: i32, chunk_layout: [32]u8, chunk_writer: usize };
 
     const protocol_wires = wires: {
         const implementations = packets.protocols.implementations;
@@ -738,486 +271,1041 @@ pub const Streaming = struct {
                 .chunk_id = Clientbound.packetId(.level_chunk_with_light),
                 .chunk_layout = Clientbound.PacketBody(.level_chunk_with_light).layout_fingerprint,
                 .chunk_writer = sessions.packet_api.select(Version, chunk_encoding.write_delivery),
-                .light_id = Clientbound.packetId(.light_update),
-                .light_layout = Clientbound.PacketBody(.light_update).layout_fingerprint,
             };
         }
         break :wires result;
     };
 
-    fn family(self: *Streaming, protocol: i32) Family {
+    /// A chunk of a parcel and whom it is for, chained through `next_recipient`.
+    const Line = struct { hash: u64, slot: u32, first: u32, last: u32, chunk: parcel.Chunk };
+    const none = std.math.maxInt(u32);
+
+    /// A player light goes to, with what its client lacks of the change.
+    const LightTarget = struct { player: u32, occluded: u32 };
+
+    deps: Dependencies,
+    config: Configuration,
+    io: std.Io,
+    preparing: Preparing,
+    choosing: Choosing,
+    repair: Repair,
+    /// Where a frame over several pages is gathered to be repaired, and what reads it back.
+    frame_bytes: []u8,
+    reader: chunks.Light.Workspace,
+    entity_data: chunk_encoding.BlockEntityData,
+
+    // By player.
+    views: []View,
+    eyes: []Eye,
+    tracked: IndexSet,
+    /// Told that its terrain is there, once in every world and life.
+    announced: []bool,
+    frontier_debug: []bool,
+    /// The biome each player was last shown for sections kept from them.
+    biomes: []?u16,
+
+    // By player and column.
+    light_receipts: lighting.Receipts,
+    /// Its client's light of the column is wrong: all of it goes with the column, sent again.
+    light_owed: []u64,
+
+    /// By slot, the block its frame lies in, and by block, how many slots, or a lending, hold it.
+    slot_blocks: []?*parcel.Block,
+    block_users: []u32,
+    /// Blocks nobody holds any more, let go of once the tick's parcel names what it does.
+    loose: []*parcel.Block,
+    loose_count: usize = 0,
+    lent: usize = 0,
+
+    // What a tick works in.
+    landed: []u32,
+    asks: []Ask,
+    answered: IndexSet,
+    behind: []u32,
+    looks: struct { players: []u32, eyes: []Eye, anew: []bool },
+    generation_updates: []chunks.Generation.Update,
+    going: []Choice,
+    next_recipient: []u32,
+    lines: []Line,
+    /// By hash, the line there and one, zero of none.
+    line_places: []u32,
+    named: []*parcel.Block,
+    named_in: []u64,
+    batch_players: []u32,
+    batch_handles: []sessions.Handle,
+    batch_sizes: []u32,
+    slots: []u16,
+    light_targets: []LightTarget,
+    targets: []sessions.Service.Target,
+    delivered: []sessions.Service.Delivery,
+    /// The most columns a parcel is sure to hold.
+    batch_max: usize,
+
+    visibility: Visibility,
+    /// Players whose columns began anew since the last consumers looked.
+    reset: IndexSet,
+    stitchers: []stitching.Stitcher,
+    delivery_catalog: delivery_cache.Catalog,
+    /// By protocol implementation, the first that takes the same chunk packets, found when first
+    /// asked, as the catalog only knows its variants once configuration completes.
+    families: [protocol_wires.len]?i32 = @splat(null),
+    debug_slots: []streaming_debug.Slot = &.{},
+
+    cpu: struct { send: metrics.Timer, choose: metrics.Timer, repair: metrics.Timer },
+    counts: struct { columns: metrics.Counter, behind: metrics.Counter, repaired: metrics.Counter, left: metrics.Counter },
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Streaming {
+        if (config.fallback_biome < 0 or config.fallback_biome >= game_data.registry.biome_names.len) return error.UnsupportedBiome;
+        // What each block entity type sends is fixed from here: the reads are sized by it.
+        deps.blocks.seal();
+        const count = deps.players.records.len;
+        const radius = deps.players.config.render_distance + @as(i32, config.prefetch);
+        const slots = Choosing.slotCount(count);
+        // Frames lie in blocks lent for them, any of which holds the largest column.
+        const block_bytes = Preparing.blockBytes(deps.blocks);
+        const lent = Preparing.lent_max * block_bytes;
+        if (lent > deps.sessions.parcelRoom()) {
+            std.log.err("event=frame_room_too_small room_bytes={d} needed_bytes={d}, the sessions' page_bytes set it", .{ deps.sessions.parcelRoom(), lent });
+            return error.FrameRoomTooSmall;
+        }
+        const batch_max = batchMax(slots, count, deps.sessions);
+        if (batch_max < count) return error.InvalidConfiguration;
+        const self = try allocator.create(Streaming);
+        self.* = .{
+            .deps = deps,
+            .config = config,
+            .io = io,
+            .preparing = try .init(allocator, io, .{ .chunk_sections = config.chunk_sections, .occlusion = config.occlusion, .geometry_memory = config.geometry_memory }, .{
+                .metrics = deps.metrics,
+                .chunks = deps.chunks,
+                .sessions = deps.sessions,
+                .worlds = deps.worlds,
+                .lighting = deps.lighting,
+                .blocks = deps.blocks,
+            }, count, slots, radius),
+            .choosing = undefined,
+            .repair = try .init(allocator, deps.lighting.sectionBaking()),
+            .frame_bytes = try Reserved(u8).places(allocator, chunks.Light.maximum_bytes),
+            .reader = try .init(allocator),
+            .entity_data = try .init(allocator, deps.chunks, deps.blocks),
+            .views = try allocator.alloc(View, count),
+            .eyes = try allocator.alloc(Eye, count),
+            .tracked = try .init(allocator, count),
+            .announced = try allocator.alloc(bool, count),
+            .frontier_debug = try allocator.alloc(bool, count),
+            .biomes = try allocator.alloc(?u16, count),
+            .light_receipts = undefined,
+            .light_owed = undefined,
+            .slot_blocks = try allocator.alloc(?*parcel.Block, slots),
+            .block_users = try Reserved(u32).places(allocator, deps.sessions.log.frames.blocks.len),
+            .loose = try Reserved(*parcel.Block).places(allocator, deps.sessions.log.frames.blocks.len),
+            .landed = try Reserved(u32).places(allocator, slots),
+            .asks = try Reserved(Ask).places(allocator, slots),
+            .answered = try .init(allocator, count),
+            .behind = try Reserved(u32).places(allocator, slots),
+            .looks = .{ .players = try allocator.alloc(u32, count), .eyes = try allocator.alloc(Eye, count), .anew = try allocator.alloc(bool, count) },
+            .generation_updates = try allocator.alloc(chunks.Generation.Update, count),
+            .going = try Reserved(Choice).places(allocator, batch_max),
+            .next_recipient = try Reserved(u32).places(allocator, batch_max),
+            .lines = try Reserved(Line).places(allocator, batch_max),
+            .line_places = try allocator.alloc(u32, try std.math.ceilPowerOfTwo(usize, 2 * batch_max)),
+            .named = try Reserved(*parcel.Block).places(allocator, deps.sessions.log.frames.blocks.len),
+            .named_in = try Reserved(u64).places(allocator, deps.sessions.log.frames.blocks.len),
+            .batch_players = try allocator.alloc(u32, count),
+            .batch_handles = try allocator.alloc(sessions.Handle, count),
+            .batch_sizes = try allocator.alloc(u32, count),
+            .slots = try allocator.alloc(u16, count),
+            .light_targets = try allocator.alloc(LightTarget, count),
+            .targets = try allocator.alloc(sessions.Service.Target, count),
+            .delivered = try allocator.alloc(sessions.Service.Delivery, count),
+            .batch_max = batch_max,
+            .visibility = undefined,
+            .reset = try .init(allocator, count),
+            .stitchers = try allocator.alloc(stitching.Stitcher, deps.sessions.shares.count),
+            .delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, deps.sessions.config.protocols),
+            .cpu = .{
+                .send = try deps.metrics.timer(.{ .name = "streaming.send.cpu", .description = "Send the columns that landed", .clock = .thread_cpu }),
+                .choose = try deps.metrics.timer(.{ .name = "streaming.choose.cpu", .description = "Follow players and ask for their columns", .clock = .thread_cpu }),
+                .repair = try deps.metrics.timer(.{ .name = "streaming.repair.cpu", .description = "Make frames that landed behind current", .clock = .thread_cpu }),
+            },
+            .counts = .{
+                .columns = try deps.metrics.counter(.{ .name = "streaming.columns", .description = "Columns sent, each once for every player" }),
+                .behind = try deps.metrics.counter(.{ .name = "streaming.behind", .description = "Frames due to be sent that the tick had changed since" }),
+                .repaired = try deps.metrics.counter(.{ .name = "streaming.repaired", .description = "Of those, the ones made current and sent" }),
+                .left = try deps.metrics.counter(.{ .name = "streaming.left_behind", .description = "Of those, the ones left for a later tick" }),
+            },
+        };
+        try self.preparing.settle(allocator);
+        self.choosing = try .init(allocator, .{
+            .players = count,
+            .radius = radius,
+            .tile_side = deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side,
+            .rate = config.column_rate,
+        }, try Preparing.initAnswers(allocator, count, radius), self.preparing.wanted);
+        const choosing = &self.choosing;
+        self.light_receipts = try .init(allocator, choosing.occluded.len, deps.lighting.rules);
+        self.light_owed = try allocator.alloc(u64, choosing.sent.len);
+        self.visibility = .{
+            .reset = try .init(allocator, count),
+            .changed = try allocator.alloc(u64, choosing.sent.len),
+            .changed_words = try .init(allocator, choosing.sent.len),
+            .streams = try allocator.alloc(Snapshot, count),
+            .sent = choosing.sent,
+            .occluded = choosing.occluded,
+            .grid = choosing.grid,
+            .radius = deps.players.config.render_distance,
+        };
+        for (self.views, deps.players.records) |*view, player| {
+            view.* = .capture(player);
+            view.handle = null;
+        }
+        @memset(self.eyes, .{});
+        @memset(self.announced, false);
+        @memset(self.frontier_debug, false);
+        @memset(self.biomes, null);
+        @memset(self.light_owed, 0);
+        @memset(self.slot_blocks, null);
+        @memset(self.line_places, 0);
+        @memset(self.batch_sizes, 0);
+        @memset(self.visibility.changed, 0);
+        @memset(self.visibility.streams, .{});
+        for (self.stitchers, deps.sessions.stitchers[0..self.stitchers.len]) |*stitcher, *place| {
+            stitcher.* = try .init(allocator, deps.packets, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks);
+            place.* = stitcher.interface();
+        }
+        try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
+        deps.lighting.setSink(.{ .context = self, .patched = lightPatched, .unlit = lightUnlit });
+        try deps.sessions.subscribeOutput(deps.chunks.ready());
+        try deps.chunks.subscribeReady(deps.chunks.ready());
+        deps.players.gateTeleports(players.Players.TeleportGate.init(Streaming, self, teleportReady));
+        // A tick places at most every player.
+        deps.inputs.reserve(count);
+        return self;
+    }
+
+    pub const prepareMetadata = Preparing.prepareMetadata;
+
+    pub fn close(self: *Streaming, _: *lightning_rod.Closing) void {
+        self.deps.sessions.unsubscribeOutput(self.deps.chunks.ready());
+        self.deps.chunks.unsubscribeReady(self.deps.chunks.ready());
+    }
+
+    /// The most a parcel of so many columns holds: each for one player at the least, whose batch
+    /// begins and ends.
+    fn batchContent(columns: usize, playing: usize) parcel.Writer.Content {
+        const batches = @min(columns, playing);
+        return .{ .chunks = columns, .packets = 2 * batches, .recipients = columns + 2 * batches, .bytes = 2 * batches * batch_end_bytes };
+    }
+
+    fn batchMax(slots: usize, playing: usize, service: *const sessions.Service) usize {
+        var fits: usize = 0;
+        var over = slots + 1;
+        while (over - fits > 1) {
+            const middle = fits + (over - fits) / 2;
+            if (parcel.Writer.bytesFor(batchContent(middle, playing), service.config.connections, service.shares.count) <= service.parcelRoom()) fits = middle else over = middle;
+        }
+        return fits;
+    }
+
+    // The tick's start: what landed goes out.
+
+    /// Ahead of whoever asks what players hold, and of the tick's own block changes, which then reach
+    /// whoever was sent a column now.
+    pub fn tick(self: *Streaming) !void {
+        const cpu = self.cpu.send.start();
+        defer cpu.end();
+        self.receive();
+        for (self.tracked.values()) |player| {
+            const record = self.deps.players.records[player];
+            const sender = &self.choosing.senders[player];
+            sender.pace(record.batches_received, record.chunks_per_tick, self.config.column_rate);
+            // Since the tick before ended it left the life or world its columns are for.
+            if (!self.views[player].same(record)) sender.grant = 0;
+        }
+        try self.sendColumns();
+        self.tellAsks();
+        self.releaseSlots();
+        for (self.tracked.values()) |player| {
+            const stream = &self.visibility.streams[player];
+            const teleport = self.views[player].teleport_id;
+            if (stream.prepared_teleport != teleport and self.placementReady(player)) stream.prepared_teleport = teleport;
+        }
+        self.publishDebug();
+        self.handOver();
+    }
+
+    fn receive(self: *Streaming) void {
+        var sealed: [Preparing.lent_max]*parcel.Block = undefined;
+        const taken = self.preparing.take(self.landed, &sealed, self.choosing.answers, &self.answered);
+        for (taken.landed) |slot| {
+            const frame = &self.preparing.frames[slot];
+            assert(self.slot_blocks[slot] == null);
+            switch (frame.state) {
+                .ready => self.holdFrame(slot, frame.block),
+                .none => {},
+                .too_large => self.tooLarge(slot),
+            }
+            self.choosing.land(slot, frame.state == .ready);
+            const entry = &self.choosing.slots[slot];
+            if (entry.landed and frame.trailing) entry.changed.light = @splat(lightSections(frame.count));
+        }
+        for (taken.sealed) |block| {
+            self.deps.sessions.trimFrames(block);
+            self.dropBlock(block);
+            self.lent -= 1;
+        }
+        for (self.answered.values()) |player| {
+            self.choosing.answered(player);
+            if (self.frontier_debug[player]) self.repaint(player);
+        }
+    }
+
+    /// No client takes the column, so whoever waits for it can't be here.
+    fn tooLarge(self: *Streaming, slot: u32) void {
+        const column = self.choosing.slots[slot].column;
+        std.log.warn("event=column_exceeds_packet world={d} x={d} z={d}", .{ column.world, column.x, column.z });
+        for (self.choosing.waitersOf(slot), 0..) |word, at| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) if (self.views[at * 64 + @ctz(bits)].handle) |handle| self.deps.sessions.disconnect(handle);
+        }
+    }
+
+    fn holdFrame(self: *Streaming, slot: u32, block: *parcel.Block) void {
+        self.slot_blocks[slot] = block;
+        self.block_users[self.deps.sessions.log.frames.idOf(block)] += 1;
+    }
+
+    fn dropFrame(self: *Streaming, slot: u32) void {
+        const block = self.slot_blocks[slot] orelse return;
+        self.slot_blocks[slot] = null;
+        self.dropBlock(block);
+    }
+
+    fn dropBlock(self: *Streaming, block: *parcel.Block) void {
+        const users = &self.block_users[self.deps.sessions.log.frames.idOf(block)];
+        users.* -= 1;
+        if (users.* != 0) return;
+        self.loose[self.loose_count] = block;
+        self.loose_count += 1;
+    }
+
+    /// What nobody waits for any more goes, its slot free for another.
+    fn releaseSlots(self: *Streaming) void {
+        for (self.choosing.released[0..self.choosing.released_count]) |slot| self.dropFrame(slot);
+        self.choosing.recycle();
+        if (self.loose_count != 0) self.deps.sessions.letGoOf(self.loose[0..self.loose_count]);
+        self.loose_count = 0;
+    }
+
+    fn askAgain(self: *Streaming, slot: u32, lit: bool) void {
+        self.dropFrame(slot);
+        self.choosing.askAgain(slot, lit);
+    }
+
+    fn tellAsks(self: *Streaming) void {
+        const choosing = &self.choosing;
+        const asked = choosing.asks[0..choosing.ask_count];
+        for (asked, self.asks[0..asked.len]) |slot, *ask| {
+            const entry = &choosing.slots[slot];
+            const player = for (choosing.waitersOf(slot), 0..) |word, at| {
+                if (word != 0) break at * 64 + @ctz(word);
+            } else 0;
+            ask.* = .{ .slot = slot, .world = entry.column.world, .x = entry.column.x, .z = entry.column.z, .player = @intCast(player), .lit = entry.lit };
+        }
+        self.preparing.tell(self.asks[0..asked.len]);
+        choosing.ask_count = 0;
+    }
+
+    /// What each may be sent of what is here, in one parcel. Refused for want of room, nothing is
+    /// marked sent, and it all goes in a tick to come.
+    fn sendColumns(self: *Streaming) !void {
+        const choosing = &self.choosing;
+        const choices = choosing.list(self.batch_max);
+        if (choices.len == 0) return;
+        try self.repairBehind(choices);
+        const going, const playing, const names = self.chooseGoing(choices);
+        if (going.len == 0) return;
+        defer for (self.batch_players[0..playing]) |player| {
+            self.batch_sizes[player] = 0;
+        };
+        var writer = self.deps.sessions.reserveParcel(batchContent(going.len, playing)) orelse return;
+        var buffer: [batch_end_bytes]u8 = undefined;
+        for (self.batch_players[0..playing], self.batch_handles[0..playing]) |player, *handle| {
+            handle.* = self.views[player].handle.?;
+            writer.packet(self.deps.packets.writePacket(writeBatchStart, self.views[player].protocol, &buffer, .{}) catch unreachable, &.{@intCast(handle.index)});
+        }
+        self.writeColumns(&writer, going);
+        for (self.batch_players[0..playing]) |player| {
+            const size = self.batch_sizes[player];
+            writer.packet(self.deps.packets.writePacket(writeBatchFinished, self.views[player].protocol, &buffer, .{size}) catch unreachable, &.{@intCast(player)});
+            choosing.senders[player].sent(size);
+        }
+        self.deps.sessions.publishParcel(&writer, names, self.batch_handles[0..playing]);
+        self.counts.columns.add(going.len);
+    }
+
+    /// Of what was chosen, what is current, and the blocks it lies in, each once. How many
+    /// each player gets is counted.
+    fn chooseGoing(self: *Streaming, choices: []const Choice) struct { []Choice, usize, []*parcel.Block } {
+        var count: usize = 0;
+        var playing: usize = 0;
+        var names: usize = 0;
+        for (choices) |choice| {
+            const entry = &self.choosing.slots[choice.slot];
+            if (!entry.landed or !entry.changed.current()) continue;
+            const block = self.slot_blocks[choice.slot].?;
+            const named = &self.named_in[self.deps.sessions.log.frames.idOf(block)];
+            if (named.* != self.choosing.tick) {
+                named.* = self.choosing.tick;
+                self.named[names] = block;
+                names += 1;
+            }
+            if (self.batch_sizes[choice.player] == 0) {
+                self.batch_players[playing] = choice.player;
+                playing += 1;
+            }
+            self.batch_sizes[choice.player] += 1;
+            self.going[count] = choice;
+            count += 1;
+        }
+        return .{ self.going[0..count], playing, self.named[0..names] };
+    }
+
+    /// Players sent the same of a column share a line.
+    fn writeColumns(self: *Streaming, writer: *parcel.Writer, going: []const Choice) void {
+        const mask = self.line_places.len - 1;
+        var line_count: usize = 0;
+        for (going, 0..) |choice, at| {
+            const chunk = self.columnFor(choice);
+            const hash = std.hash.Wyhash.hash(choice.slot, std.mem.asBytes(&chunk));
+            self.next_recipient[at] = none;
+            var place = hash & mask;
+            while (self.line_places[place] != 0) : (place = (place + 1) & mask) {
+                const line = &self.lines[self.line_places[place] - 1];
+                if (line.hash != hash or line.slot != choice.slot or !std.mem.eql(u8, std.mem.asBytes(&line.chunk), std.mem.asBytes(&chunk))) continue;
+                self.next_recipient[line.last] = @intCast(at);
+                line.last = @intCast(at);
+                break;
+            } else {
+                self.lines[line_count] = .{ .hash = hash, .slot = choice.slot, .first = @intCast(at), .last = @intCast(at), .chunk = chunk };
+                line_count += 1;
+                self.line_places[place] = @intCast(line_count);
+            }
+        }
+        for (self.lines[0..line_count]) |*line| {
+            var count: usize = 0;
+            var at = line.first;
+            while (at != none) : (at = self.next_recipient[at]) {
+                self.slots[count] = @intCast(going[at].player);
+                count += 1;
+            }
+            writer.chunk(&line.chunk, self.slots[0..count]);
+        }
+        // Each is found where its chain leads, so all go before the places are empty again.
+        for (self.lines[0..line_count]) |*line| {
+            var place = line.hash & mask;
+            while (self.line_places[place] != 0) : (place = (place + 1) & mask) self.line_places[place] = 0;
+        }
+    }
+
+    /// What a player is sent of a column, from its frame, and its client holds from here on.
+    fn columnFor(self: *Streaming, choice: Choice) parcel.Chunk {
+        const choosing = &self.choosing;
+        const player = choice.player;
+        const at = choice.at;
+        const frame = &self.preparing.frames[choice.slot];
+        const place = choosing.places[player].?;
+        const column = player * choosing.grid.columns + choice.cell;
+        const valid = place.all();
+        const again = choosing.hasSent(player, at);
+        const stale = if (again) choosing.stale[column] else 0;
+        const known = if (again) choosing.disclosed[column] & ~(stale | choosing.painted[column]) else 0;
+        const seen = choosing.seenIn(player, at);
+        const debug = self.frontier_debug[player];
+        const frontier = if (debug) self.frontierAt(player, at) & ~place.near(at) & valid else 0;
+        // Sections past the world's height are none a client can tell from others.
+        const disclosure = seen | (frame.sky & ~stale) | (if (debug) 0 else known) | ~valid;
+        const biome_disclosure = (seen & disclosure) | if (again) choosing.biomes[column] & ~stale else 0;
+        const biome_neighbors = self.biomeNeighbors(player, place, at, biome_disclosure, &frame.biomes);
+        const light = self.lightFor(choice, frame, disclosure & ~frame.stone, disclosure & ~known & valid, again);
+        choosing.wentOut(choice, .{ .visible = seen, .disclosed = disclosure, .biomes = biome_disclosure, .truthful = 0, .painted = frontier });
+        return .{
+            .world = place.world,
+            .x = at.x,
+            .z = at.z,
+            .protocol = self.familyOf(self.views[player].protocol),
+            .biome = self.coverBiome(player, frame, &biome_neighbors),
+            .whole_biomes = !self.config.occlusion,
+            .disclosure = disclosure,
+            .biome_disclosure = biome_disclosure,
+            .frontier = frontier,
+            .biome_neighbors = biome_neighbors,
+            .light = light,
+            .truth = 0,
+            .frame = frame.bytes,
+            .entities = frame.entities,
+        };
+    }
+
+    /// The light sent with a column: all of a new one, or where its client's is wrong, else that
+    /// around the sections it lacked. What its client holds already is left out.
+    fn lightFor(self: *Streaming, choice: Choice, frame: *const preparing_module.Frame, disclosure: u32, missing: u32, again: bool) parcel.Chunk.Light {
+        const column = choice.player * self.choosing.grid.columns + choice.cell;
+        const word = choice.player * self.choosing.grid.words + choice.cell / 64;
+        const bit = @as(u64, 1) << @intCast(choice.cell % 64);
+        const whole = !again or self.light_owed[word] & bit != 0;
+        self.light_owed[word] &= ~bit;
+        if (!again) self.light_receipts.reset(column, 1);
+        const all = lightSections(frame.count);
+        const selection = if (whole) all else (missing | missing << 1 | missing << 2) & all;
+        const shown = disclosure << 1 | 1 | @as(u32, 1) << @intCast(frame.count + 1);
+        var update: lighting.Receipt.Update = .{
+            .owner = &self.light_receipts,
+            .version = frame.light_version,
+            .count = @intCast(frame.count + 2),
+            .selection = selection,
+            .selected = .{ selection, selection },
+            .nonzero = .{ frame.light[0] & shown, frame.light[1] & shown },
+        };
+        const retained = self.light_receipts.retained(column, update);
+        for (&update.selected, retained) |*selected, held| selected.* &= ~held;
+        const implied = if (whole) topRun(frame.light_top & update.nonzero[1] & self.light_receipts.absentSky(column, update), frame.count + 2) else 0;
+        update.selected[1] &= ~implied;
+        self.light_receipts.apply(column, update);
+        return .{ .disclosure = disclosure, .selection = selection, .retained = retained, .implied = implied };
+    }
+
+    /// Of the set sections, those that go down from the top with none missing.
+    fn topRun(sections: u32, count: usize) u32 {
+        const above = ~sections << @intCast(32 - count);
+        const run: u6 = @min(@clz(above), count);
+        const all = (@as(u64, 1) << @intCast(count)) - 1;
+        return @intCast(all & ~(all >> run));
+    }
+
+    /// Light sections of a column of so many: one below the world and one above.
+    fn lightSections(count: usize) u32 {
+        return (@as(u32, 1) << @intCast(count + 2)) - 1;
+    }
+
+    /// The sections about a column whose biomes its client holds, its own as they are sent now.
+    fn biomeNeighbors(self: *const Streaming, player: usize, place: Place, at: Position, own: u32, available: *const [9]u32) [9]u32 {
+        var masks: [9]u32 = @splat(0);
+        masks[4] = own & available[4];
+        if (!self.config.occlusion) return masks;
+        for (&masks, available, 0..) |*mask, there, offset| {
+            if (offset == 4 or there == 0) continue;
+            const beside: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
+            if (@abs(@as(i64, beside.x) - place.center.x) > place.radius or @abs(@as(i64, beside.z) - place.center.z) > place.radius) continue;
+            if (!self.choosing.hasSent(player, beside)) continue;
+            const column = self.choosing.index(player, beside);
+            mask.* = self.choosing.biomes[column] & ~self.choosing.stale[column] & there;
+        }
+        return masks;
+    }
+
+    /// The biome of the sections kept from a player: one it was shown, of the column if it can be.
+    fn coverBiome(self: *Streaming, player: usize, frame: *const preparing_module.Frame, shown: *const [9]u32) u16 {
+        if (shown[4] != 0) self.biomes[player] = frame.biome[4][@ctz(shown[4])] else for (shown, &frame.biome) |mask, *first| {
+            if (mask == 0) continue;
+            self.biomes[player] = first[@ctz(mask)];
+            break;
+        }
+        return self.biomes[player] orelse @intCast(self.config.fallback_biome);
+    }
+
+    /// The protocol whose chunk packets a player's are, byte for byte: the first with the same id,
+    /// layout, writer and delivery variant.
+    fn familyOf(self: *Streaming, protocol: i32) i32 {
         const at = for (protocol_wires, 0..) |wire, index| {
             if (wire.number == protocol) break index;
         } else unreachable;
         if (self.families[at]) |known| return known;
         const own = protocol_wires[at];
         const variant = self.delivery_catalog.index(protocol) catch unreachable;
-        var found: Family = .{ .chunk = @intCast(at), .light = @intCast(at) };
-        // The first implementation alike names the family, so every member finds the same.
-        for (protocol_wires[0..at], 0..) |wire, index| {
-            if (wire.light_id == own.light_id and std.mem.eql(u8, &wire.light_layout, &own.light_layout) and found.light == at) found.light = @intCast(index);
+        const found = for (protocol_wires[0..at]) |wire| {
             const other = self.delivery_catalog.index(wire.number) catch continue;
-            if (other == variant and wire.chunk_id == own.chunk_id and wire.chunk_writer == own.chunk_writer and std.mem.eql(u8, &wire.chunk_layout, &own.chunk_layout) and found.chunk == at) found.chunk = @intCast(index);
-        }
+            if (other == variant and wire.chunk_id == own.chunk_id and wire.chunk_writer == own.chunk_writer and std.mem.eql(u8, &wire.chunk_layout, &own.chunk_layout)) break wire.number;
+        } else protocol;
         self.families[at] = found;
         return found;
     }
 
-    /// Whether players on these protocols take the same chunk packet for a column.
-    fn sameChunkFamily(self: *Streaming, a: i32, b: i32) bool {
-        return a == b or self.family(a).chunk == self.family(b).chunk;
-    }
+    // Frames that landed behind.
 
-    /// Whether players on these protocols take the same light update.
-    fn sameLightFamily(self: *Streaming, a: i32, b: i32) bool {
-        return a == b or self.family(a).light == self.family(b).light;
-    }
-
-    pub const Pending = struct {
-        at: Position,
-        world: u32,
-        protocol: i32,
-        owner: usize,
-        biome: ?u16 = null,
-        biome_disclosure: u32 = 0,
-        disclosure: u32 = std.math.maxInt(u32),
-        visibility: u32 = std.math.maxInt(u32),
-        frontier: u32 = 0,
-        /// The sections within the owner's reach, sent with every true state.
-        truth: u32 = 0,
-    };
-
-    /// The columns encoded so far in a batch. They go out in order before the next, so a column
-    /// after them is encoded as if its players held them.
-    pub const Earlier = struct {
-        pending: []const Pending = &.{},
-        indices: []const usize = &.{},
-        recipients: []const []const sessions.Handle = &.{},
-
-        /// The biome sections an earlier column in the batch discloses to a player, if it goes to them.
-        fn biomeDisclosure(self: Earlier, player: usize, at: Position) ?u32 {
-            assert(self.indices.len == self.recipients.len);
-            var found: ?u32 = null;
-            for (self.indices, self.recipients) |index, recipients| {
-                const item = self.pending[index];
-                if (!std.meta.eql(item.at, at)) continue;
-                for (recipients) |handle| if (handle.index == player) {
-                    found = item.biome_disclosure;
-                };
-            }
-            return found;
+    /// Makes current the frames about to go that the tick changed since, whoever waited longest
+    /// first, as many as a tick has time for. The others go in a tick to come.
+    fn repairBehind(self: *Streaming, choices: []const Choice) !void {
+        const choosing = &self.choosing;
+        var count: usize = 0;
+        for (choices) |choice| {
+            const entry = &choosing.slots[choice.slot];
+            if (entry.changed.current() or entry.seen == choosing.tick) continue;
+            entry.seen = choosing.tick;
+            self.behind[count] = choice.slot;
+            count += 1;
         }
-    };
-
-    floods: Floods,
-    geometry_revision: u64 = 0,
-    occluded: []u32,
-    // Changes since the last bulk or reveal snapshot received by the client.
-    stale: []u32,
-    disclosed: []u32,
-    /// By column, sent while a sweep was under way.
-    provisional: []bool,
-    /// By column slot, the sections the client holds with every true state rather than hull
-    /// filler: those within reach when the column was delivered, and those block sync corrected
-    /// since. Set by each delivery.
-    truthful: []u32,
-    /// Bakes the true sections within reach into a copy of the column's frame.
-    truth_baker: *chunks.Prepared.Baker,
-    truth_bytes: []u8,
-    truth_frame: chunks.Light.View,
-    /// By player, a count that rises whenever anything block sync reads of its near columns may
-    /// have changed: what was sent, delivered, stale or occluded, and where its stream is. Never
-    /// reset, so a count seen once is never seen again for other state.
-    near_revisions: []u64,
-    /// The ticks seen as each column was last delivered, which tells whether the tick's view of
-    /// what players hold had it: see `deliveredBy`.
-    delivered_at: []u64,
-    /// The ticks seen as each column was last sent its light whole from a frame, whose light is
-    /// that of every tick seen: a patch of one of them is older than what the client holds.
-    light_since: []u64,
-    /// The ticks seen as each column owed light from a frame that trails was last asked of light
-    /// in memory, which answers as a tick ends: it is asked again a tick later, not at every poll.
-    light_asked: []u64,
-    /// The light sections a column sent again since `light_since` was sent from a frame, the last
-    /// time as of `delivered_at`: a patch of those as old is older than what the client holds.
-    light_revealed: []u32,
-    painted: []u32,
-    biome_disclosed: []u32,
-    light_receipts: lighting.Receipts,
-    refresh_bits: []u64,
-    pending_scratch: []u64,
-    acquired_chunks: metrics.Counter,
-    concealed_sections: metrics.Counter,
-    encoded_packets: metrics.Counter = .{},
-    /// How block edits turned into light updates.
-    light_edit_counts: struct {
-        patched: metrics.Counter = .{},
-        waited: metrics.Counter = .{},
-        unlit: metrics.Counter = .{},
-        /// Light updates read from the frames of a tile prepared again.
-        framed: metrics.Counter = .{},
-        /// Holders of a patched column whose clients relight it themselves, as vanilla's do.
-        relit_by_client: metrics.Counter = .{},
-    } = .{},
-    /// Why a batch ended without sending, to separate idle time from stalls.
-    stalls: struct {
-        idle: metrics.Counter = .{},
-        epoch: metrics.Counter = .{},
-        candidates: metrics.Counter = .{},
-    } = .{},
-    deliveries: struct {
-        new_columns: metrics.Counter = .{},
-        replacements: metrics.Counter = .{},
-        biome_only_replacements: metrics.Counter = .{},
-        /// Columns sent from a frame whose light trails its blocks, whose light the client is then owed.
-        trailing: metrics.Counter = .{},
-        reused: metrics.Counter = .{},
-        new_sections: metrics.Counter = .{},
-        repeated_sections: metrics.Counter = .{},
-        refresh_scans: metrics.Counter = .{},
-
-        refresh_columns: metrics.Counter = .{},
-    } = .{},
-    encoding_duration: metrics.Timer,
-    lighting_duration: metrics.Timer,
-    lighting_cpu: metrics.Timer,
-    publication: metrics.Timer,
-    cpu: struct {
-        poll: metrics.Timer = .{},
-        synchronization: metrics.Timer = .{},
-        planning: metrics.Timer = .{},
-        recipients: metrics.Timer = .{},
-        geometry: metrics.Timer = .{},
-        encoding: metrics.Timer = .{},
-        publication: metrics.Timer = .{},
-        completion: metrics.Timer = .{},
-        visibility_publication: metrics.Timer = .{},
-        light_updates: metrics.Timer = .{},
-    } = .{},
-    deps: Dependencies,
-    /// Reads block sections to learn occlusion geometry.
-    chunk_client: chunks.Chunks.Client,
-    io: std.Io,
-    native_io: std.Io,
-    published: *Published,
-    tracked_views: lightning_rod.system.IndexSet,
-    views: []View,
-    changed_players: lightning_rod.system.IndexSet,
-    background_players: lightning_rod.system.IndexSet,
-    occupied_players: lightning_rod.system.IndexSet,
-    /// The pass on which each player's urgent column waited on generation and the player left
-    /// the urgent lane. Finished generation does not wake the lane, so it is tried again later.
-    urgent_waits: []?u64,
-    /// Where each player's look through its unsent columns stopped, and the pass it stopped in:
-    /// the pass's next round goes on from there instead of looking at the same columns again.
-    cohort_ranks: []CohortRank,
-    /// The columns whose frames light in memory had on their way when the pass first asked,
-    /// sorted, and that pass.
-    awaited_frames: []memory_light.Key,
-    awaited_count: usize = 0,
-    awaited_pass: u64 = 0,
-    passes: u64 = 0,
-    /// How long the other steps took since the last send, in nanoseconds: its floods may take as long.
-    spent: i96 = 0,
-    setup_players: lightning_rod.system.IndexSet,
-    publication_players: lightning_rod.system.IndexSet,
-    observers_index: SpatialIndex,
-    generation_updates: []chunks.Generation.Update,
-    epoch: u64 = 0,
-    pending: bool = true,
-    config: Configuration,
-    streams: []Stream,
-    senders: []Sender,
-    /// Each player's columns in the pass being published, and the packets around them.
-    batch_sizes: []u32,
-    batch_handles: []sessions.Handle,
-    /// A start and an end a player, of `batch_end_bytes` each.
-    batch_ends: [][2][batch_end_bytes]u8,
-    /// The tick the senders last took their turn at.
-    ticks_seen: u64 = 0,
-    /// Columns wait for a tick's batch: the tick wakes the thread for it.
-    waits_for_ticks: std.atomic.Value(bool) = .init(false),
-    order: chunk_horizon.Order,
-    recipients: []sessions.Handle,
-    tile_observers: []usize,
-    tile: ?Tile = null,
-    tile_watch: *chunks.Watch,
-    tile_revisions: []u64,
-    sent: []u64,
-    grid: chunk_horizon.Index,
-    visibility: Visibility,
-    /// The biome each player was last shown for sections kept from them.
-    biomes: []?u16,
-    dirty_words: std.DynamicBitSetUnmanaged,
-    next_player: usize = 0,
-    next_occupied_player: usize = 0,
-    /// The tiles reads found no current frame for, made next.
-    misses: Misses = .{},
-    /// Tiles reads have missed so far, so a pass knows its send missed one.
-    misses_counted: u64 = 0,
-    /// What makes the packets of the chunks sent here, one for each share of the connections, which
-    /// alone calls it.
-    stitchers: []stitching.Stitcher,
-    /// Read as a column is chosen, for whoever stitches it.
-    entity_data: chunk_encoding.BlockEntityData,
-    /// The slots of a chunk's players.
-    slots: []u16,
-    delivery: *delivery_cache.Workspace,
-    delivery_catalog: delivery_cache.Catalog,
-    /// By protocol implementation, the families it falls in, found when first asked, as the
-    /// catalog only knows its variants once configuration completes.
-    families: [protocol_wires.len]?Family = @splat(null),
-    light_pending: LightChanges,
-    /// Patched light being sent. Only the streaming thread touches it.
-    light_mail: *LightMail,
-    /// Holders of a patched column that are owed exactly its changed sections.
-    light_fresh: []bool,
-    /// Simulation thread. Something was put in the published mail during this tick.
-    light_mailed: bool = false,
-    changed: *lightning_rod.system.loop.Bell,
-    wake_pending: bool = false,
-    debug_slots: []streaming_debug.Slot = &.{},
-
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Streaming {
-        const self = try allocate(allocator, io, config, deps);
-        return self;
+        if (count == 0) return;
+        const cpu = self.cpu.repair.start();
+        defer cpu.end();
+        self.counts.behind.add(count);
+        std.sort.pdq(u32, self.behind[0..count], choosing, askedFirst);
+        var room = Preparing.blockBytes(self.deps.blocks);
+        const block = self.deps.sessions.reserveFrames(room) orelse {
+            self.counts.left.add(count);
+            return;
+        };
+        self.block_users[self.deps.sessions.log.frames.idOf(block)] = 1;
+        const most = @min(count, Repair.columns_max);
+        const repaired = for (self.behind[0..most], 0..) |slot, done| {
+            if (!try self.repairSlot(slot, block, &room)) break done;
+        } else most;
+        self.counts.repaired.add(repaired);
+        self.counts.left.add(count - repaired);
+        self.deps.sessions.trimFrames(block);
+        self.dropBlock(block);
     }
 
-    pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Streaming {
-        try config.work.validate(1, .{ .operations = 1 });
-        const turn = try config.work.maximum(1);
-        if (turn.operations > batch_max or turn.bytes != 0) return error.InvalidWorkLimits;
-        if (config.chunk_sections < 24 or config.chunk_sections > section_visibility_world.World.batch_max) return error.InvalidConfiguration;
-        const chunk_client = try deps.chunks.client(.{ .name = "streaming", .sections = config.chunk_sections });
-        if (config.fallback_biome < 0 or config.fallback_biome >= game_data.registry.biome_names.len) return error.UnsupportedBiome;
-
-        const metadata = try prepareMetadata(allocator, deps.chunks);
-        if (config.occlusion) deps.lighting.includeClassification(metadata);
-        const group_side: usize = deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side;
-        try deps.chunks.reserveGroups(allocator, (section_views.maximum_sections + 2 * (group_side - 1)) / group_side);
-        const self = try allocator.create(Streaming);
-        const streams = try allocator.alloc(Stream, deps.players.records.len);
-        const senders = try allocator.alloc(Sender, deps.players.records.len);
-        @memset(senders, .{});
-        const stitchers = try allocator.alloc(stitching.Stitcher, deps.sessions.shares.count);
-        for (stitchers) |*stitcher| stitcher.* = try .init(allocator, deps.packets, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks);
-        const batch_sizes = try allocator.alloc(u32, deps.players.records.len);
-        @memset(batch_sizes, 0);
-        const batch_handles = try allocator.alloc(sessions.Handle, deps.players.records.len);
-        const batch_bytes_buffer = try allocator.alloc([2][batch_end_bytes]u8, deps.players.records.len);
-
-        for (streams) |*stream| stream.* = .{};
-
-        const side: usize = @intCast((deps.players.config.render_distance + @as(i32, config.prefetch)) * 2 + 1);
-        // Per-column state covers every column the client may still hold, not only those delivered.
-        const grid = chunk_horizon.Index.init(@intCast(side));
-        assert(grid.width >= side);
-        const words = grid.words;
-        const sent = try allocator.alloc(u64, streams.len * words);
-        @memset(sent, 0);
-        const occluded = try allocator.alloc(u32, streams.len * grid.columns);
-        @memset(occluded, std.math.maxInt(u32));
-        const stale = try allocator.alloc(u32, occluded.len);
-        @memset(stale, 0);
-        const disclosed = try allocator.alloc(u32, occluded.len);
-        @memset(disclosed, 0);
-        const provisional = try allocator.alloc(bool, occluded.len);
-        @memset(provisional, false);
-        const truthful = try allocator.alloc(u32, occluded.len);
-        @memset(truthful, 0);
-        const near_revisions = try allocator.alloc(u64, streams.len);
-        @memset(near_revisions, 0);
-        const delivered_at = try allocator.alloc(u64, occluded.len);
-        @memset(delivered_at, 0);
-        const light_since = try allocator.alloc(u64, occluded.len);
-        @memset(light_since, 0);
-        const light_asked = try allocator.alloc(u64, occluded.len);
-        @memset(light_asked, std.math.maxInt(u64));
-        const light_revealed = try allocator.alloc(u32, occluded.len);
-        @memset(light_revealed, 0);
-        const biome_disclosed = try allocator.alloc(u32, occluded.len);
-        @memset(biome_disclosed, 0);
-        const light_receipts = try lighting.Receipts.init(allocator, occluded.len, deps.lighting.rules);
-        const refresh_bits = try allocator.alloc(u64, sent.len);
-        @memset(refresh_bits, 0);
-        if (config.geometry_memory < 4 * chunks.section_tables.Pages.page_bytes) return error.InvalidConfiguration;
-        const published = try allocator.create(Published);
-        published.* = .{
-            .geometry_pool = try .init(allocator, config.geometry_memory),
-            .geometry_sets = undefined,
-            .light_mail = try LightMail.create(allocator, streams.len),
-            .views = try allocator.alloc(View, streams.len),
-            .streams = try allocator.alloc(Snapshot, streams.len),
-            .sent = try allocator.alloc(u64, sent.len),
-            .occluded = try allocator.dupe(u32, occluded),
-            .dirty_words = try .initEmpty(allocator, sent.len),
-            .changed_views = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .dirty_streams = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-        };
-        for (&published.geometry_sets) |*set| set.* = try .init(allocator, &published.geometry_pool);
-        @memset(published.streams, .{});
-        @memset(published.sent, 0);
-        for (deps.players.records, published.views) |player, *view| view.* = View.capture(player);
-        for (deps.players.activeSlots()) |index| published.changed_views.insert(index);
-        self.* = .{
-            .floods = try .init(allocator, .{ .metrics = deps.metrics, .chunks = deps.chunks, .worlds = deps.worlds, .lighting = deps.lighting, .client = chunk_client, .classification = metadata }, streams.len, config.occlusion, side),
-            .occluded = occluded,
-            .stale = stale,
-            .disclosed = disclosed,
-            .provisional = provisional,
-            .truthful = truthful,
-            .truth_baker = try chunks.Prepared.Baker.init(allocator),
-            .truth_bytes = try allocator.alloc(u8, stitching.truthBytes(reach_sections_max)),
-            .truth_frame = .{ .header = undefined },
-            .near_revisions = near_revisions,
-            .delivered_at = delivered_at,
-            .light_since = light_since,
-            .light_asked = light_asked,
-            .light_revealed = light_revealed,
-            .painted = try allocator.dupe(u32, stale),
-            .biome_disclosed = biome_disclosed,
-            .light_receipts = light_receipts,
-            .refresh_bits = refresh_bits,
-            .pending_scratch = try allocator.alloc(u64, words),
-            .io = io,
-            .native_io = io,
-            .changed = deps.chunks.ready(),
-            .published = published,
-            .tracked_views = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
-            .views = try allocator.dupe(View, published.views),
-            .concealed_sections = try deps.metrics.counter(.{ .name = "streaming.concealed_sections", .description = "Sections encoded as uniform placeholders" }),
-            .acquired_chunks = try deps.metrics.counter(.{ .name = "streaming.acquired_chunks", .description = "Chunks acquired for streaming" }),
-            .encoded_packets = try deps.metrics.counter(.{ .name = "streaming.encoded_packets", .description = "Chunks sent, each for every player it is alike for" }),
-            .light_edit_counts = .{
-                .patched = try deps.metrics.counter(.{ .name = "streaming.light_edits.patched", .description = "Columns whose patched light sections were sent as they were patched" }),
-                .waited = try deps.metrics.counter(.{ .name = "streaming.light_edits.waited", .description = "Patched columns the hand-off had no room for, offered again next tick" }),
-                .unlit = try deps.metrics.counter(.{ .name = "streaming.light_edits.unlit", .description = "Columns whose stored light an edit took away" }),
-                .framed = try deps.metrics.counter(.{ .name = "streaming.light_edits.framed", .description = "Light updates read from the frames of a tile prepared again" }),
-                .relit_by_client = try deps.metrics.counter(.{ .name = "streaming.light_edits.relit_by_client", .description = "Holders of a patched column whose clients relight it from block changes" }),
-            },
-            .stalls = .{
-                .idle = try deps.metrics.counter(.{ .name = "streaming.stalls.idle", .description = "Batches with no pending work" }),
-                .epoch = try deps.metrics.counter(.{ .name = "streaming.stalls.epoch", .description = "Batches stopped by a simulation tick boundary" }),
-                .candidates = try deps.metrics.counter(.{ .name = "streaming.stalls.candidates", .description = "Batches that found no deliverable column" }),
-            },
-            .deliveries = .{
-                .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
-                .replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.replacements", .description = "Column replacements delivered to a recipient" }),
-                .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
-                .trailing = try deps.metrics.counter(.{ .name = "streaming.delivery.trailing", .description = "Columns sent from frames whose light trails their blocks" }),
-                .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
-                .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
-                .repeated_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.repeated_sections", .description = "Unchanged known sections repeated in column replacements" }),
-                .refresh_scans = try deps.metrics.counter(.{ .name = "streaming.delivery.refresh_scans", .description = "Horizon scans after disclosure changes" }),
-                .refresh_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.refresh_columns", .description = "Columns reconsidered by disclosure refresh scans" }),
-            },
-            .lighting_duration = try deps.metrics.timer(.{ .name = "streaming.lighting", .description = "Acquire and light chunk neighborhoods" }),
-            .lighting_cpu = try deps.metrics.timer(.{ .name = "streaming.lighting.cpu", .description = "CPU work acquiring and lighting chunk neighborhoods", .clock = .thread_cpu, .detailed = true }),
-            .encoding_duration = try deps.metrics.timer(.{ .name = "streaming.encoding", .description = "Put chunks in a parcel" }),
-            .publication = try deps.metrics.timer(.{ .name = "streaming.publication", .description = "Publish chunk packet batches" }),
-            .cpu = .{
-                .poll = try deps.metrics.timer(.{ .name = "streaming.poll.cpu", .description = "Complete chunk streaming poll", .clock = .thread_cpu }),
-                .synchronization = try deps.metrics.timer(.{ .name = "streaming.synchronization.cpu", .description = "Apply simulation changes and prepare observer sources", .clock = .thread_cpu, .detailed = true }),
-                .planning = try deps.metrics.timer(.{ .name = "streaming.planning.cpu", .description = "Plan chunk delivery and unloads", .clock = .thread_cpu, .detailed = true }),
-                .recipients = try deps.metrics.timer(.{ .name = "streaming.recipients.cpu", .description = "Group recipients for chunk delivery", .clock = .thread_cpu, .detailed = true }),
-                .geometry = try deps.metrics.timer(.{ .name = "streaming.geometry.cpu", .description = "Learn occlusion geometry from chunk snapshots", .clock = .thread_cpu, .detailed = true }),
-                .encoding = try deps.metrics.timer(.{ .name = "streaming.encoding.cpu", .description = "Put chunks in a parcel", .clock = .thread_cpu, .detailed = true }),
-                .publication = try deps.metrics.timer(.{ .name = "streaming.publication.cpu", .description = "Publish chunk packet batches", .clock = .thread_cpu, .detailed = true }),
-                .completion = try deps.metrics.timer(.{ .name = "streaming.completion.cpu", .description = "Record delivery and advance streaming cursors", .clock = .thread_cpu, .detailed = true }),
-                .visibility_publication = try deps.metrics.timer(.{ .name = "streaming.visibility_publication.cpu", .description = "Publish visibility to the simulation", .clock = .thread_cpu, .detailed = true }),
-                .light_updates = try deps.metrics.timer(.{ .name = "streaming.light_updates.cpu", .description = "Deliver incremental light changes", .clock = .thread_cpu, .detailed = true }),
-            },
-            .stitchers = stitchers,
-            .entity_data = undefined,
-            .slots = try allocator.alloc(u16, deps.players.records.len),
-            .delivery = config.delivery_workspace orelse try delivery_cache.Workspace.init(allocator),
-            .delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, deps.sessions.config.protocols),
-            .light_pending = try LightChanges.init(allocator, sent.len),
-            .light_mail = try LightMail.create(allocator, streams.len),
-            .light_fresh = try allocator.alloc(bool, streams.len),
-            .deps = deps,
-            .chunk_client = chunk_client,
-            .changed_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .background_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .occupied_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .urgent_waits = try allocator.alloc(?u64, streams.len),
-            .cohort_ranks = try allocator.alloc(CohortRank, streams.len),
-            .awaited_frames = try allocator.alloc(memory_light.Key, deps.lighting.framesAwaitedCapacity()),
-            .setup_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .publication_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .observers_index = try SpatialIndex.init(allocator, streams.len),
-            .generation_updates = try allocator.alloc(chunks.Generation.Update, streams.len),
-            .config = config,
-            .streams = streams,
-            .senders = senders,
-            .batch_sizes = batch_sizes,
-            .batch_handles = batch_handles,
-            .batch_ends = batch_bytes_buffer,
-            .order = try chunk_horizon.Order.init(allocator, @intCast((side - 1) / 2), deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side),
-            .biomes = try allocator.alloc(?u16, streams.len),
-            .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
-            .tile_observers = try allocator.alloc(usize, streams.len),
-            .tile_watch = try chunks.Watch.init(allocator, deps.chunks, group_side * group_side * section_views.maximum_sections),
-            .tile_revisions = try allocator.alloc(u64, group_side * group_side * section_views.maximum_sections),
-            .sent = sent,
-            .dirty_words = try .initEmpty(allocator, sent.len),
-            .grid = grid,
-            .visibility = .{
-                .reset = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-                .streams = try allocator.alloc(Snapshot, streams.len),
-                .sent = try allocator.alloc(u64, sent.len),
-                .occluded = try allocator.dupe(u32, occluded),
-                .changed = try allocator.alloc(u64, sent.len),
-                .changed_words = try lightning_rod.system.IndexSet.init(allocator, sent.len),
-                .grid = grid,
-                .radius = deps.players.config.render_distance,
-            },
-        };
-        for (deps.players.activeSlots()) |index| self.updateAudience(index);
-        @memset(self.visibility.streams, .{});
-        @memset(self.biomes, null);
-        @memset(self.visibility.sent, 0);
-        // What each block entity type sends is fixed from here: the reads are sized by it.
-        deps.blocks.seal();
-        self.entity_data = try .init(allocator, deps.chunks, deps.blocks);
-        // A batch at its bounds, every column for every player, has to fit the room sessions keep
-        // for one parcel, and so have the frames and block entities it names.
-        const batch = sessions.parcel.Writer.bytesFor(batchContent(batch_max, batch_max * self.views.len, self.views.len), deps.sessions.config.connections, self.stitchers.len);
-        const entities = if (deps.blocks.data_max == 0) @as(usize, 0) else chunk_encoding.BlockEntityData.bytes_max;
-        if (@max(batch, 2 * chunks.Light.maximum_bytes + chunks.Delivery.Column.bound, entities) > deps.sessions.parcelRoom()) return error.InvalidConfiguration;
-        for (self.stitchers, deps.sessions.stitchers[0..self.stitchers.len]) |*stitcher, *place| place.* = stitcher.interface();
-        try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
-        @memset(self.light_fresh, false);
-        @memset(self.urgent_waits, null);
-        @memset(self.cohort_ranks, .{});
-        // Light kept in memory scales with the player limit and with nothing else.
-        deps.lighting.setSink(.{ .context = self, .patched = lightPatched, .unlit = lightUnlit });
-        try deps.sessions.subscribeOutput(self.changed);
-        try deps.chunks.subscribeReady(self.changed);
-        deps.players.gateTeleports(players.Players.TeleportGate.init(Streaming, self, teleportReady));
-        // A tick places at most every player.
-        deps.inputs.reserve(deps.players.records.len);
-        self.delivery_catalog.metrics = .{
-            .stored_bytes = try deps.metrics.counter(.{ .name = "streaming.delivery.stored_bytes", .description = "Bundles of frames baked for a delivery and kept" }),
-        };
-        return self;
+    fn askedFirst(choosing: *const Choosing, a: u32, b: u32) bool {
+        return choosing.slots[a].asked < choosing.slots[b].asked;
     }
 
-    pub fn prepareMetadata(allocator: std.mem.Allocator, terrain: *chunks.Chunks) !*const chunks.classification.Index {
-        const properties = try section_visibility_world.World.createProperties(allocator);
-        const registered = terrain.registerClassification(allocator, properties, section_visibility_world.occluder_property, section_visibility_world.prepared_codec) catch |err| {
-            allocator.free(properties);
-            return err;
+    /// Makes a slot's frame again of the blocks and light in memory. What is not in memory has it
+    /// read again. False without room for it in the block.
+    fn repairSlot(self: *Streaming, slot: u32, block: *parcel.Block, room: *usize) !bool {
+        const entry = &self.choosing.slots[slot];
+        const frame = &self.preparing.frames[slot];
+        const column = entry.column;
+        const relit = entry.changed.light[0] | entry.changed.light[1] != 0;
+        var blocks: repairing.Blocks = .{};
+        if (!self.blocksOf(column, frame.count, &blocks)) {
+            // The frame kept may have its light behind for good, as nothing makes it again unasked.
+            self.askAgain(slot, entry.lit or relit);
+            return true;
+        }
+        var light: memory_light.Sections = undefined;
+        if (relit and !self.deps.lighting.storedLight(column.world, column.x, column.z, &light)) {
+            self.askAgain(slot, true);
+            return true;
+        }
+        const frames = &self.deps.sessions.log.frames;
+        const bytes = try self.repair.make(frames.whole(frame.bytes, self.frame_bytes), entry.changed, &blocks, &light);
+        const view = try self.reader.decode(bytes);
+        const all: u32 = @truncate((@as(u64, 1) << @intCast(frame.count)) - 1);
+        const entities = self.entity_data.read(.{ .world = column.world, .x = column.x, .z = column.z }, &view, all) catch |err| switch (err) {
+            error.ColumnExceedsPacket => {
+                self.tooLarge(slot);
+                self.askAgain(slot, entry.lit);
+                return true;
+            },
+            else => return err,
         };
-        if (registered.properties.ptr != properties.ptr) allocator.free(properties);
-        return registered;
+        const taken = bytes.len + entities.lengths.len + entities.bytes.len;
+        if (taken > room.*) return false;
+        room.* -= taken;
+        const data = lighting.Lighting.frameData(&view);
+        const kinds = blocks.kinds(frame.count, self.preparing.floods.geometry.properties);
+        frame.bytes = frames.put(block, bytes);
+        frame.entities = .{};
+        if (entities.lengths.len != 0) {
+            frame.entities = frames.put(block, entities.lengths);
+            if (entities.bytes.len != 0) frame.entities.length += frames.put(block, entities.bytes).length;
+        }
+        frame.sky = kinds.sky;
+        frame.stone = kinds.stone;
+        frame.light_version = null;
+        frame.light = data.masks;
+        frame.light_top = data.fullSkyTop();
+        frame.trailing = false;
+        entry.changed = .{};
+        self.dropFrame(slot);
+        frame.block = block;
+        self.holdFrame(slot, block);
+        return true;
     }
 
-    pub fn close(self: *Streaming, _: *lightning_rod.Closing) void {
-        self.releaseTile();
-        self.deps.sessions.unsubscribeOutput(self.changed);
-        self.deps.chunks.unsubscribeReady(self.changed);
+    /// The blocks of a column and the four beside it, false where one is not in memory.
+    fn blocksOf(self: *const Streaming, column: Column, count: usize, blocks: *repairing.Blocks) bool {
+        const loaded = self.deps.world_blocks orelse return false;
+        const minimum = (self.deps.worlds.get(column.world) orelse return false).dimension.minimumSection();
+        const offsets = [1][2]i32{.{ 0, 0 }} ++ Feeds.offsets;
+        for (offsets, 0..) |offset, at| for (0..count) |index| {
+            const place = loaded.place(column.world, column.x + offset[0], minimum + @as(i32, @intCast(index)), column.z + offset[1]) orelse return false;
+            const cells = loaded.view(place).blocks;
+            if (at == 0) blocks.column[index] = cells else blocks.beside[at - 1][index] = cells;
+        };
+        return true;
     }
+
+    // The tick's end: who is where, and what is wanted next.
+
+    pub fn endTick(self: *Streaming) !void {
+        // Light is patched for the edits of this tick, and goes to those who hold the columns still.
+        self.deps.lighting.finishTick();
+        const cpu = self.cpu.choose.start();
+        defer cpu.end();
+        self.look();
+        self.choosing.follow();
+        try self.sendMoves();
+        const room = self.lendBlocks();
+        if (!room) self.choosing.letGoStalled();
+        self.releaseSlots();
+        self.choosing.ask(room);
+        self.tellAsks();
+        self.preparing.endTick();
+    }
+
+    /// Where everybody is now, for whoever chooses, floods and generates for them.
+    fn look(self: *Streaming) void {
+        for (self.deps.players.activeSlots()) |player| self.tracked.insert(player);
+        var looks: usize = 0;
+        var updates: usize = 0;
+        var at: usize = 0;
+        while (at < self.tracked.count) {
+            const player = self.tracked.values()[at];
+            const record = self.deps.players.records[player];
+            const before = self.views[player];
+            var view: View = .capture(record);
+            const same = before.same(record);
+            if (!same) {
+                self.biomes[player] = null;
+                if (!std.meta.eql(before.handle, view.handle)) self.frontier_debug[player] = false;
+            }
+            view.frontier_debug = self.frontier_debug[player];
+            self.views[player] = view;
+            if (before.teleport_id != view.teleport_id) self.visibility.streams[player].prepared_teleport = 0;
+            const place = self.placeOf(view);
+            const anew = place != null and (!same or !before.ready);
+            if (anew) self.choosing.answers[player].radius = -1;
+            self.choosing.placed(player, place, anew, record.batches_received);
+            const eye: Eye = if (place) |to| .{
+                .world = to.world,
+                .point = to.point,
+                .center = to.center,
+                .radius = to.radius,
+                .there = true,
+                .hides = to.hides,
+                .frontier = view.frontier_debug,
+            } else .{};
+            if (anew or !std.meta.eql(eye, self.eyes[player])) {
+                self.eyes[player] = eye;
+                self.looks.players[looks] = @intCast(player);
+                self.looks.eyes[looks] = eye;
+                self.looks.anew[looks] = anew;
+                looks += 1;
+            }
+            if (!same or before.ready != view.ready or !std.meta.eql(before.center, view.center) or before.view_distance != view.view_distance) {
+                self.generation_updates[updates] = .{ .player = player, .interest = if (place) |to| .{ .world = to.world, .x = to.center.x, .z = to.center.z, .radius = @intCast(to.radius + 1) } else null };
+                updates += 1;
+            }
+            // Whoever is gone was seen to be: nothing more comes of it until its slot is another's.
+            if (record.handle == null) self.gone(player) else at += 1;
+        }
+        self.preparing.look(self.looks.players[0..looks], self.looks.eyes[0..looks], self.looks.anew[0..looks]);
+        self.deps.chunks.generation.updateMany(self.generation_updates[0..updates]);
+    }
+
+    fn gone(self: *Streaming, player: usize) void {
+        self.closeStream(player);
+        self.tracked.remove(player);
+    }
+
+    fn placeOf(self: *const Streaming, view: View) ?Place {
+        if (view.handle == null or !view.ready) return null;
+        const dimension = (self.deps.worlds.get(view.world) orelse return null).dimension;
+        const eye = view.eyeSection();
+        return .{
+            .world = view.world,
+            .center = view.center,
+            .radius = self.deliveryFor(view.view_distance),
+            .count = @intCast(dimension.sectionCount()),
+            .eye = .{ eye.x, eye.y - dimension.minimumSection(), eye.z },
+            .point = view.eyePoint(),
+            .hides = self.config.occlusion and view.occlusion,
+        };
+    }
+
+    /// What left whoever moved is unloaded, then they are told where their columns are now.
+    fn sendMoves(self: *Streaming) !void {
+        for (self.choosing.unloads[0..self.choosing.unload_count]) |unload| try self.sendTo(unload.player, writeUnload, .{unload.at});
+        for (self.tracked.values()) |player| {
+            const view = self.views[player];
+            const place = self.choosing.places[player] orelse {
+                self.closeStream(player);
+                continue;
+            };
+            const stream = &self.visibility.streams[player];
+            const handle = view.handle.?;
+            const opened = stream.generation != handle.generation or stream.life != view.life or stream.world != view.world;
+            if (opened) {
+                const dimension = self.deps.worlds.get(view.world).?.dimension;
+                stream.* = .{ .generation = handle.generation, .life = view.life, .world = view.world, .minimum_section = dimension.minimumSection(), .section_count = dimension.sectionCount() };
+                self.announced[player] = false;
+            }
+            if (opened or !std.meta.eql(stream.center, place.center)) {
+                stream.center = place.center;
+                self.reset.insert(player);
+                try self.sendTo(player, writeViewCenter, .{place.center});
+            }
+            stream.view_distance = place.radius - @as(i32, self.config.prefetch);
+            if (!self.announced[player] and view.placed) {
+                self.announced[player] = true;
+                try self.sendTo(player, writeTerrainReady, .{});
+            }
+        }
+    }
+
+    fn closeStream(self: *Streaming, player: usize) void {
+        if (self.visibility.streams[player].generation == 0) return;
+        self.visibility.streams[player] = .{};
+        self.reset.insert(player);
+    }
+
+    fn sendTo(self: *Streaming, player: usize, comptime encode: anytype, arguments: anytype) !void {
+        const view = self.views[player];
+        self.deps.packets.sendPacket(encode, view.protocol, view.handle.?, arguments, 32) catch |err| switch (err) {
+            error.Closed => {},
+            else => return err,
+        };
+    }
+
+    /// Keeps blocks lent for the frames to come. False when there is no memory for one.
+    fn lendBlocks(self: *Streaming) bool {
+        while (self.lent < Preparing.lent_max) : (self.lent += 1) {
+            const block = self.deps.sessions.reserveFrames(Preparing.blockBytes(self.deps.blocks)) orelse return false;
+            self.block_users[self.deps.sessions.log.frames.idOf(block)] = 1;
+            self.preparing.lend(block);
+        }
+        return true;
+    }
+
+    // What the tick changes.
+
+    /// Simulation thread, as edits are written. A client that sees the section was told by
+    /// `block_changes`. One it is hidden from, or whose blocks are not in memory, is sent it again
+    /// once it is seen, and a frame on its way is behind.
+    fn blocksChanged(self: *Streaming, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
+        assert(edits.len == previous.len);
+        if (!self.inWorld(section)) return;
+        self.preparing.blocksChanged(section, edits, previous);
+        const there = self.inMemory(section);
+        self.sectionChanged(section, there);
+        // An edit that hides or shows blocks of the sections beside changes what is sent of those.
+        const table = self.repair.baking.table;
+        var beside: [6]bool = @splat(false);
+        for (edits, previous) |edit, old| {
+            if ((table[edit.state] ^ table[old]) & section_hull.occluder == 0) continue;
+            const cell = [3]u16{ edit.index % 16, edit.index / 256, edit.index / 16 % 16 };
+            for (cell, 0..) |along, axis| {
+                if (along == 0) beside[axis * 2] = true;
+                if (along == 15) beside[axis * 2 + 1] = true;
+            }
+        }
+        for (beside, 0..) |some, side| {
+            if (!some) continue;
+            var other = section;
+            const step: i32 = if (side % 2 == 0) -1 else 1;
+            switch (side / 2) {
+                0 => other.x += step,
+                1 => other.y += step,
+                else => other.z += step,
+            }
+            if (self.inWorld(other)) self.sectionChanged(other, there and self.inMemory(other));
+        }
+    }
+
+    pub fn inWorld(self: *const Streaming, section: chunks.Section) bool {
+        const dimension = (self.deps.worlds.get(section.world) orelse return false).dimension;
+        const offset = section.y - dimension.minimumSection();
+        return offset >= 0 and offset < dimension.sectionCount();
+    }
+
+    fn inMemory(self: *const Streaming, section: chunks.Section) bool {
+        const loaded = self.deps.world_blocks orelse return false;
+        return loaded.place(section.world, section.x, section.y, section.z) != null;
+    }
+
+    /// What is sent of a section changed. `told` if whoever sees it is told of the blocks.
+    pub fn sectionChanged(self: *Streaming, section: chunks.Section, told: bool) void {
+        const column: Column = .{ .world = section.world, .x = section.x, .z = section.z };
+        const holders = self.choosing.holdersAt(column) orelse return;
+        const minimum = self.deps.worlds.get(section.world).?.dimension.minimumSection();
+        const bit = @as(u32, 1) << @intCast(section.y - minimum);
+        const at: Position = .{ .x = section.x, .z = section.z };
+        self.choosing.changedIn(column, .{ .blocks = bit });
+        for (holders, 0..) |word, index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const player = index * 64 + @ctz(bits);
+                if (told and self.choosing.occluded[self.choosing.index(player, at)] & bit == 0) continue;
+                self.choosing.outdate(player, at, bit);
+            }
+        }
+    }
+
+    /// Simulation thread, from the lighting service. Patches changed these sections of a column.
+    /// Whoever holds it is sent them where its client can't tell itself, or owed all its light where
+    /// they do not go on what it holds.
+    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32, beside: [4]u32) void {
+        const self: *Streaming = @ptrCast(@alignCast(raw));
+        const column: Column = .{ .world = world, .x = x, .z = z };
+        const at: Position = .{ .x = x, .z = z };
+        const holders = self.choosing.holdersAt(column) orelse return;
+        self.choosing.changedIn(column, .{ .light = sections });
+        for (holders) |word| {
+            if (word != 0) break;
+        } else return;
+        var light: memory_light.Sections = undefined;
+        if (!self.deps.lighting.storedLight(world, x, z, &light)) return self.oweLight(column);
+        const count = self.deps.worlds.get(world).?.dimension.sectionCount() + 2;
+        var stored: [4]memory_light.Sections = undefined;
+        var neighbours: [4]?*const memory_light.Sections = undefined;
+        for (&stored, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
+            neighbour.* = if (self.deps.lighting.storedLight(world, x + offset[0], z + offset[1], held)) held else null;
+        }
+        const feeds: Feeds = .of(sections, beside, count, &light, neighbours);
+        var target_count: usize = 0;
+        for (holders, 0..) |word, index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const player: u32 = @intCast(index * 64 + @ctz(bits));
+                if (!self.views[player].same(self.deps.players.records[player]) or !self.owesLight(player, at, sections, &feeds)) continue;
+                const held = self.choosing.index(player, at);
+                const occluded = self.choosing.occluded[held];
+                // Sections it sees that it lacks come with the column again, and all its light then.
+                if (self.choosing.stale[held] & ~occluded != 0) {
+                    self.owe(player, at);
+                    continue;
+                }
+                self.light_targets[target_count] = .{ .player = player, .occluded = occluded };
+                target_count += 1;
+            }
+        }
+        const targets = self.light_targets[0..target_count];
+        std.sort.pdq(LightTarget, targets, {}, occludedFirst);
+        var first: usize = 0;
+        while (first < targets.len) {
+            var end = first + 1;
+            while (end < targets.len and targets[end].occluded == targets[first].occluded) end += 1;
+            self.sendLight(at, sections, count, &light, targets[first..end]) catch |err| {
+                // They are sent all of it with the column.
+                std.log.warn("event=light_update_failed world={d} x={d} z={d} reason={t}", .{ world, x, z, err });
+                for (targets[first..end]) |target| self.owe(target.player, at);
+            };
+            first = end;
+        }
+    }
+
+    fn occludedFirst(_: void, a: LightTarget, b: LightTarget) bool {
+        return if (a.occluded != b.occluded) a.occluded < b.occluded else a.player < b.player;
+    }
+
+    /// Sections of a column's light to players the same of its sections are hidden from.
+    fn sendLight(self: *Streaming, at: Position, sections: [2]u32, count: usize, light: *const memory_light.Sections, to: []const LightTarget) !void {
+        const occluded = to[0].occluded;
+        const selection = (~occluded << 1 | 1 | @as(u32, 1) << @intCast(count - 1)) & (sections[0] | sections[1]) & ((@as(u32, 1) << @intCast(count)) - 1);
+        // All of it is hidden from them. Showing it sends its light.
+        if (selection == 0) return;
+        var masks: [2]u32 = .{ 0, 0 };
+        for (&masks, sections, 0..) |*mask, changed, layer| {
+            var bits = changed;
+            while (bits != 0) : (bits &= bits - 1) {
+                // A dense section holds more than one level, so some cell is lit.
+                const lit = switch (light.light[layer][@ctz(bits)]) {
+                    .uniform => |level| level != 0,
+                    .dense => true,
+                };
+                if (lit) mask.* |= bits & -%bits;
+            }
+        }
+        var data: lighting.Data = .{ .source = .{ .patched = light }, .count = count, .masks = masks, .disclosure = ~occluded, .selection = selection };
+        var update = self.light_receipts.capture(data);
+        var retained: [2]u32 = @splat(std.math.maxInt(u32));
+        for (to, self.targets[0..to.len]) |target, *recipient| {
+            const known = self.light_receipts.retained(self.choosing.index(target.player, at), update);
+            for (&retained, known) |*bits, held| bits.* &= held;
+            const view = self.views[target.player];
+            recipient.* = .{ .handle = view.handle.?, .protocol = view.protocol };
+        }
+        // A section only the other layer changed in keeps the client's copy of this one.
+        for (&retained, &update.selected, sections) |*kept, *selected, changed| {
+            kept.* |= selection & ~changed;
+            selected.* &= ~kept.*;
+        }
+        data.retained = retained;
+        try self.deps.packets.fanout(lighting.writeUpdate, self.targets[0..to.len], .{ at.x, at.z, data }, light_update_header + data.encodedSize(), self.delivered[0..to.len]);
+        for (to) |target| self.light_receipts.apply(self.choosing.index(target.player, at), update);
+    }
+
+    /// Simulation thread, from the lighting service. No patch could follow an edit, so the light of the
+    /// nine columns around it is gone from memory.
+    fn lightUnlit(raw: *anyopaque, world: u32, x: i32, z: i32) void {
+        const self: *Streaming = @ptrCast(@alignCast(raw));
+        for (0..9) |offset| self.oweLight(.{
+            .world = world,
+            .x = std.math.add(i32, x, @as(i32, @intCast(offset % 3)) - 1) catch continue,
+            .z = std.math.add(i32, z, @as(i32, @intCast(offset / 3)) - 1) catch continue,
+        });
+    }
+
+    /// A column's light changed, and which of it is not known.
+    fn oweLight(self: *Streaming, column: Column) void {
+        const holders = self.choosing.holdersAt(column) orelse return;
+        const count = (self.deps.worlds.get(column.world) orelse return).dimension.sectionCount();
+        self.choosing.changedIn(column, .{ .light = @splat(lightSections(count)) });
+        const at: Position = .{ .x = column.x, .z = column.z };
+        for (holders, 0..) |word, index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const player = index * 64 + @ctz(bits);
+                if (self.owesLight(player, at, @splat(std.math.maxInt(u32)), null)) self.owe(player, at);
+            }
+        }
+    }
+
+    fn owe(self: *Streaming, player: usize, at: Position) void {
+        const slot = self.choosing.grid.bit(player, at);
+        self.light_owed[slot.word] |= slot.mask;
+        self.choosing.want(player, at);
+    }
+
+    /// Whether a holder's client is owed a column's changed light. Vanilla sends it only where the
+    /// column is on the border of what a player holds (ChunkMap.isChunkOnTrackedBorder): a client
+    /// relights the rest itself from the block changes it is sent. A client holds a section hidden
+    /// from its player as air lit 0, so it relights a changed section beside one wrongly only where
+    /// the hidden section's face feeds it (`Feeds`): then it is owed too. Without `feeds`, which
+    /// sections changed and what feeds them is not known, so any hidden section in the column or
+    /// one beside it owes it.
+    fn owesLight(self: *const Streaming, player: usize, at: Position, changed: [2]u32, feeds: ?*const Feeds) bool {
+        for (0..9) |offset| {
+            if (offset == 4) continue;
+            if (!self.choosing.hasSent(player, .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 })) return true;
+        }
+        // Light section i lies over block section i - 1, and those beyond the world are never hidden.
+        const hidden = self.hiddenLight(player, at);
+        const known = feeds orelse {
+            if (hidden != 0) return true;
+            for (Feeds.offsets) |offset| {
+                if (self.hiddenLight(player, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) != 0) return true;
+            }
+            return false;
+        };
+        // The changed sections the client holds, relit from what lies beside them.
+        const shown = (changed[0] | changed[1]) & ~hidden;
+        if (shown & ((hidden & known.down) >> 1) != 0) return true;
+        if (shown & ((hidden & known.up) << 1) != 0) return true;
+        for (Feeds.offsets, known.sides) |offset, side| {
+            if (shown & side & self.hiddenLight(player, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) != 0) return true;
+        }
+        return false;
+    }
+
+    /// The light sections over the sections of a column hidden from a player.
+    fn hiddenLight(self: *const Streaming, player: usize, at: Position) u32 {
+        return (self.choosing.occluded[self.choosing.index(player, at)] & self.choosing.places[player].?.all()) << 1;
+    }
+
+    // Placing players.
 
     fn teleportReady(self: *Streaming, player: *const players.Players.Player) bool {
         const handle = player.handle.?;
@@ -1231,1950 +1319,54 @@ pub const Streaming = struct {
         return ready;
     }
 
-    fn placementReady(self: *const Streaming, index: usize) bool {
-        const view = self.views[index];
-        const stream = self.streams[index];
-        return view.handle != null and view.ready and stream.generation == view.handle.?.generation and stream.life == view.life and
-            stream.delivered != 0 and stream.setup == .streaming and std.meta.eql(stream.center, view.center) and self.occupiedColumn(index) == null;
-    }
-
-    pub fn attachDebug(self: *Streaming, slots: []streaming_debug.Slot) void {
-        assert(self.debug_slots.len == 0 and slots.len != 0);
-        self.debug_slots = slots;
-    }
-
-    pub fn debugFrontier(self: *Streaming, handle: sessions.Handle, enabled: bool) bool {
-        self.published.mutex.lockUncancelable(self.native_io);
-        defer self.published.mutex.unlock(self.native_io);
-        if (handle.index >= self.published.views.len) return false;
-        const view = &self.published.views[handle.index];
-        if (!std.meta.eql(view.handle, handle)) return false;
-        if (view.frontier_debug == enabled) return true;
-        view.frontier_debug = enabled;
-        self.published.changed_views.insert(handle.index);
-        self.published.updated = true;
-        self.changed.set(self.native_io);
-        return true;
-    }
-
-    pub fn requestDebug(self: *Streaming, index: usize, handle: sessions.Handle, world: u32, life: u32) void {
-        self.published.mutex.lockUncancelable(self.native_io);
-        const slot = &self.debug_slots[index];
-        if (!std.meta.eql(slot.handle, handle) or slot.world != world or slot.life != life) slot.* = .{};
-        slot.handle = handle;
-        slot.world = world;
-        slot.life = life;
-        slot.requested = true;
-        self.published.updated = true;
-        self.published.mutex.unlock(self.native_io);
-        self.changed.set(self.native_io);
-    }
-
-    pub fn readDebug(self: *Streaming, index: usize, handle: sessions.Handle, world: u32, life: u32, output: *streaming_debug.Snapshot) bool {
-        self.published.mutex.lockUncancelable(self.native_io);
-        defer self.published.mutex.unlock(self.native_io);
-        const slot = &self.debug_slots[index];
-        if (!slot.ready or !std.meta.eql(slot.handle, handle) or slot.world != world or slot.life != life) return false;
-        output.* = slot.snapshot;
-        return true;
-    }
-
-    pub fn clearDebug(self: *Streaming, index: usize) void {
-        self.published.mutex.lockUncancelable(self.native_io);
-        defer self.published.mutex.unlock(self.native_io);
-        self.debug_slots[index] = .{};
-    }
-
-    /// What the clients were sent, as the tick reads it until the next capture.
-    pub fn captureVisibility(self: *Streaming) void {
-        self.visibility.capture(self.published, self.native_io);
-    }
-
-    pub fn endTick(self: *Streaming, completed: bool) void {
-        if (!completed) {
-            return;
-        }
-        // What the terrain thread prepared is sent as the tick ends, after what the tick sent. The
-        // next tick sees what the clients were sent by then, as vanilla pairs a column's entities
-        // with a player at the step 9 after it was sent.
-        self.captureVisibility();
-        // Stored light is patched for the edits of this tick. The sections that changed
-        // and the columns no patch could follow arrive through the sink, which puts them
-        // in the published mail.
-        self.deps.lighting.finishTick();
-        const published = self.published;
-        published.mutex.lockUncancelable(self.native_io);
-        defer published.mutex.unlock(self.native_io);
-        published.releaseGeometry();
-        // Disk work for the light store wakes the terrain thread as well.
-        var changed = self.light_mailed or !self.deps.lighting.memoryIdle() or self.waits_for_ticks.load(.acquire);
-        published.ticks += 1;
-        self.light_mailed = false;
-        for (self.deps.players.activeSlots()) |index| self.tracked_views.insert(index);
-        var view_index: usize = 0;
-        while (view_index < self.tracked_views.count) {
-            const index = self.tracked_views.indices[view_index];
-            const player = self.deps.players.records[index];
-            const view = &published.views[index];
-            if (player.handle == null) self.tracked_views.remove(index) else view_index += 1;
-            var current = View.capture(player);
-            current.frontier_debug = std.meta.eql(view.handle, current.handle) and view.frontier_debug;
-            if (!std.meta.eql(view.*, current)) {
-                // Prepared for the world and life the player has left, it is not for them now.
-                if (view.handle != null and std.meta.eql(view.handle, current.handle) and (view.world != current.world or view.life != current.life))
-                    self.deps.sessions.forgetBackground(index);
-                view.* = current;
-                published.changed_views.insert(index);
-                changed = true;
-            }
-        }
-        published.updated = published.updated or changed;
-        published.epoch = self.deps.sessions.backgroundEpoch() + 1;
-        self.wake_pending = changed;
-    }
-
-    pub fn publish(self: *Streaming) void {
-        if (!self.wake_pending) return;
-        self.wake_pending = false;
-        self.changed.set(self.io);
-    }
-
-    /// The producer's steps, each on its own so a tick may come between them: a tile's window
-    /// copied, or the blocks around a column whose light was handed, then the tile solved, then
-    /// the frames kept.
-    pub const Produce = enum { copy, solve, publish };
-
-    /// A pass: the producer's steps, then the send that reads what they made.
-    pub fn poll(self: *Streaming, io: std.Io) !bool {
-        var produced = false;
-        for (std.enums.values(Produce)) |stage| produced = try self.produce(stage) or produced;
-        return try self.send(io) or produced;
-    }
-
-    /// A tile is made every pass, just before the send that reads it: edits restart a flood each
-    /// tick and stale a tile made a pass ahead, so either a pass that waited for idle or one that
-    /// made tiles after sending would never send a column a player keeps editing. A send that
-    /// found a column with no frame has its tile made by the next pass, which comes at once.
-    /// Answers whether the step did anything.
-    pub fn produce(self: *Streaming, stage: Produce) !bool {
-        const cpu = self.cpu.poll.start();
-        defer cpu.end();
-        if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
-        const progressed = switch (stage) {
-            .copy => try self.copy(),
-            // Copied and solved is not yet made: the frames are kept, or not, by the publish after.
-            .solve => solve: {
-                _ = try self.deps.lighting.solveTile();
-                break :solve false;
-            },
-            .publish => try self.publishHeld(),
-        };
-        if (progressed) self.changed.set(self.io);
-        return progressed;
-    }
-
-    /// Sends what the producer made ready. Answers whether it did anything.
-    pub fn send(self: *Streaming, io: std.Io) !bool {
-        const began = std.Io.Clock.now(.awake, io);
-        const cpu = self.cpu.poll.start();
-        defer cpu.end();
-        defer self.floods.report();
-        if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
-        defer self.deps.sessions.retryBackground(self.epoch);
-        const turn = self.config.work.maximum(1) catch unreachable;
-        const misses = self.misses_counted;
-        const mail = self.light_mail;
-        const epoch = self.epoch;
-        const sent = try self.sendBatch(io, turn.operations);
-        const flooded = try self.floods.run(io, turn.operations, self.spent + began.durationTo(std.Io.Clock.now(.awake, io)).nanoseconds);
-        self.spent = 0;
-        self.takeAnswers();
-        self.pending = self.pending or flooded or self.floods.waiting.count != 0;
-        // Mail taken is light owed that the light step sends, as is light owed that a send under
-        // the tick before voided, which the epoch taken now lets it send again.
-        const progressed = sent or flooded or self.misses_counted != misses or self.light_mail != mail or (self.epoch != epoch and !self.lightSettled());
-        self.waits_for_ticks.store(self.pending, .release);
-        if (progressed) self.changed.set(io);
-        return progressed;
-    }
-
-    /// The first step: what the window is to hold next, so a stored world is only read: nothing is
-    /// made or checked ahead of a read. Frames made from light the tick handed come first: they
-    /// cost no solve, and a tile they are of is left for them meanwhile. Then the tile of a column
-    /// the tick waits on for light, then the flood's, then deliveries' in the order they missed.
-    /// One tile is in hand at a time, as the solver has one window and a tile left half loaded for
-    /// another would be loaded again, unless part of its window is being generated: generation goes
-    /// on without it. Whether it finished anything: what it copied is finished by the publish.
-    fn copy(self: *Streaming) !bool {
-        // What the window holds is made first.
-        if (self.deps.lighting.held != null) return false;
-        // Every frame light was handed for is made in the pass, before the next tick's edits near it
-        // can leave its light stale: one a pass would trail a spot edited every tick forever.
-        var made = false;
-        while (true) switch (try self.deps.lighting.copyHanded()) {
-            .none => break,
-            .waiting => return made,
-            .dropped => made = true,
-            // One whose blocks around wait to be written is handed again once they are.
-            .copied => if (try self.publishHeld()) {
-                made = true;
-            } else return made,
-        };
-        if (made) return true;
-        if (self.floods.producing == null) {
-            if (try self.deps.lighting.waitingTile()) |column| {
-                self.floods.producing = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied } };
-            } else if (self.floods.named != null and !try self.deps.lighting.windowGenerating(self.floods.named.?.world, self.floods.named.?.at.x * warm_tile, self.floods.named.?.at.z * warm_tile)) {
-                self.floods.producing = self.floods.named;
-                self.floods.named = null;
-            } else if (self.misses.count != 0) {
-                self.floods.producing = self.misses.entries[0];
-                self.misses.count -= 1;
-                std.mem.copyForwards(Producing, self.misses.entries[0..self.misses.count], self.misses.entries[1 .. self.misses.count + 1]);
-            } else return false;
-        }
-        const held = self.floods.producing.?;
-        const world = self.deps.worlds.get(held.world) orelse {
-            self.letGoProducing();
-            return true;
-        };
-        const x = held.at.x * warm_tile;
-        const z = held.at.z * warm_tile;
-        // Its frames come from light the tick handed.
-        if (self.deps.lighting.handedIn(held.world, x, z)) {
-            self.letGoProducing();
-            return true;
-        }
-        const status = (try self.deps.lighting.copyTile(held.world, x, z, world.dimension, held.priority)) orelse return false;
-        switch (status) {
-            // Its window still loads: the same tile again.
-            .pending => return false,
-            // Made since it was missed, or its frames are current again once its window is written.
-            .kept => {
-                self.letGoProducing();
-                return true;
-            },
-            // Generation goes on without it. The read that missed it misses again once it is done.
-            // A stalled flood waits while its tile is held, so its tile is tried again once it is,
-            // and what others missed is made meanwhile.
-            .generating => {
-                if (held.flood and self.floods.named == null) self.floods.named = held;
-                self.letGoProducing();
-                return true;
-            },
-            .dirty => unreachable,
-        }
-    }
-
-    /// The last step: the frames made of what the window held kept.
-    fn publishHeld(self: *Streaming) !bool {
-        const published = (try self.deps.lighting.publishHeld()) orelse return false;
-        switch (published) {
-            // Its frames were made, unless something around it waits to be written.
-            .handed => |done| return done != null,
-            .tile => |status| switch (status) {
-                .kept => {
-                    self.letGoProducing();
-                    return true;
-                },
-                // An edit came while it was made: the same tile again.
-                .dirty => return false,
-                .pending, .generating => unreachable,
-            },
-        }
-    }
-
-    /// The tiles of the columns a pass found no current frame for, made one a pass in the order they
-    /// were missed. One that finds no room is missed again at the next read of its column, which
-    /// waits meanwhile, so the room bounds work deferred and never loses any.
-    const Misses = struct {
-        entries: [batch_max]Producing = undefined,
-        count: usize = 0,
-    };
-
-    /// Passes start at 1, so the zero pass marks a rank no pass left.
-    const CohortRank = struct { pass: u64 = 0, rank: usize = 0 };
-
-    /// Who answers a read that found no current frame.
-    const Answer = enum {
-        /// Light in memory, asked again once the tick ends, which answers it.
-        memory,
-        /// The producer, which lets its tile go once its frames are kept or it is done with it.
-        producer,
-        /// Nobody yet: the producer's list is full.
-        none,
-    };
-
-    /// A read found no current frame for a column: it is made from light in memory, or else its
-    /// tile is.
-    fn missed(self: *Streaming, player: usize, world: u32, column: Position) Answer {
-        if (self.deps.lighting.frameComing(world, column.x, column.z)) return .memory;
-        const at: Position = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) };
-        if (self.floods.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return .producer;
-        for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, at)) return .producer;
-        if (self.misses.count == self.misses.entries.len) return .none;
-        self.misses.entries[self.misses.count] = .{ .world = world, .at = at, .priority = .{ .player = player } };
-        self.misses.count += 1;
-        self.misses_counted += 1;
-        return .producer;
-    }
-
-    /// The light a player is owed of a column whose frame is behind waits for whoever answers,
-    /// unread until then: read again each pass, the same frame was read for every pass until its
-    /// remake landed, most of the terrain thread's reads.
-    fn awaitFrame(self: *Streaming, player: usize, world: u32, at: Position) void {
-        switch (self.missed(player, world, at)) {
-            .memory => self.light_asked[self.columnIndex(player, at)] = self.ticks_seen,
-            .producer => {
-                const slot = self.sentIndex(player, at);
-                self.light_pending.waiting[slot.word] |= slot.mask;
-            },
-            .none => {},
-        }
-    }
-
-    /// Frames of these columns were kept, or the producer is done with them: whoever waited on
-    /// them for light they are owed reads them again.
-    fn framesAnswered(self: *Streaming, world: u32, x: i32, z: i32, side: i32) void {
-        if (self.light_pending.words.count == 0) return;
-        for (0..@intCast(side * side)) |index| {
-            const at: Position = .{ .x = x + @rem(@as(i32, @intCast(index)), side), .z = z + @divFloor(@as(i32, @intCast(index)), side) };
-            var nearby = self.visibleObservers(self.views, world, at.x, at.z);
-            while (nearby.next()) |player| {
-                const slot = self.sentIndex(player, at);
-                self.light_pending.waiting[slot.word] &= ~slot.mask;
-            }
-        }
-    }
-
-    /// The producer is done with its tile, whatever became of it.
-    fn letGoProducing(self: *Streaming) void {
-        const held = self.floods.producing.?;
-        self.floods.producing = null;
-        self.framesAnswered(held.world, held.at.x * warm_tile, held.at.z * warm_tile, warm_tile);
-    }
-
-    fn sendBatch(self: *Streaming, _: std.Io, maximum_items: usize) !bool {
-        defer self.deps.lighting.releaseDelivery();
-        {
-            const cpu = self.cpu.synchronization.start();
-            defer cpu.end();
-            const changed = &self.changed_players;
-            changed.clear();
-            self.published.mutex.lockUncancelable(self.native_io);
-            self.epoch = self.published.epoch;
-            // The changed sections, taken whole: the simulation writes the other set meanwhile.
-            var geometry_overflow = false;
-            var reading: ?*GeometryChange.Set = null;
-            if (self.geometry_revision != self.published.geometry_revision) {
-                if (self.published.takeGeometry()) |taken| {
-                    self.geometry_revision = self.published.geometry_revision;
-                    geometry_overflow = taken.overflow;
-                    reading = taken.set;
-                } else self.pending = true; // The set read last is emptied as the tick ends.
-            }
-            // Read whatever this pass does, so the simulation may empty it at its next turn.
-            defer if (reading != null) {
-                self.published.mutex.lockUncancelable(self.native_io);
-                self.published.geometry_reading = .done;
-                self.published.mutex.unlock(self.native_io);
-            };
-            self.pending = self.pending or self.published.updated;
-            self.published.updated = false;
-            const ticks = self.published.ticks - self.ticks_seen;
-            self.ticks_seen = self.published.ticks;
-            // The mail is taken whole once the last one is dealt with, so that patches of
-            // one section are sent in the order they were made.
-            if (self.light_mail.empty() and !self.published.light_mail.empty()) {
-                self.light_mail.clear();
-                std.mem.swap(*LightMail, &self.light_mail, &self.published.light_mail);
-            }
-            if (!self.pending) {
-                self.published.mutex.unlock(self.native_io);
-                self.stalls.idle.add(1);
-                return false;
-            }
-            for (self.published.changed_views.values()) |index| {
-                const previous = &self.views[index];
-                const current = self.published.views[index];
-                self.background_players.insert(index);
-                if (!std.meta.eql(previous.handle, current.handle) or previous.world != current.world or previous.ready != current.ready or !std.meta.eql(previous.center, current.center) or previous.view_distance != current.view_distance or (current.handle != null and !self.observers_index.contains(index))) {
-                    changed.insert(index);
-                }
-                self.updateView(index, current);
-                self.occupied_players.insert(index);
-                self.setup_players.insert(index);
-                self.publication_players.insert(index);
-            }
-            self.published.changed_views.clear();
-            self.published.mutex.unlock(self.native_io);
-            for (self.background_players.values()) |index| {
-                self.senders[index].pace(self.views[index], ticks, self.config.column_rate);
-                self.senders[index].planned = 0;
-            }
-            const taken: ?*GeometryChange.Set = if (geometry_overflow) null else reading;
-            if (geometry_overflow) try self.floods.blocksChanged(null);
-            var each: ?GeometryChange.Walk = if (taken) |set| .init(set) else null;
-            while (if (each) |*walk| walk.next() else null) |change| {
-                const section = change.section;
-                const dimension = self.deps.worlds.get(section.world).?.dimension;
-                const offset = section.y - dimension.minimumSection();
-                if (offset < 0 or offset >= dimension.sectionCount()) continue;
-                var nearby = self.observers_index.query(.{ .world = section.world, .x = section.x, .z = section.z }, self.deliveryRadius() + 1);
-                while (nearby.next()) |index| {
-                    if (self.views[index].world != section.world) continue;
-                    // A player who just changed world still has the stream of the old one
-                    // until it is unloaded. Its columns and its height are not this world's.
-                    const stream = self.streams[index];
-                    const handle = self.views[index].handle orelse continue;
-                    if (stream.generation != handle.generation or stream.life != self.views[index].life) continue;
-                    if (stream.minimum_section != dimension.minimumSection() or stream.section_count != dimension.sectionCount()) continue;
-                    if (!chunk_horizon.contains(self.streamRadius(index), stream.center, .{ .x = section.x, .z = section.z })) continue;
-                    // Visible edits arrive as deltas. Concealed edits invalidate retained terrain.
-                    if (!self.sectionVisible(index, section)) self.invalidateSection(index, section);
-                }
-            }
-            if (geometry_overflow) {
-                @memset(self.stale, std.math.maxInt(u32));
-                @memset(self.occluded, std.math.maxInt(u32));
-                for (self.near_revisions) |*revision| revision.* +%= 1;
-                self.dirty_words.setRangeValue(.{ .start = 0, .end = self.sent.len }, true);
-                for (self.background_players.values()) |index| {
-                    self.occupied_players.insert(index);
-                    // Nobody knows which sections changed, so every column a player holds is
-                    // looked at again. A player whose visibility has to be solved first gets
-                    // the same full pass when it is ready, as on a first view.
-                    self.streams[index].visibility_revision = 0;
-                    if (self.streams[index].setup == .streaming) self.refreshReady(index);
-                }
-            }
-            // Last: who sees a changed section is told by the view they had as it changed.
-            if (taken) |set| try self.floods.blocksChanged(set);
-            const updates = self.generation_updates;
-            var update_count: usize = 0;
-            for (changed.values()) |index| {
-                const current = self.views[index];
-                self.updateAudience(index);
-                updates[update_count] = .{
-                    .player = index,
-                    .interest = if (current.handle != null and current.ready) .{
-                        .world = current.world,
-                        .x = current.center.x,
-                        .z = current.center.z,
-                        // Only what this player is sent needs generating for them.
-                        .radius = @intCast(self.deliveryFor(current.view_distance) + 1),
-                    } else null,
-                };
-                update_count += 1;
-            }
-            self.deps.chunks.generation.updateMany(updates[0..update_count]);
-        }
-        if (self.epoch != self.deps.sessions.backgroundEpoch()) {
-            self.stalls.epoch.add(1);
-            return false;
-        }
-        // A stopping service accepts no output, so baking or planning for it would be wasted.
-        if (self.deps.sessions.stopped()) return false;
-        defer self.publishVisibility();
-        const service = self.deps.sessions;
-        const radius = self.deliveryRadius();
-        const side: usize = @intCast(2 * radius + 1);
-        assert(maximum_items > 0 and maximum_items <= batch_max);
-        const batch_limit = maximum_items;
-        var pending: [batch_max]Pending = undefined;
-        var count: usize = 0;
-        var progressed = false;
-        var setup_progress = false;
-        self.passes += 1;
-        for (self.urgent_waits, 0..) |*waited, index| {
-            const since = waited.* orelse continue;
-            if (self.passes - since < urgent_retry_passes) continue;
-            waited.* = null;
-            if (self.occupiedColumn(index) != null) self.occupied_players.insert(index);
-        }
-        // Any cursor with columns left keeps the stream pending: the next tick's batch takes more.
-        self.pending = false;
-        for (self.background_players.values()) |index| {
-            const view = self.views[index];
-            const stream = self.streams[index];
-            if (view.handle == null or !view.ready or stream.setup != .streaming) continue;
-            if (stream.cursor < side * side) self.pending = true;
-        }
-        {
-            const cpu = self.cpu.planning.start();
-            defer cpu.end();
-            var setup_cursor: usize = 0;
-            while (setup_cursor < self.setup_players.count) {
-                const index = self.setup_players.indices[setup_cursor];
-                const player = &self.views[index];
-                const stream = &self.streams[index];
-                const handle = player.handle orelse {
-                    self.setup_players.remove(index);
-                    continue;
-                };
-                if (!player.ready) {
-                    self.setup_players.remove(index);
-                    continue;
-                }
-                setup_cursor += 1;
-                self.publication_players.insert(index);
-                if (self.floods.waitsFor(index)) {
-                    self.pending = true;
-                }
-
-                const center = player.center;
-                const view_distance = self.viewDistance(player.view_distance);
-
-                if (stream.generation != handle.generation or stream.life != player.life) {
-                    const dimension = self.deps.worlds.get(player.world).?.dimension;
-                    stream.* = .{ .generation = handle.generation, .life = player.life, .center = center, .target = center, .view_distance = view_distance, .target_view_distance = view_distance, .minimum_section = dimension.minimumSection(), .section_count = dimension.sectionCount(), .debug_history = player.frontier_debug };
-                    self.floods.eyes[index].radius = self.coverage(index);
-                    self.floods.unseen(index);
-                    const columns = self.grid.columns;
-                    @memset(self.occluded[index * columns ..][0..columns], std.math.maxInt(u32));
-                    @memset(self.stale[index * columns ..][0..columns], 0);
-                    @memset(self.disclosed[index * columns ..][0..columns], 0);
-                    @memset(self.provisional[index * columns ..][0..columns], false);
-                    @memset(self.painted[index * columns ..][0..columns], 0);
-                    @memset(self.refresh_bits[index * self.grid.words ..][0..self.grid.words], 0);
-                    @memset(self.sent[index * self.grid.words ..][0..self.grid.words], 0);
-                    @memset(self.biome_disclosed[index * columns ..][0..columns], 0);
-                    self.touch(index);
-                    self.light_receipts.reset(index * columns, columns);
-                    self.refreshReady(index);
-                    self.dirty_words.setRangeValue(.{ .start = index * self.grid.words, .end = (index + 1) * self.grid.words }, true);
-                }
-
-                // A player who moves, or asks to see more or less, is reframed the same way.
-                const reframed = !std.meta.eql(center, stream.center) or view_distance != self.viewDistance(stream.view_distance);
-                self.pending = self.pending or stream.setup != .streaming or stream.cursor < side * side or
-                    self.floods.waitsFor(index) or reframed or (!stream.announced and player.placed);
-                if (!service.canSend(handle, 1) and (stream.setup != .streaming or reframed)) continue;
-
-                if (stream.setup == .streaming and reframed) {
-                    stream.target = center;
-                    stream.target_view_distance = view_distance;
-                    // Columns stay loaded until they leave the client storage, not the delivery radius.
-                    stream.departing = .resized(stream.center, self.deliveryFor(stream.view_distance), center, self.deliveryFor(view_distance));
-                    stream.setup = .unloading;
-                    self.touch(index);
-                }
-
-                if (stream.setup == .unloading) {
-                    var search = stream.departing;
-                    var departing = false;
-                    while (search.next()) |at| {
-                        if (self.hasSent(index, at)) {
-                            departing = true;
-                            break;
-                        }
-                        stream.departing = search;
-                    }
-
-                    if (!departing) {
-                        self.moveCenter(index, stream.target, stream.target_view_distance);
-                        self.updateAudience(index);
-                        stream.setup = .center;
-                        self.touch(index);
-                    } else {
-                        progressed = try self.unloadBatch(index) or progressed;
-                        continue;
-                    }
-                }
-
-                if (stream.setup != .streaming) {
-                    var packet = service.reserveBackground(64, self.epoch) catch |err| switch (err) {
-                        error.Stale => continue,
-                        error.Closed => return false,
-                        else => return err,
-                    };
-                    defer packet.cancel();
-                    const bytes = try self.deps.packets.writePacket(writeViewCenter, player.protocol, packet.bytes, .{stream.center});
-                    packet.publish(bytes.len, &.{handle}) catch |err| switch (err) {
-                        error.Stale, error.Closed => continue,
-                        else => return err,
-                    };
-                    stream.setup = .streaming;
-                    self.publication_players.insert(index);
-                    self.touch(index);
-                    progressed = true;
-                    setup_progress = true;
-                    continue;
-                }
-                if (!stream.announced and player.placed) {
-                    var packet = service.reserveBackground(64, self.epoch) catch |err| switch (err) {
-                        error.Stale => continue,
-                        error.Closed => return false,
-                        else => return err,
-                    };
-                    defer packet.cancel();
-                    const bytes = try self.deps.packets.writePacket(writeTerrainReady, player.protocol, packet.bytes, .{});
-                    packet.publish(bytes.len, &.{handle}) catch |err| switch (err) {
-                        error.Stale, error.Closed => continue,
-                        else => return err,
-                    };
-                    stream.announced = true;
-                    progressed = true;
-                    setup_progress = true;
-                }
-                assert(std.meta.eql(center, stream.center));
-                self.setup_players.remove(index);
-                setup_cursor -= 1;
-            }
-            progressed = try self.floods.takeViews(batch_limit) or progressed;
-            self.takeAnswers();
-            self.pending = self.pending or self.setup_players.count != 0 or self.floods.waiting.count != 0;
-            var selected: ?Pending = null;
-            var occupied_remaining = self.occupied_players.count;
-            while (occupied_remaining != 0 and self.occupied_players.count != 0) : (occupied_remaining -= 1) {
-                const position = self.next_occupied_player % self.occupied_players.count;
-                const index = self.occupied_players.indices[position];
-                const column = self.occupiedColumn(index) orelse {
-                    if (self.streams[index].setup == .streaming or !self.views[index].ready or self.views[index].handle == null) {
-                        self.occupied_players.remove(index);
-                    } else self.next_occupied_player = (position + 1) % self.occupied_players.count;
-                    continue;
-                };
-                if (!self.canDeliverColumn(index, column)) {
-                    self.next_occupied_player = (position + 1) % self.occupied_players.count;
-                    continue;
-                }
-                self.next_occupied_player = (position + 1) % self.occupied_players.count;
-                selected = .{ .at = column.at, .world = column.world, .protocol = self.views[index].protocol, .owner = index };
-                break;
-            }
-            if (self.tile != null and !self.tile_watch.unchanged()) self.releaseTile();
-            if (selected == null) selected = self.nextTileColumn();
-            if (self.tile == null and !setup_progress) {
-                for (0..self.background_players.count) |offset| {
-                    const position = (self.next_player + offset) % self.background_players.count;
-                    const index = self.background_players.indices[position];
-                    const stream = self.streams[index];
-                    if (stream.cursor == side * side) continue;
-                    // Remaining columns stay pending for the batches of the ticks to come.
-                    self.pending = true;
-                    const column: DeliveryColumn = .{ .world = self.views[index].world, .at = self.nearestUnsent(index) orelse continue };
-                    if (!self.canDeliverColumn(index, column)) continue;
-                    self.beginTile(column);
-                    self.next_player = (position + 1) % self.background_players.count;
-                    if (selected == null) selected = self.nextTileColumn();
-                    break;
-                }
-            }
-            if (selected) |first| {
-                pending[0] = first;
-                self.senders[first.owner].planned += 1;
-                count = 1;
-                var planned_states: [batch_max]?DisclosureState = @splat(null);
-                var nearby = self.candidateObservers(first.world, first.at);
-                while (nearby.next()) |index| {
-                    if (count == batch_limit) break;
-                    const column: DeliveryColumn = .{ .world = first.world, .at = first.at };
-                    if (!self.canDeliverColumn(index, column)) continue;
-                    if (index == first.owner) continue;
-                    const player = self.views[index];
-                    const candidate_state = self.disclosureState(index, first.at);
-                    var duplicate = false;
-                    for (pending[0..count], planned_states[0..count]) |item, *state| {
-                        if (!self.sameChunkFamily(item.protocol, player.protocol)) continue;
-                        if (state.* == null) state.* = self.disclosureState(item.owner, first.at);
-                        if (std.meta.eql(state.*.?, candidate_state)) {
-                            duplicate = true;
-                            break;
-                        }
-                    }
-                    if (duplicate) continue;
-                    pending[count] = .{ .at = first.at, .world = first.world, .protocol = player.protocol, .owner = index };
-                    self.senders[index].planned += 1;
-                    planned_states[count] = candidate_state;
-                    count += 1;
-                }
-                if (self.tile) |tile| {
-                    for (0..tile.columns()) |offset| {
-                        if (count == batch_limit) break;
-                        const at = tile.at((tile.cursor + offset) % tile.columns());
-                        var duplicate = false;
-                        for (pending[0..count]) |item| duplicate = duplicate or (item.world == tile.world and std.meta.eql(item.at, at));
-                        if (duplicate) continue;
-                        const candidate = self.tileColumn(at) orelse continue;
-                        pending[count] = candidate;
-                        self.senders[candidate.owner].planned += 1;
-                        count += 1;
-                    }
-                }
-                self.pending = true;
-            }
-            var urgent_remaining = self.occupied_players.count;
-            while (selected != null and count < batch_limit and urgent_remaining != 0) : (urgent_remaining -= 1) {
-                const position = self.next_occupied_player % self.occupied_players.count;
-                const index = self.occupied_players.indices[position];
-                self.next_occupied_player = (position + 1) % self.occupied_players.count;
-                const column = self.occupiedColumn(index) orelse continue;
-                if (!self.canDeliverColumn(index, column)) continue;
-                const candidate: Pending = .{ .at = column.at, .world = column.world, .protocol = self.views[index].protocol, .owner = index };
-                var duplicate = false;
-                for (pending[0..count]) |item| duplicate = duplicate or (item.world == candidate.world and self.sameChunkFamily(item.protocol, candidate.protocol) and std.meta.eql(item.at, candidate.at) and self.sameDisclosure(item.owner, candidate.owner, candidate.at));
-                if (duplicate) continue;
-                pending[count] = candidate;
-                self.senders[candidate.owner].planned += 1;
-                count += 1;
-            }
-            if (selected != null and count < batch_limit and self.background_players.count != 0) {
-                const cohort = @min(4, @max(1, batch_limit / 2));
-                const rounds = (batch_limit + cohort - 1) / cohort;
-                for (0..rounds) |_| {
-                    if (count == batch_limit) break;
-                    // A round that adds nothing leaves every player as it found them, and so would
-                    // every round after it.
-                    var round_added: usize = 0;
-                    const first_player = self.next_player;
-                    for (0..self.background_players.count) |offset| {
-                        if (count == batch_limit) break;
-                        const position = (first_player + offset) % self.background_players.count;
-                        const index = self.background_players.indices[position];
-                        const view = self.views[index];
-                        const handle = view.handle orelse continue;
-                        const stream = self.streams[index];
-                        if (!view.ready or stream.generation != handle.generation or stream.life != view.life or stream.setup != .streaming or stream.cursor == side * side) continue;
-                        const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
-                        // What an earlier round looked at stays as it was: taken, or turned down by
-                        // checks the pass does not change.
-                        const resumed = &self.cohort_ranks[index];
-                        var rank = if (resumed.pass == self.passes) @max(resumed.rank, stream.cursor) else stream.cursor;
-                        defer resumed.* = .{ .pass = self.passes, .rank = rank };
-                        var inspected: usize = 0;
-                        var added: usize = 0;
-                        while (rank < side * side and inspected < batch_limit and added < cohort and count < batch_limit) {
-                            const word = rank / 64;
-                            const available = bits[word] & (@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(rank % 64)));
-                            if (available == 0) {
-                                rank = @min(side * side, (word + 1) * 64);
-                                continue;
-                            }
-                            rank = word * 64 + @as(usize, @ctz(available));
-                            if (rank >= side * side) break;
-                            const at = self.order.at(stream.center, rank);
-                            rank += 1;
-                            // Those on their way are passed over and not counted, each asked once a pass.
-                            if (self.awaitedThisPass(view.world, at)) continue;
-                            inspected += 1;
-                            const candidate: Pending = .{ .world = self.views[index].world, .at = at, .owner = index, .protocol = self.views[index].protocol };
-                            var duplicate = false;
-                            for (pending[0..count]) |item| {
-                                if (item.world != candidate.world or !self.sameChunkFamily(item.protocol, candidate.protocol) or !std.meta.eql(item.at, at)) continue;
-                                if (self.sameDisclosure(item.owner, index, at)) duplicate = true;
-                            }
-                            if (duplicate or !self.canDeliverColumn(index, .{ .world = candidate.world, .at = at })) continue;
-                            pending[count] = candidate;
-                            self.senders[candidate.owner].planned += 1;
-                            count += 1;
-                            added += 1;
-                        }
-                        round_added += added;
-                        if (added != 0) self.next_player = (position + 1) % self.background_players.count;
-                    }
-                    if (round_added == 0) break;
-                }
-            }
-        }
-        if (count == 0) {
-            self.stalls.candidates.add(1);
-            return progressed;
-        }
-        // As vanilla's collectChunksToSend, the nearest to its player first: a pass gathers them by
-        // tile, and its packets go in the order they lie here.
-        std.sort.insertion(Pending, pending[0..count], self, nearerFirst);
-        if (service.backgroundEpoch() != self.epoch) {
-            self.stalls.epoch.add(1);
-            return progressed;
-        }
-        var needing_data: usize = 0;
-        for (pending[0..count]) |candidate| {
-            var item = candidate;
-            const owner = item.owner;
-            const handle = self.views[owner].handle.?;
-            const dimension = self.deps.worlds.get(item.world).?.dimension;
-            const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-            if (self.hasSent(owner, item.at) and self.floods.decided(owner, item.at)) {
-                const masks = self.disclosureMasks(owner, column, dimension.sectionCount());
-                if (service.backgroundEpoch() != self.epoch) return progressed;
-                item.visibility = masks.visibility;
-                item.biome_disclosure = masks.visibility;
-                self.hideSections(owner, item.at, ~masks.visibility);
-                self.restoreSections(owner, item.at, masks.visibility);
-                if (self.canReuseColumn(owner, item.at, masks.disclosure, masks.visibility)) {
-                    self.deliveries.reused.add(1);
-                    self.finishRefresh(&item, &.{handle});
-                    progressed = true;
-                    continue;
-                }
-            }
-            pending[needing_data] = item;
-            needing_data += 1;
-        }
-        count = needing_data;
-        if (count == 0) return progressed;
-        var delivery_requests: [batch_max]delivery_cache.Request = undefined;
-        for (pending[0..count], delivery_requests[0..count]) |item, *request| request.* = .{ .column = .{ .world = item.world, .x = item.at.x, .z = item.at.z }, .protocol = item.protocol };
-        const cache_read = try self.delivery.begin(&self.delivery_catalog, delivery_requests[0..count]);
-        defer self.delivery.cancel();
-        {
-            const cpu = self.lighting_cpu.start();
-            defer cpu.end();
-            var deliveries: [batch_max]lighting.Lighting.Delivery = undefined;
-            var distinct: usize = 0;
-            for (pending[0..count]) |item| {
-                const dimension = self.deps.worlds.get(item.world).?.dimension;
-                const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-                const slot = self.columnIndex(item.owner, item.at);
-                const selection = self.disclosureMasks(item.owner, column, dimension.sectionCount()).disclosure | (self.disclosed[slot] & ~self.stale[slot]);
-                var duplicate: ?usize = null;
-                for (deliveries[0..distinct], 0..) |delivery, index| if (delivery.world == item.world and delivery.x == item.at.x and delivery.z == item.at.z) {
-                    duplicate = index;
-                    break;
-                };
-                if (duplicate) |index| {
-                    deliveries[index].selection |= selection;
-                    continue;
-                }
-                deliveries[distinct] = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .dimension = dimension, .selection = selection };
-                distinct += 1;
-            }
-            try self.deps.lighting.prepareDeliveries(deliveries[0..distinct], cache_read);
-        }
-        // Every packet is made one way, from the column's kept frame, which the producer makes for
-        // every column read with none for its blocks as they are. Such a column waits for its tile,
-        // and holds back no other.
-        var stored: usize = 0;
-        for (pending[0..count]) |item| {
-            switch (self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z)) {
-                .ready => {},
-                .reading => continue,
-                .missing => {
-                    _ = self.missed(item.owner, item.world, item.at);
-                    continue;
-                },
-            }
-            pending[stored] = item;
-            stored += 1;
-        }
-        if (stored == 0) return progressed;
-        count = stored;
-        const last_owner = pending[count - 1].owner;
-        assert(self.background_players.contains(last_owner));
-        self.next_player = (self.background_players.placeOf(last_owner) + 1) % self.background_players.count;
-
-        // With no room nothing is chosen: the columns are chosen again once a tick has ended.
-        const frames = service.reserveFrames(self.deps.lighting.deliveryBytes() + chunks.Light.maximum_bytes) orelse return progressed;
-        var names: [1 + batch_max]*sessions.parcel.Block = undefined;
-        names[0] = frames;
-        var named: usize = 1;
-        defer service.letGoOf(names[0..named]);
-        var recipient_counts: [batch_max]usize = undefined;
-        {
-            const cpu = self.cpu.recipients.start();
-            defer cpu.end();
-            self.planRecipients(pending[0..count], recipient_counts[0..count]);
-        }
-        var planned: usize = 0;
-        for (recipient_counts[0..count]) |those| planned += those;
-        var writer = service.reserveParcel(batchContent(count, planned, self.views.len)) orelse return progressed;
-        var encoded_indices: [batch_max]usize = undefined;
-        var light_updates: [batch_max]lighting.Receipt.Update = undefined;
-        var kept: [batch_max]KeptFrame = undefined;
-        var kept_count: usize = 0;
-        var frame_room = self.deps.lighting.deliveryBytes() + chunks.Light.maximum_bytes;
-        var opened: usize = 0;
-        var sent_to: [batch_max][]const sessions.Handle = undefined;
-        var encoded_count: usize = 0;
-        var published = false;
-        defer if (!published) {
-            self.forgetBatches(opened);
-            service.letGoOf(&.{writer.block});
-        };
-        for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
-            var recipients = recipient_count;
-            const targets = self.recipients[i * self.views.len ..][0..self.views.len];
-            const dimension = self.deps.worlds.get(item.world).?.dimension;
-            const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-            const ready = inputs: {
-                const timing = self.lighting_duration.start();
-                defer timing.end();
-                const cpu = self.lighting_cpu.start();
-                defer cpu.end();
-                break :inputs try self.deps.lighting.prepareDelivery(item.world, item.at.x, item.at.z, dimension);
-            };
-            if (service.backgroundEpoch() != self.epoch) {
-                break;
-            }
-            switch (ready) {
-                .ready => {},
-                .reading => continue,
-                // Never made, or an edit since: it waits for its tile.
-                .missing => {
-                    _ = self.missed(item.owner, item.world, item.at);
-                    continue;
-                },
-            }
-            const frame = self.deps.lighting.deliveryFrame().?;
-            {
-                const cpu = self.cpu.geometry.start();
-                defer cpu.end();
-                if (self.config.occlusion) {
-                    try self.floods.learn(column, frame.metadata, self.deps.lighting.deliveryMetadata());
-                }
-            }
-            assert(recipients != 0 and targets[0].index == item.owner);
-            var matching: usize = 1;
-            var owner_state: ?DisclosureState = null;
-            for (targets[1..recipients]) |handle| {
-                if (owner_state == null) owner_state = self.disclosureState(item.owner, item.at);
-                if (!std.meta.eql(owner_state.?, self.disclosureState(handle.index, item.at))) continue;
-                targets[matching] = handle;
-                matching += 1;
-            }
-            recipients = matching;
-            const candidate = if (owner_state) |state| state.masks else self.disclosureMasks(item.owner, column, dimension.sectionCount());
-            // Publish authority only after any newly disclosed terrain has been delivered.
-            item.visibility = candidate.visibility;
-            item.frontier = self.frontierMask(item.owner, item.at);
-            item.disclosure = candidate.disclosure | ~((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
-            item.biome_disclosure = (item.visibility | self.nearMask(item.owner, column, dimension.sectionCount())) & item.disclosure;
-            if (service.backgroundEpoch() == self.epoch) {
-                for (targets[0..recipients]) |handle| if (self.hasSent(handle.index, item.at)) {
-                    self.hideSections(handle.index, item.at, ~candidate.visibility);
-                    self.restoreSections(handle.index, item.at, candidate.visibility);
-                };
-            }
-            if (self.canReuseColumn(item.owner, item.at, candidate.disclosure, item.biome_disclosure)) {
-                self.deliveries.reused.add(recipients);
-                self.finishRefresh(item, targets[0..recipients]);
-                progressed = true;
-                continue;
-            }
-            const slot = self.columnIndex(item.owner, item.at);
-            // Retain known terrain without granting authority to observe its current activity.
-            if (!self.views[item.owner].frontier_debug) {
-                const painted = if (self.streams[item.owner].debug_history) self.painted[slot] else 0;
-                item.disclosure |= self.disclosed[slot] & ~(self.stale[slot] | painted);
-            }
-            item.biome_disclosure |= self.biome_disclosed[slot] & ~self.stale[slot];
-            {
-                const timing = self.lighting_duration.start();
-                defer timing.end();
-                const cpu = self.lighting_cpu.start();
-                defer cpu.end();
-                const sections_ready = self.deps.lighting.validateDelivery();
-                if (service.backgroundEpoch() != self.epoch) {
-                    break;
-                }
-                if (!sections_ready) {
-                    self.occupied_players.remove(item.owner);
-                    self.urgent_waits[item.owner] = self.passes;
-                    continue;
-                }
-            }
-            const stone = self.floods.geometry.stoneMask(column, dimension.sectionCount());
-            // A frame holds the light of every section.
-            assert(self.deps.lighting.deliveryCoverage() == (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
-            self.acquired_chunks.add(1);
-            const encoding = self.encoding_duration.start();
-            defer encoding.end();
-            const cpu = self.cpu.encoding.start();
-            defer cpu.end();
-            var light = self.deps.lighting.deliveryData();
-            light.disclosure &= item.disclosure & ~stone;
-            if (self.hasSent(item.owner, item.at)) {
-                const disclosed = item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
-                const changed = self.missingSections(item.owner, item.at, disclosed);
-                light.selection = changed | (changed << 1) | (changed << 2);
-            }
-            const biome_source = self.deps.lighting.deliveryBiomes();
-            const available = biome_source.available(dimension.sectionCount());
-            const earlier: Earlier = .{ .pending = &pending, .indices = encoded_indices[0..encoded_count], .recipients = sent_to[0..encoded_count] };
-            item.biome = disclosedBiome(biome_source, dimension.sectionCount(), item.biome_disclosure & available[4]);
-            const neighbors: chunk_encoding.BiomeNeighborhood = .{
-                .source = biome_source,
-                .count = dimension.sectionCount(),
-                .disclosed = self.biomeMasks(item.owner, item.at, item.biome_disclosure, &available, earlier),
-            };
-            const sample = item.biome orelse neighbors.first();
-            const biome = self.coverBiome(item.owner, sample);
-            if (recipients > 1 and item.biome_disclosure != (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1) {
-                matching = 1;
-                for (targets[1..recipients]) |handle| {
-                    const masks = self.biomeMasks(handle.index, item.at, item.biome_disclosure, &available, earlier);
-                    if (!std.mem.eql(u32, &masks, &neighbors.disclosed)) continue;
-                    const other = self.coverBiome(handle.index, sample);
-                    if (other != biome) continue;
-                    targets[matching] = handle;
-                    matching += 1;
-                }
-                recipients = matching;
-                assert(recipients != 0 and targets[0].index == item.owner);
-            }
-            // Sections within the owner's reach go out with every true state, so the packet is
-            // shared only by players with the same sections of it within reach.
-            const shown = item.disclosure & ~item.frontier;
-            item.truth = self.truthMask(item.owner, item.world, item.at, dimension.minimumSection(), dimension.sectionCount()) & shown;
-            matching = 1;
-            for (targets[1..recipients]) |handle| {
-                if (self.truthMask(handle.index, item.world, item.at, dimension.minimumSection(), dimension.sectionCount()) & shown != item.truth) continue;
-                targets[matching] = handle;
-                matching += 1;
-            }
-            recipients = matching;
-            // Sections the store is still loading or writing back are tried again next pass.
-            const truths = if (item.truth == 0) &.{} else try self.bakeTruth(item, dimension.minimumSection()) orelse continue;
-            const shown_frame = if (item.truth == 0) frame else &self.truth_frame;
-            const entities = self.entity_data.read(.{ .world = item.world, .x = item.at.x, .z = item.at.z }, shown_frame, shown) catch |err| switch (err) {
-                error.ColumnExceedsPacket => {
-                    // Its block entities alone are more than a client takes: it cannot play here.
-                    std.log.warn("event=column_exceeds_packet world={d} x={d} z={d} maximum={d}", .{ item.world, item.at.x, item.at.z, sessions.packet_bytes_max });
-                    service.disconnect(self.views[item.owner].handle.?);
-                    continue;
-                },
-                else => return err,
-            };
-            const parcels = writer.blocks;
-            var entity_span: sessions.parcel.Span = .{};
-            if (entities.lengths.len != 0) {
-                const block = service.reserveFrames(entities.lengths.len + entities.bytes.len) orelse break;
-                names[named] = block;
-                named += 1;
-                entity_span = parcels.put(block, entities.lengths);
-                if (entities.bytes.len != 0) entity_span.length += parcels.put(block, entities.bytes).length;
-            }
-            const revisions = &frame.header.revisions;
-            const frame_span = for (kept[0..kept_count]) |entry| {
-                if (entry.world == item.world and std.meta.eql(entry.at, item.at) and entry.trailing == frame.header.trailing and std.mem.eql(u64, &entry.revisions, revisions)) break entry.span;
-            } else span: {
-                // One read again as its blocks changed is not among those room was taken for. A second
-                // waits for the next pass.
-                if (frame.bytes.len > frame_room) continue;
-                frame_room -= frame.bytes.len;
-                const span = parcels.put(frames, frame.bytes);
-                kept[kept_count] = .{ .world = item.world, .at = item.at, .trailing = frame.header.trailing, .revisions = revisions.*, .span = span };
-                kept_count += 1;
-                break :span span;
-            };
-            light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
-            for (targets[0..recipients], self.slots[0..recipients]) |handle, *place| {
-                place.* = @intCast(handle.index);
-                if (self.batch_sizes[handle.index] == 0) {
-                    self.batch_handles[opened] = handle;
-                    opened += 1;
-                    const begun = self.deps.packets.writePacket(writeBatchStart, self.views[handle.index].protocol, &self.batch_ends[handle.index][0], .{}) catch unreachable;
-                    writer.packet(begun, &.{@intCast(handle.index)});
-                }
-                self.batch_sizes[handle.index] += 1;
-            }
-            writer.chunk(&.{
-                .world = item.world,
-                .x = item.at.x,
-                .z = item.at.z,
-                .protocol = item.protocol,
-                .biome = @intCast(biome),
-                .whole_biomes = !self.config.occlusion,
-                .disclosure = item.disclosure,
-                .biome_disclosure = item.biome_disclosure,
-                .frontier = item.frontier,
-                .biome_neighbors = neighbors.disclosed,
-                .light = .{
-                    .disclosure = light.disclosure,
-                    .selection = light.selection orelse (@as(u32, 1) << @intCast(light.count)) - 1,
-                    .retained = light.retained,
-                    .implied = light.implied,
-                },
-                .truth = item.truth,
-                .frame = frame_span,
-                .truths = if (truths.len == 0) .{} else parcels.put(writer.block, truths),
-                .entities = entity_span,
-            }, self.slots[0..recipients]);
-            self.concealed_sections.add(@popCount(~item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1)));
-            self.encoded_packets.add(1);
-            encoded_indices[encoded_count] = i;
-            sent_to[encoded_count] = targets[0..recipients];
-            encoded_count += 1;
-            if (service.backgroundEpoch() != self.epoch) {
-                self.next_player = self.background_players.placeOf(item.owner);
-                break;
-            }
-        }
-        {
-            const publication = self.publication.start();
-            defer publication.end();
-            const cpu = self.cpu.publication.start();
-            defer cpu.end();
-            if (encoded_count != 0) {
-                self.endBatches(&writer, opened);
-                published = service.publishParcel(&writer, names[0..named], self.batch_handles[0..opened], self.epoch);
-                self.closeBatches(opened, published);
-            }
-        }
-        if (encoded_count != 0 and !published) {
-            // A tick ended since: the parcel is given back already, and nothing of it was sent.
-            published = true;
-            self.stalls.epoch.add(1);
-            return progressed;
-        }
-        const completion = self.cpu.completion.start();
-        defer completion.end();
-        for (encoded_indices[0..encoded_count], sent_to[0..encoded_count]) |item_index, recipients| {
-            const item = &pending[item_index];
-            if (self.occupied_players.contains(item.owner)) {
-                const position = self.occupied_players.placeOf(item.owner);
-                assert(position < self.occupied_players.count and self.occupied_players.indices[position] == item.owner);
-                self.next_occupied_player = (position + 1) % self.occupied_players.count;
-            }
-            assert(self.background_players.contains(item.owner));
-            self.next_player = (self.background_players.placeOf(item.owner) + 1) % self.background_players.count;
-            for (recipients) |handle| {
-                assert(self.streams[handle.index].delivered != 0 or std.meta.eql(item.at, self.streams[handle.index].center));
-                if (self.biomes[handle.index] == null) self.biomes[handle.index] = item.biome;
-                const was_sent = self.hasSent(handle.index, item.at);
-                const slot = self.columnIndex(handle.index, item.at);
-                if (self.config.occlusion and self.views[handle.index].occlusion and !self.floods.geometry.ready(handle.index) and !self.provisional[slot]) {
-                    self.provisional[slot] = true;
-                    self.streams[handle.index].provisional += 1;
-                }
-                if (was_sent) self.deliveries.replacements.add(1) else self.deliveries.new_columns.add(1);
-                const known = if (was_sent) self.disclosed[slot] & ~self.stale[slot] else 0;
-                const valid = (@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1;
-                if (was_sent and item.disclosure & valid & ~known == 0 and item.biome_disclosure & ~self.biome_disclosed[slot] != 0) self.deliveries.biome_only_replacements.add(1);
-                self.deliveries.new_sections.add(@popCount(item.disclosure & valid & ~known));
-                self.deliveries.repeated_sections.add(@popCount(item.disclosure & valid & known));
-                self.biome_disclosed[slot] = item.biome_disclosure;
-                self.light_receipts.apply(slot, light_updates[item_index]);
-                const painted = if (self.streams[handle.index].debug_history) self.painted[slot] else 0;
-                assert(self.views[handle.index].frontier_debug or self.disclosed[slot] & ~(self.stale[slot] | painted) & ~item.disclosure == 0);
-                self.occluded[slot] = (~item.visibility | item.frontier) & ((@as(u32, 1) << @intCast(self.deps.worlds.get(item.world).?.dimension.sectionCount())) - 1);
-                if (self.streams[handle.index].debug_history) self.painted[slot] = item.frontier;
-                self.stale[slot] = 0;
-                self.disclosed[slot] = item.disclosure & ((@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1);
-                self.truthful[slot] = item.truth;
-                self.touch(handle.index);
-                self.delivered_at[slot] = self.ticks_seen;
-                // A new column is sent all its light, from a frame of the blocks of every tick seen.
-                // A column sent again is sent the light of the sections it shows anew, as of the
-                // ticks seen (`delivered_at`).
-                if (was_sent) {
-                    self.light_revealed[slot] |= light_updates[item_index].selection;
-                } else {
-                    self.light_since[slot] = self.ticks_seen;
-                    self.light_revealed[slot] = 0;
-                }
-                self.clearRefresh(handle.index, item.at);
-                self.markSent(handle.index, item.at, true);
-                // Its light trails its blocks: the client is owed the light of them.
-                if (light_updates[item_index].trailing) {
-                    const owed = self.sentIndex(handle.index, item.at);
-                    self.light_pending.mark(.{ .word = owed.word, .mask = owed.mask });
-                    self.deliveries.trailing.add(1);
-                }
-                const stream = &self.streams[handle.index];
-                stream.delivered += @intFromBool(!was_sent);
-                self.publication_players.insert(handle.index);
-                self.advanceCursor(handle.index);
-            }
-
-            progressed = true;
-        }
-
-        assert(encoded_count <= count);
-        assert(count <= maximum_items);
-        if (encoded_count == 0) self.releaseTile();
-        try self.delivery.finish(self.deps.chunks);
-        return progressed;
-    }
-
-    fn unloadBatch(self: *Streaming, index: usize) !bool {
-        const service = self.deps.sessions;
-        const stream = &self.streams[index];
-        const player = self.views[index];
-        assert(stream.setup == .unloading and player.handle != null);
-        var positions: [batch_max]Position = undefined;
-        var cursors: [batch_max]chunk_horizon.Difference = undefined;
-        var count: usize = 0;
-        var cursor = stream.departing;
-        while (count < positions.len) {
-            const at = cursor.next() orelse break;
-            if (!self.hasSent(index, at)) continue;
-            positions[count] = at;
-            cursors[count] = cursor;
-            count += 1;
-        }
-        assert(count != 0);
-        var reserved_packets: [batch_max]sessions.Service.Packet = undefined;
-        const sizes: [batch_max]usize = @splat(64);
-        count = service.reserveBatch(sizes[0..count], reserved_packets[0..count]) catch |err| switch (err) {
-            error.Closed => return false,
-            else => return err,
-        };
-        defer service.cancelPackets(reserved_packets[0..count]);
-        var publications: [batch_max]sessions.Service.Publication = undefined;
-        var recipients: [batch_max][1]sessions.Handle = undefined;
-        var accepted: [batch_max]usize = undefined;
-        for (reserved_packets[0..count], 0..) |*packet, i| {
-            packet.epoch = self.epoch;
-            recipients[i] = .{player.handle.?};
-            const bytes = try self.deps.packets.writePacket(writeUnload, player.protocol, packet.bytes, .{positions[i]});
-            publications[i] = .{ .packet = packet, .length = bytes.len, .recipients = &recipients[i] };
-        }
-        service.publishManyReady(publications[0..count], accepted[0..count]);
-        var progressed = false;
-        var rejected = false;
-        for (positions[0..count], cursors[0..count], accepted[0..count]) |at, position_cursor, admitted| {
-            assert(admitted <= 1);
-            if (!rejected and admitted != 0) stream.departing = position_cursor;
-            rejected = rejected or admitted == 0;
-            if (admitted == 0) continue;
-            self.markSent(index, at, false);
-            stream.delivered -= 1;
-            self.publication_players.insert(index);
-            progressed = true;
-        }
-        // Keep the cursor before rejected entries so partial admission cannot skip an unload.
-        return progressed;
-    }
-
-    const KeptFrame = struct { world: u32, at: Position, trailing: bool, revisions: [9]u64, span: sessions.parcel.Span };
-
-    /// The most a pass writes in its parcel: its columns with their true sections, for so many
-    /// recipients in all, and the start and end of each player's batch. One column may begin the
-    /// batch of every player it is for.
-    fn batchContent(columns: usize, planned: usize, playing: usize) sessions.parcel.Writer.Content {
-        const batches = @min(planned, playing);
-        return .{
-            .chunks = columns,
-            .packets = 2 * batches,
-            .recipients = planned + 2 * batches,
-            .bytes = columns * stitching.truthBytes(reach_sections_max) + 2 * batches * batch_end_bytes,
-        };
-    }
-
-    /// Each player's columns of a pass go out in one batch, opened before the first of them and
-    /// closed after the last with their count, as vanilla's sendNextChunks sends them.
-    fn endBatches(self: *Streaming, writer: *sessions.parcel.Writer, opened: usize) void {
-        for (self.batch_handles[0..opened]) |handle| {
-            const size = self.batch_sizes[handle.index];
-            assert(size > 0 and size <= self.senders[handle.index].grant);
-            const closed = self.deps.packets.writePacket(writeBatchFinished, self.views[handle.index].protocol, &self.batch_ends[handle.index][1], .{size}) catch unreachable;
-            writer.packet(closed, &.{@intCast(handle.index)});
-        }
-    }
-
-    /// What a client in a test or a bench does with a packet it takes: acknowledges each batch
-    /// of chunks it closes, as fast as it comes.
-    pub fn clientsTook(self: *Streaming, taken: sessions.Service.Taken) void {
-        // The packet id that closes a batch, a varint and all the two share, written once for each
-        // protocol met: every packet goes past this, to every recipient.
-        var buffer: [16]u8 = undefined;
-        var protocol: ?i32 = null;
-        var closing_id: []const u8 = &.{};
-        var pieces = sessions.Pieces.ofBytes(taken.bytes, taken.meta.pieces);
-        while (pieces.next()) |bytes| {
-            var recipients = taken.recipients.iterator();
-            while (recipients.next()) |handle| {
-                const player = &self.deps.players.records[handle.index];
-                if (protocol != player.protocol) {
-                    const closing = self.deps.packets.writePacket(writeBatchFinished, player.protocol, &buffer, .{0}) catch continue;
-                    var last: usize = 0;
-                    while (closing[last] & 0x80 != 0) last += 1;
-                    closing_id = closing[0 .. last + 1];
-                    protocol = player.protocol;
-                }
-                // The first byte rules out nearly every packet without a call.
-                if (bytes.len >= closing_id.len and bytes[0] == closing_id[0] and std.mem.eql(u8, bytes[0..closing_id.len], closing_id)) player.batches_received +%= 1;
-            }
-        }
-    }
-
-    /// A batch that went out counts against its client's sender.
-    fn closeBatches(self: *Streaming, opened: usize, went: bool) void {
-        if (went) for (self.batch_handles[0..opened]) |handle| self.senders[handle.index].sent(self.batch_sizes[handle.index]);
-        self.forgetBatches(opened);
-    }
-
-    fn forgetBatches(self: *Streaming, opened: usize) void {
-        for (self.batch_handles[0..opened]) |handle| self.batch_sizes[handle.index] = 0;
-    }
-
-    fn writeBatchStart(packet: wire_1_21_5.play.toClient.packet_chunk_batch_start.Writer) ![]u8 {
-        return packet.finish();
-    }
-
-    fn writeBatchFinished(packet: wire_1_21_5.play.toClient.packet_chunk_batch_finished.Writer, size: u32) ![]u8 {
-        return (try packet.batchSize(@intCast(size))).finish();
-    }
-
-    /// Whether a column nearer to `item`'s player than it waits for the baker.
-    fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
-        return self.distanceSquared(a) < self.distanceSquared(b);
-    }
-
-    /// How far a column is from its player's center, as ChunkPos.distanceSquared.
-    fn distanceSquared(self: *const Streaming, item: Pending) i64 {
-        const center = self.streams[item.owner].center;
-        const x: i64 = item.at.x - center.x;
-        const z: i64 = item.at.z - center.z;
-        return x * x + z * z;
-    }
-
-    fn planRecipients(self: *Streaming, pending: []const Pending, counts: []usize) void {
-        assert(pending.len == counts.len and pending.len <= batch_max);
-        for (pending, counts, 0..) |item, *count, i| {
-            const targets = self.recipients[i * self.views.len ..][0..self.views.len];
-            const owner = self.views[item.owner];
-            const handle = owner.handle.?;
-            assert(handle.index == item.owner and owner.ready and owner.world == item.world and owner.protocol == item.protocol);
-            assert(self.streams[item.owner].setup == .streaming and self.streams[item.owner].generation == handle.generation);
-            assert(chunk_horizon.contains(self.streamRadius(item.owner), self.streams[item.owner].center, item.at));
-            targets[0] = handle;
-            count.* = 1;
-            var owner_state: ?DisclosureState = null;
-            var nearby = self.candidateObservers(item.world, item.at);
-            while (nearby.next()) |index| {
-                if (index == item.owner) continue;
-                const player = &self.views[index];
-                const stream = &self.streams[index];
-                const recipient = player.handle orelse continue;
-                if (player.world != item.world or !player.ready or !self.sameChunkFamily(player.protocol, item.protocol) or stream.setup != .streaming or stream.generation != recipient.generation)
-                    continue;
-                if (!chunk_horizon.contains(self.streamRadius(index), stream.center, item.at) or (self.hasSent(index, item.at) and !self.needsRefresh(index, item.at))) continue;
-                if (stream.delivered == 0 and !std.meta.eql(item.at, stream.center)) continue;
-                if (self.floods.waitsFor(index) and !self.floods.decided(index, item.at)) {
-                    const location: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = stream.minimum_section };
-                    if (self.nearMask(index, location, stream.section_count) == 0) continue;
-                }
-                if (owner_state == null) owner_state = self.disclosureState(item.owner, item.at);
-                if (!std.meta.eql(owner_state.?, self.disclosureState(index, item.at))) continue;
-                const sender = &self.senders[index];
-                if (sender.generation != recipient.generation or sender.planned >= sender.grant) continue;
-                sender.planned += 1;
-                targets[count.*] = recipient;
-                count.* += 1;
-            }
-            assert(targets[0].index == item.owner and count.* <= targets.len);
-        }
-    }
-
-    fn finishRefresh(self: *Streaming, item: *Pending, recipients: []const sessions.Handle) void {
-        for (recipients) |handle| {
-            assert(self.hasSent(handle.index, item.at));
-            assert(self.missingSections(handle.index, item.at, item.visibility) == 0);
-            assert(item.biome_disclosure & ~self.biome_disclosed[self.columnIndex(handle.index, item.at)] == 0);
-            self.clearRefresh(handle.index, item.at);
-            self.advanceCursor(handle.index);
-        }
-    }
-
-    fn blocksChanged(self: *Streaming, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        assert(edits.len == previous.len);
-        const dimension = (self.deps.worlds.get(section.world) orelse return).dimension;
-        if (section.y < dimension.minimumSection() or @as(i64, section.y) >= @as(i64, dimension.minimumSection()) + @as(i64, @intCast(dimension.sectionCount()))) return;
-        const bounds = GeometryChange.boundsFor(section, edits) orelse return;
-        // The geometry's table of what each state occludes is fixed once it is built, so the
-        // simulation thread reads it as terrain does.
-        const properties = self.floods.geometry.properties;
-        const occlusion = for (edits, previous) |edit, old| {
-            if (properties[edit.state] != properties[old]) break true;
-        } else false;
-        self.published.mutex.lockUncancelable(self.native_io);
-        defer self.published.mutex.unlock(self.native_io);
-        self.published.addGeometry(section, bounds, occlusion);
-    }
-
-    /// Simulation thread, from the lighting service. Patches changed these sections of a
-    /// column, which are copied into the mail as they are now for the players near it.
-    /// Without room they wait for the next tick, with what changes meanwhile: light lags, as
-    /// vanilla's does, and is never solved again for want of room. Whole, all of the column's
-    /// light is copied, for those sent it from a trailing frame.
-    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32, beside: [4]u32, whole: bool) bool {
-        const self: *Streaming = @ptrCast(@alignCast(raw));
-        var light: memory_light.Sections = undefined;
-        const at: Position = .{ .x = x, .z = z };
-        const dimension = if (self.deps.worlds.get(world)) |found| found.dimension else null;
-        // The sections are copied only when somebody is near enough to be sent them.
-        const near = dimension != null and self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
-        const all: u32 = if (dimension) |value| (@as(u32, 1) << @intCast(value.sectionCount() + 2)) - 1 else 0;
-        const carried: [2]u32 = if (whole) .{ all, all } else sections;
-        const feeds: Feeds = if (near and sections[0] | sections[1] != 0) feeds: {
-            var stored: [4]memory_light.Sections = undefined;
-            var neighbours: [4]?*const memory_light.Sections = undefined;
-            for (&stored, &neighbours, Feeds.offsets) |*held, *neighbour, offset| {
-                neighbour.* = if (self.deps.lighting.storedLight(world, at.x + offset[0], at.z + offset[1], held)) held else null;
-            }
-            break :feeds .of(sections, beside, dimension.?.sectionCount() + 2, &light, neighbours);
-        } else .{};
-        const published = self.published;
-        published.mutex.lockUncancelable(self.native_io);
-        defer published.mutex.unlock(self.native_io);
-        if (!near) {
-            published.light_mail.lose(world, at);
-            return true;
-        }
-        // It is the light of the tick ending, counted as the ticks it ends are.
-        if (!published.light_mail.put(world, at, carried, sections, whole, published.ticks + 1, &light, feeds)) {
-            // An empty mail has room for any column, so no column waits forever.
-            assert(published.light_mail.count != 0);
-            self.light_edit_counts.waited.add(1);
-            return false;
-        }
-        self.light_mailed = true;
-        return true;
-    }
-
-    /// Simulation thread, from the lighting service. No patch could follow an edit, so the
-    /// light of the nine columns around it is gone from memory. Every player near one of them
-    /// is sent its light from the frames of its tile, prepared again.
-    fn lightUnlit(raw: *anyopaque, world: u32, x: i32, z: i32) void {
-        const self: *Streaming = @ptrCast(@alignCast(raw));
-        const published = self.published;
-        for (0..9) |column| {
-            const at: Position = .{
-                .x = std.math.add(i32, x, @as(i32, @intCast(column % 3)) - 1) catch continue,
-                .z = std.math.add(i32, z, @as(i32, @intCast(column / 3)) - 1) catch continue,
-            };
-            self.light_edit_counts.unlit.add(1);
-            published.mutex.lockUncancelable(self.native_io);
-            defer published.mutex.unlock(self.native_io);
-            published.light_mail.lose(world, at);
-        }
-        self.light_mailed = true;
-    }
-
-    /// Simulation thread. Whether any player is near enough to have been sent the column.
-    fn lightAudience(self: *Streaming, world: u32, at: Position) bool {
-        var audience = self.deps.players.nearby(world, .{ .x = @as(f64, @floatFromInt(at.x)) * 16, .y = 0, .z = @as(f64, @floatFromInt(at.z)) * 16 }, self.deliveryRadius() + 1);
-        while (audience.next()) |index| {
-            const player = self.deps.players.records[index];
-            if (player.handle == null or player.stage != .ready) continue;
-            if (chunk_horizon.contains(self.deliveryFor(player.view_distance), View.capture(player).center, at)) return true;
-        }
-        return false;
-    }
-
-    /// No patched light waits to be sent, no light update waits for its frame, and
-    /// gameplay waits for no column.
-    pub fn lightSettled(self: *const Streaming) bool {
-        if (!self.light_mail.empty() or self.light_pending.words.count != 0 or !self.deps.lighting.memoryIdle()) return false;
-        // Nor does any in the mail the tick fills, which this thread takes once it sent the last.
-        self.published.mutex.lockUncancelable(self.native_io);
-        defer self.published.mutex.unlock(self.native_io);
-        return self.published.light_mail.empty();
-    }
-
-    /// Sends the light sections that patches changed, as they were when each patch
-    /// finished and in the order the patches were made. A holder that cannot take its
-    /// packet now keeps a pending update, which later sends every section it may see
-    /// from a solve.
-    fn sendLightDeltas(self: *Streaming) !bool {
-        const mail = self.light_mail;
-        if (mail.empty()) return false;
-        if (mail.next == mail.count) return self.markLostLight();
-        // Each packet is reserved once it is planned, at the size its light takes, as reserving
-        // a whole column's for every packet of the batch held the pool's room for nothing.
-        var output: [batch_max]sessions.Service.Packet = undefined;
-        var reserved: usize = 0;
-        var full = false;
-        defer for (output[0..reserved]) |*packet| packet.cancel();
-        var publications: [batch_max]sessions.Service.Publication = undefined;
-        var admitted: [batch_max]usize = undefined;
-        const Plan = struct { world: u32, at: Position, light: lighting.Receipt.Update };
-        var plans: [batch_max]Plan = undefined;
-        var planned: usize = 0;
-        var sections: memory_light.Sections = undefined;
-        pass: while (mail.next < mail.count and planned < output.len and !full) {
-            const delta = &mail.deltas[mail.next];
-            const at = delta.at;
-            // A later patch of a column waits until the packets of the earlier one are
-            // admitted. Only then is it known which holders are owed exactly its sections.
-            for (plans[0..planned]) |plan| {
-                if (plan.world == delta.world and std.meta.eql(plan.at, at)) break :pass;
-            }
-            mail.next += 1;
-            const dimension = (self.deps.worlds.get(delta.world) orelse continue).dimension;
-            const light_count = dimension.sectionCount() + 2;
-            mail.view(delta, &sections);
-            var masks: [2]u32 = .{ 0, 0 };
-            for (0..2) |layer| {
-                var bits = delta.sections[layer];
-                while (bits != 0) : (bits &= bits - 1) {
-                    // A dense section holds more than one level, so some cell is lit.
-                    const lit = switch (sections.light[layer][@ctz(bits)]) {
-                        .uniform => |level| level != 0,
-                        .dense => true,
-                    };
-                    if (lit) masks[layer] |= @as(u32, 1) << @intCast(@ctz(bits));
-                }
-            }
-            // Each holder is owed an update until a packet for it is admitted. One that
-            // already waited on an older change needs more than these sections, unless the delta
-            // is the column's whole light, asked for those owed it.
-            var holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
-            while (holders.next()) |index| {
-                // One sent the column's light from a frame since holds light newer than this.
-                const column = self.columnIndex(index, at);
-                if (delta.tick <= self.light_since[column]) {
-                    self.light_fresh[index] = false;
-                    continue;
-                }
-                // One sent some of these sections from a frame since holds them newer, and is owed
-                // the column's light from a frame, as these would set the sections back.
-                if (delta.tick <= self.delivered_at[column] and (delta.sections[0] | delta.sections[1]) & self.light_revealed[column] != 0) {
-                    const slot = self.sentIndex(index, at);
-                    self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
-                    self.light_fresh[index] = false;
-                    continue;
-                }
-                if (delta.whole) {
-                    const slot = self.sentIndex(index, at);
-                    if (self.light_pending.bits[slot.word] & slot.mask != 0) {
-                        self.light_fresh[index] = true;
-                        continue;
-                    }
-                }
-                if (delta.changed[0] | delta.changed[1] == 0) {
-                    self.light_fresh[index] = false;
-                    continue;
-                }
-                if (!self.owesLight(index, at, delta.changed, &delta.feeds)) {
-                    self.light_fresh[index] = false;
-                    self.light_edit_counts.relit_by_client.add(1);
-                    continue;
-                }
-                const slot = self.sentIndex(index, at);
-                self.light_fresh[index] = self.light_pending.bits[slot.word] & slot.mask == 0;
-                self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
-            }
-            holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
-            while (holders.next()) |index| {
-                if (!self.light_fresh[index]) continue;
-                self.light_fresh[index] = false;
-                if (full or planned == output.len or !self.visibilityReady(index, at)) continue;
-                const view = self.views[index];
-                const occluded = self.occludedMask(index, at);
-                var count: usize = 0;
-                const recipients = self.recipients[planned * self.views.len ..][0..self.views.len];
-                recipients[count] = view.handle.?;
-                count += 1;
-                var others = self.visibleObservers(self.views, delta.world, at.x, at.z);
-                while (others.next()) |other| {
-                    if (!self.light_fresh[other] or !self.sameLightFamily(self.views[other].protocol, view.protocol) or self.occludedMask(other, at) != occluded or !self.visibilityReady(other, at)) continue;
-                    self.light_fresh[other] = false;
-                    recipients[count] = self.views[other].handle.?;
-                    count += 1;
-                }
-                const base = (~occluded << 1 | 1 | (@as(u32, 1) << @intCast(light_count - 1))) & ((@as(u32, 1) << @intCast(light_count)) - 1);
-                const selection = base & (delta.sections[0] | delta.sections[1]);
-                if (selection == 0) {
-                    // Every changed section is hidden from this group. Disclosing one sends its light.
-                    for (recipients[0..count]) |handle| {
-                        const slot = self.sentIndex(handle.index, at);
-                        self.light_pending.bits[slot.word] &= ~slot.mask;
-                    }
-                    continue;
-                }
-                var light: lighting.Data = .{ .source = .{ .patched = &sections }, .count = light_count, .masks = masks };
-                light.disclosure = ~occluded;
-                light.selection = selection;
-                output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
-                    // The group keeps its pending update for a later pass.
-                    error.Stale => {
-                        full = true;
-                        continue;
-                    },
-                    error.Closed => return false,
-                    else => return err,
-                };
-                reserved += 1;
-                var update = self.retainLight(at, recipients[0..count], &light);
-                for (&light.retained, &update.selected, delta.sections) |*retained, *selected, layer| {
-                    // A section only the other layer changed in keeps the client's copy of this one.
-                    const kept = selection & ~layer;
-                    retained.* |= kept;
-                    selected.* &= ~kept;
-                }
-                const packet = &output[planned];
-                packet.epoch = self.epoch;
-                const bytes = try self.deps.packets.writePacket(lighting.writeUpdate, view.protocol, packet.bytes, .{ at.x, at.z, light });
-                publications[planned] = .{ .packet = packet, .length = bytes.len, .recipients = recipients[0..count] };
-                plans[planned] = .{ .world = delta.world, .at = at, .light = update };
-                planned += 1;
-            }
-            self.light_edit_counts.patched.add(1);
-        }
-        self.deps.sessions.publishManyReady(publications[0..planned], admitted[0..planned]);
-        var progressed = false;
-        for (plans[0..planned], publications[0..planned], admitted[0..planned]) |plan, publication, count| {
-            for (publication.recipients[0..count]) |handle| {
-                const slot = self.sentIndex(handle.index, plan.at);
-                self.light_pending.bits[slot.word] &= ~slot.mask;
-                self.light_receipts.apply(self.columnIndex(handle.index, plan.at), plan.light);
-            }
-            progressed = progressed or count != 0;
-        }
-        // Admission is known now, so the columns the mail lost can claim their holders.
-        if (mail.next == mail.count and self.markLostLight()) progressed = true;
-        if (progressed or !mail.empty()) self.changed.set(self.io);
-        return progressed;
-    }
-
-    /// Whether a holder's client is owed a column's changed light. Vanilla sends it only where the
-    /// column is on the border of what a player holds (ChunkMap.isChunkOnTrackedBorder): a client
-    /// relights the rest itself from the block changes it is sent. A client holds a section hidden
-    /// from its player as air lit 0, so it relights a changed section beside one wrongly only where
-    /// the hidden section's face feeds it (`Feeds`): then it is owed too. Without `feeds`, which
-    /// sections changed and what feeds them is not known, so any hidden section in the column or
-    /// one beside it owes it.
-    fn owesLight(self: *const Streaming, index: usize, at: Position, changed: [2]u32, feeds: ?*const Feeds) bool {
-        const stream = self.streams[index];
+    /// Whether a player's client holds what lies about it where it is to stand.
+    fn placementReady(self: *const Streaming, player: usize) bool {
+        const choosing = &self.choosing;
+        const place = choosing.places[player] orelse return false;
+        if (choosing.delivered[player] == 0 or !std.meta.eql(place.center, self.views[player].center)) return false;
         for (0..9) |offset| {
-            if (offset == 4) continue;
-            const neighbour: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
-            if (!chunk_horizon.contains(self.streamRadius(index), stream.center, neighbour) or !self.hasSent(index, neighbour)) return true;
+            const beside = chunk_horizon.spiral(offset);
+            const at: Position = .{ .x = place.eye[0] + beside.x, .z = place.eye[2] + beside.z };
+            const near = place.near(at);
+            if (near == 0 or !choosing.within(player, at)) continue;
+            const column = choosing.index(player, at);
+            // Past where worlds end there is none to wait for.
+            if (choosing.rows[column] == none) continue;
+            if (!choosing.hasSent(player, at)) return false;
+            if (near & (choosing.occluded[column] | ~choosing.disclosed[column] | choosing.stale[column]) != 0) return false;
         }
-        // Light section i lies over block section i - 1, and those beyond the world are never hidden.
-        const world_sections = (@as(u32, 1) << @intCast(stream.section_count)) - 1;
-        const hidden = (self.occludedMask(index, at) & world_sections) << 1;
-        const known = feeds orelse {
-            if (hidden != 0) return true;
-            for (Feeds.offsets) |offset| {
-                if (self.occludedMask(index, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) & world_sections != 0) return true;
-            }
-            return false;
-        };
-        // The changed sections the client holds, relit from what lies beside them.
-        const shown = (changed[0] | changed[1]) & ~hidden;
-        if (shown & ((hidden & known.down) >> 1) != 0) return true;
-        if (shown & ((hidden & known.up) << 1) != 0) return true;
-        for (Feeds.offsets, known.sides) |offset, side| {
-            const beside = (self.occludedMask(index, .{ .x = at.x + offset[0], .z = at.z + offset[1] }) & world_sections) << 1;
-            if (shown & beside & side != 0) return true;
-        }
-        return false;
+        return true;
     }
 
-    /// Owes every holder of a column the mail lost all of its light, from a solve, where it is owed
-    /// (`owesLight`). Runs once the deltas of the mail are dealt with, so that no older delta
-    /// follows it.
-    fn markLostLight(self: *Streaming) bool {
-        const mail = self.light_mail;
-        assert(mail.next == mail.count);
-        var marked = false;
-        if (mail.lost_all) {
-            // Nobody knows which columns changed, so every column anybody was sent may have.
-            for (self.views, 0..) |view, index| {
-                if (view.handle == null) continue;
-                for (index * self.grid.words..(index + 1) * self.grid.words) |word| {
-                    var bits = self.sent[word];
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const at = self.sentPosition(index, (word % self.grid.words) * 64 + @ctz(bits)) orelse continue;
-                        if (!self.owesLight(index, at, @splat(std.math.maxInt(u32)), null)) {
-                            self.light_edit_counts.relit_by_client.add(1);
-                            continue;
-                        }
-                        self.light_pending.mark(.{ .word = word, .mask = bits & -%bits });
-                        marked = true;
-                    }
-                }
-            }
-        } else {
-            for (mail.lost[0..mail.lost_count]) |column| {
-                var holders = self.visibleObservers(self.views, column.world, column.at.x, column.at.z);
-                while (holders.next()) |index| {
-                    // Which sections changed is not known: any of them may have.
-                    if (!self.owesLight(index, column.at, @splat(std.math.maxInt(u32)), null)) {
-                        self.light_edit_counts.relit_by_client.add(1);
-                        continue;
-                    }
-                    const slot = self.sentIndex(index, column.at);
-                    self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
-                    marked = true;
-                }
-            }
-        }
-        mail.lost_count = 0;
-        mail.lost_all = false;
-        return marked;
-    }
+    // What players hold, for the rest of the tick.
 
-    /// The column a bit of a player's sent grid stands for, as its stream is centred now, or null
-    /// past the grid's side.
-    fn sentPosition(self: *const Streaming, index: usize, bit: usize) ?Position {
-        const side: i32 = @intCast(self.grid.width);
-        if (bit >= @as(usize, @intCast(side * side))) return null;
-        const stream = self.streams[index];
-        const radius = self.deliveryRadius();
-        const left = stream.center.x - radius;
-        const top = stream.center.z - radius;
-        return .{
-            .x = left + @mod(@as(i32, @intCast(bit % @as(usize, @intCast(side)))) - @mod(left, side), side),
-            .z = top + @mod(@as(i32, @intCast(bit / @as(usize, @intCast(side)))) - @mod(top, side), side),
-        };
-    }
-
-    pub fn pollLight(self: *Streaming) !bool {
-        const cpu = self.cpu.light_updates.start();
-        defer cpu.end();
-        // A tick that begins during a send voids it. The end of that tick wakes this thread again.
-        defer if (!self.lightSettled()) self.deps.sessions.retryBackground(self.epoch);
-        if (self.epoch != self.deps.sessions.backgroundEpoch()) return false;
-        const patched = try self.sendLightDeltas();
-        if (self.light_pending.words.count == 0) return patched;
-        // As for deltas, each packet is reserved at the size of the light it was solved for.
-        var output: [batch_max]sessions.Service.Packet = undefined;
-        var reserved: usize = 0;
-        defer for (output[0..reserved]) |*packet| packet.cancel();
-        var publications: [batch_max]sessions.Service.Publication = undefined;
-        var admitted: [batch_max]usize = undefined;
-        const Plan = struct { world: u32, at: Position, protocol: i32, occluded: u32, owner: usize, light: lighting.Receipt.Update };
-        var plans: [batch_max]Plan = undefined;
-        var planned: usize = 0;
-        var attempts: usize = 0;
-        var cursor: usize = 0;
-        // Columns of the word at `cursor` this poll looked at and left owed, each looked at once,
-        // so one that waits does not hold back those after it.
-        var looked: u64 = 0;
-        while (attempts < output.len) {
-            if (cursor >= self.light_pending.words.count) break;
-            const word = self.light_pending.words.indices[cursor];
-            const index = word / self.grid.words;
-            const view = self.views[index];
-            const stream = self.streams[index];
-            const owed = self.light_pending.bits[word];
-            if (owed == 0 or view.handle == null or !view.ready or stream.generation != view.handle.?.generation or stream.life != view.life) {
-                self.light_pending.bits[word] = 0;
-                self.light_pending.words.remove(word);
-                looked = 0;
-                continue;
-            }
-            const bits = owed & ~looked;
-            if (bits == 0) {
-                cursor += 1;
-                looked = 0;
-                continue;
-            }
-            looked |= bits & -%bits;
-            const bit = (word % self.grid.words) * 64 + @ctz(bits);
-            const position = self.sentPosition(index, bit);
-            if (position == null or !self.visibleView(index, view, view.world, position.?.x, position.?.z)) {
-                self.light_pending.bits[word] &= ~(@as(u64, 1) << @intCast(bit % 64));
-                continue;
-            }
-            const at = position.?;
-            const slot = self.sentIndex(index, at);
-            if (!self.visibilityReady(index, at)) continue;
-            // Asked of light in memory this tick, which answers as a tick ends.
-            if (self.light_asked[self.columnIndex(index, at)] == self.ticks_seen) continue;
-            // Its frame is behind and the producer asked for it: read once that tile is done with.
-            if (self.light_pending.waiting[slot.word] & slot.mask != 0) continue;
-            var duplicate = false;
-            for (plans[0..planned]) |plan| duplicate = duplicate or (plan.world == view.world and self.sameLightFamily(plan.protocol, view.protocol) and std.meta.eql(plan.at, at) and plan.occluded == self.occludedMask(index, at));
-            if (duplicate) continue;
-            attempts += 1;
-            var count: usize = 0;
-            const recipients = self.recipients[planned * self.views.len ..][0..self.views.len];
-            var nearby = self.visibleObservers(self.views, view.world, at.x, at.z);
-            while (nearby.next()) |recipient| {
-                if (!self.sameLightFamily(self.views[recipient].protocol, view.protocol) or self.occludedMask(recipient, at) != self.occludedMask(index, at)) continue;
-                if (!self.visibilityReady(recipient, at)) continue;
-                const other = self.sentIndex(recipient, at);
-                if (self.light_pending.bits[other.word] & other.mask == 0) continue;
-                recipients[count] = self.views[recipient].handle.?;
-                count += 1;
-            }
-            assert(count != 0 and self.light_pending.bits[slot.word] & slot.mask != 0);
-            const dimension = self.deps.worlds.get(view.world).?.dimension;
-            const disclosure = ~self.occludedMask(index, at);
-            const light_count = dimension.sectionCount() + 2;
-            const selection = (disclosure << 1 | 1 | (@as(u32, 1) << @intCast(light_count - 1))) & ((@as(u32, 1) << @intCast(light_count)) - 1);
-            // What it is owed comes from the frame its tile keeps, prepared again since the edit
-            // first, as a player owed light holds no tile of it.
-            const frame = frame: {
-                const timing = self.lighting_duration.start();
-                defer timing.end();
-                const lighting_cpu = self.lighting_cpu.start();
-                defer lighting_cpu.end();
-                break :frame try self.deps.lighting.storedFrame(view.world, at.x, at.z, dimension);
-            };
-            if (self.deps.sessions.backgroundEpoch() != self.epoch) break;
-            const kept = frame orelse {
-                self.awaitFrame(index, view.world, at);
-                continue;
-            };
-            // Its light trails its blocks: it comes whole from memory as a tick ends, or else from a
-            // frame its tile keeps, solved again.
-            if (kept.header.trailing) {
-                if (self.deps.lighting.lightComing(view.world, at.x, at.z)) {
-                    self.light_asked[self.columnIndex(index, at)] = self.ticks_seen;
-                } else self.awaitFrame(index, view.world, at);
-                continue;
-            }
-            self.light_edit_counts.framed.add(1);
-            var light = lighting.Lighting.frameData(kept);
-            assert(light.count == light_count);
-            light.disclosure = disclosure;
-            light.selection = selection;
-            output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
-                error.Stale => break,
-                error.Closed => return false,
-                else => return err,
-            };
-            reserved += 1;
-            const packet = &output[planned];
-            packet.epoch = self.epoch;
-            const update = self.retainLight(at, recipients[0..count], &light);
-            const bytes = try self.deps.packets.writePacket(lighting.writeUpdate, view.protocol, packet.bytes, .{ at.x, at.z, light });
-            publications[planned] = .{ .packet = packet, .length = bytes.len, .recipients = recipients[0..count] };
-            plans[planned] = .{ .world = view.world, .at = at, .protocol = view.protocol, .occluded = self.occludedMask(index, at), .owner = index, .light = update };
-            planned += 1;
+    /// What changed since the last time is told to those who follow it, once a tick.
+    fn handOver(self: *Streaming) void {
+        const visibility = &self.visibility;
+        const choosing = &self.choosing;
+        for (visibility.changed_words.values()) |word| visibility.changed[word] = 0;
+        visibility.changed_words.clear();
+        visibility.reset.clear();
+        for (choosing.touched.values()) |word| {
+            visibility.changed[word] = choosing.changed[word];
+            choosing.changed[word] = 0;
+            visibility.changed_words.insert(word);
         }
-        self.deps.sessions.publishManyReady(publications[0..planned], admitted[0..planned]);
-        var progressed = patched;
-        for (plans[0..planned], publications[0..planned], admitted[0..planned]) |plan, publication, count| {
-            for (publication.recipients[0..count]) |handle| {
-                const other = self.sentIndex(handle.index, plan.at);
-                self.light_pending.bits[other.word] &= ~other.mask;
-                self.light_receipts.apply(self.columnIndex(handle.index, plan.at), plan.light);
-                // Every section it sees came from a frame of the blocks of every tick seen.
-                const column = self.columnIndex(handle.index, plan.at);
-                self.light_since[column] = self.ticks_seen;
-                self.light_revealed[column] = 0;
-            }
-            progressed = progressed or count != 0;
-        }
-        if (progressed) self.changed.set(self.io);
-        return progressed;
-    }
-
-    fn publishVisibility(self: *Streaming) void {
-        const cpu = self.cpu.visibility_publication.start();
-        defer cpu.end();
-        const published = self.published;
-        published.mutex.lockUncancelable(self.native_io);
-        defer published.mutex.unlock(self.native_io);
-        for (self.publication_players.values()) |index| {
-            if (self.views[index].handle == null) {
-                self.streams[index] = .{};
-                @memset(self.sent[index * self.grid.words ..][0..self.grid.words], 0);
-                self.touch(index);
-                self.dirty_words.setRangeValue(.{ .start = index * self.grid.words, .end = (index + 1) * self.grid.words }, true);
-                self.background_players.remove(index);
-                self.occupied_players.remove(index);
-                self.setup_players.remove(index);
-                self.floods.gone(index);
-            }
-            const view = self.views[index];
-            const current = &self.streams[index];
-            // Collision terrain gates placement. A horizon-wide visibility solve does not.
-            if (current.prepared_teleport != view.teleport_id and self.placementReady(index)) {
-                current.prepared_teleport = view.teleport_id;
-            }
-            published.setStream(index, current.snapshot());
-        }
-        self.publication_players.clear();
-        var dirty = self.dirty_words.iterator(.{});
-        while (dirty.next()) |word| {
-            const range = columnRange(self.grid.width, self.grid.words, word);
-            @memcpy(published.occluded[range.begin..][0..range.count], self.occluded[range.begin..][0..range.count]);
-            published.sent[word] = self.sent[word];
-            published.dirty_words.set(word);
-            self.dirty_words.unset(word);
-        }
-        self.publishDebug();
-    }
-
-    fn publishDebug(self: *const Streaming) void {
-        for (self.debug_slots) |*slot| {
-            if (!slot.requested) continue;
-            const handle = slot.handle orelse continue;
-            if (handle.index >= self.views.len) continue;
-            const view = self.views[handle.index];
-            const stream = self.streams[handle.index];
-            if (!std.meta.eql(view.handle, handle) or view.world != slot.world or view.life != slot.life or
-                stream.generation != handle.generation or stream.life != view.life) continue;
-            const origin = self.floods.sources[handle.index].origin;
-            const snapshot = &slot.snapshot;
-            snapshot.* = .{
-                .world = view.world,
-                .life = view.life,
-                .epoch = self.epoch,
-                .revision = self.geometry_revision,
-                .cell = cell: {
-                    const eye = view.eyeSection();
-                    break :cell .{ eye.x, eye.y, eye.z };
-                },
-                .source = if (origin) |from| from.bounds() else null,
-                .component = if (origin) |from| from.component else 0,
-                .occlusion_active = self.floods.knows(handle.index),
-                .queued_columns = stream.delivered,
-                .total_columns = chunk_horizon.count(self.streamRadius(handle.index)),
-            };
-            const middle_y = @divFloor(view.eye_min[1], 16);
-            for (0..streaming_debug.Snapshot.capacity) |i| {
-                const x = view.center.x + @as(i32, @intCast(i % 3)) - 1;
-                const z = view.center.z + @as(i32, @intCast(i / 3 % 3)) - 1;
-                const y = middle_y + @as(i32, @intCast(i / 9)) - 1;
-                const offset = y - stream.minimum_section;
-                if (offset < 0 or offset >= stream.section_count) continue;
-                const at: Position = .{ .x = x, .z = z };
-                const bit = @as(u32, 1) << @intCast(offset);
-                // After a teleport the view is where the player is and the stream is still
-                // where they were. Nothing is known there about columns around the view.
-                const within = chunk_horizon.contains(self.streamRadius(handle.index), stream.center, at);
-                const column = if (within) self.columnIndex(handle.index, at) else 0;
-                const queued = stream.setup == .streaming and within and self.hasSent(handle.index, at);
-                snapshot.sections[snapshot.count] = .{
-                    .bounds = .{ .minimum = .{ x * 16, y * 16, z * 16 }, .maximum = .{ x * 16 + 16, y * 16 + 16, z * 16 + 16 } },
-                    .status = streaming_debug.Status.classify(queued, within and self.occluded[column] & bit == 0, within and self.disclosed[column] & bit != 0, within and self.needsRefresh(handle.index, at)),
-                };
-                snapshot.count += 1;
-            }
-            slot.ready = true;
-            slot.requested = false;
-        }
+        choosing.touched.clear();
+        for (self.reset.values()) |player| visibility.reset.insert(player);
+        self.reset.clear();
     }
 
     pub const Visibility = struct {
-        reset: lightning_rod.system.IndexSet,
+        reset: IndexSet,
+        /// Cells that may show something else than before, and the words of them.
         changed: []u64,
-        changed_words: lightning_rod.system.IndexSet,
+        changed_words: IndexSet,
         streams: []Snapshot,
         sent: []u64,
         occluded: []u32,
         grid: chunk_horizon.Index,
         radius: i32,
-
-        fn capture(self: *Visibility, published: *Published, io: std.Io) void {
-            published.mutex.lockUncancelable(io);
-            defer published.mutex.unlock(io);
-            self.reset.clear();
-            self.changed_words.clear();
-            for (published.dirty_streams.values()) |player| {
-                const stream = published.streams[player];
-                const destination = &self.streams[player];
-                if (stream.generation != destination.generation or stream.life != destination.life or stream.setup != destination.setup or !std.meta.eql(stream.center, destination.center)) self.reset.insert(player);
-                destination.* = stream;
-            }
-            var dirty = published.dirty_words.iterator(.{});
-            while (dirty.next()) |word| {
-                var changed = self.sent[word] ^ published.sent[word];
-                const range = columnRange(@intCast(self.grid.width), self.grid.words, word);
-                for (self.occluded[range.begin..][0..range.count], published.occluded[range.begin..][0..range.count], 0..) |*old, current, bit| {
-                    if (old.* != current) changed |= @as(u64, 1) << @intCast(bit);
-                    old.* = current;
-                }
-                if (changed != 0) {
-                    self.changed[word] = changed;
-                    self.changed_words.insert(@intCast(word));
-                }
-                self.sent[word] = published.sent[word];
-                published.dirty_words.unset(word);
-            }
-            published.dirty_streams.clear();
-        }
 
         pub fn viewCenter(self: *const Visibility, player: usize) Position {
             return self.streams[player].center;
@@ -3187,12 +1379,13 @@ pub const Streaming = struct {
             const slot = player * self.grid.columns + self.grid.at(.{ .x = section.x, .z = section.z });
             return self.occluded[slot] & (@as(u32, 1) << @intCast(offset)) == 0;
         }
+
         /// A column of a subject, placed in the grid once for every player it is checked for.
-        const Place = struct {
+        const Cell = struct {
             at: Position,
             slot: usize,
 
-            fn init(grid: chunk_horizon.Index, x: i32, z: i32) Place {
+            fn init(grid: chunk_horizon.Index, x: i32, z: i32) Cell {
                 return .{ .at = .{ .x = x, .z = z }, .slot = grid.at(.{ .x = x, .z = z }) };
             }
         };
@@ -3214,7 +1407,7 @@ pub const Streaming = struct {
             bounds.validate();
             // The widest entity, the ender dragon, is 16 blocks across, so a box touches at most
             // two columns each way.
-            var places: [4]Place = undefined;
+            var places: [4]Cell = undefined;
             var count: usize = 0;
             var z = @divFloor(bounds.minimum[2], 16);
             while (z <= @divFloor(bounds.maximum[2] - 1, 16)) : (z += 1) {
@@ -3227,8 +1420,8 @@ pub const Streaming = struct {
             }
             const low = @divFloor(bounds.minimum[1], 16);
             const high = @divFloor(bounds.maximum[1] - 1, 16);
-            const column: ?Place = if (sight.column) |at| .init(self.grid, at.x, at.z) else null;
-            const target: ?Place = if (sight.block) |point| .init(self.grid, @divFloor(point[0], 16), @divFloor(point[2], 16)) else null;
+            const column: ?Cell = if (sight.column) |at| .init(self.grid, at.x, at.z) else null;
+            const target: ?Cell = if (sight.block) |point| .init(self.grid, @divFloor(point[0], 16), @divFloor(point[2], 16)) else null;
             const target_y = if (sight.block) |point| @divFloor(point[1], 16) else 0;
             var members = audience.view().iterator();
             while (members.next()) |player| {
@@ -3262,7 +1455,7 @@ pub const Streaming = struct {
         fn streamShown(self: *const Visibility, player: usize, record: *const players.Players.Player, world: u32) bool {
             const stream = &self.streams[player];
             const handle = record.handle orelse return false;
-            return record.world == world and stream.generation == handle.generation and stream.life == record.life and stream.setup != .opening;
+            return record.world == world and stream.world == world and stream.generation == handle.generation and stream.life == record.life;
         }
 
         /// Whether the column at grid `slot` lies in the player's view and was sent it.
@@ -3278,728 +1471,195 @@ pub const Streaming = struct {
         }
     };
 
-    /// Every consumer borrows the same visibility snapshot until the next simulation tick.
+    /// What clients hold, as it is now. What changed of it is told once a tick, ahead of those who
+    /// follow it.
     pub fn snapshotVisibility(self: *Streaming) *const Visibility {
         return &self.visibility;
     }
 
-    /// The farthest any stream delivers: the server's view distance and the prefetch band. Grids,
-    /// the delivery order and audience queries cover this; each stream delivers its own.
+    /// The farthest any player is sent columns: the server's view distance and the prefetch band.
     pub fn deliveryRadius(self: *const Streaming) i32 {
-        return self.deliveryFor(self.deps.players.config.render_distance);
+        return self.choosing.config.radius;
     }
 
-    /// A view distance within the server's, as streams deliver it.
-    fn viewDistance(self: *const Streaming, requested: i32) i32 {
-        return @min(requested, self.deps.players.config.render_distance);
-    }
-
-    /// How far columns go out from a stream of this view distance: the view and the prefetch band.
+    /// How far columns go out for a view distance, within the server's: with the prefetch band.
     fn deliveryFor(self: *const Streaming, view_distance: i32) i32 {
-        return self.viewDistance(view_distance) + @as(i32, self.config.prefetch);
-    }
-
-    /// The radius the player's stream delivers around its center.
-    fn streamRadius(self: *const Streaming, index: usize) i32 {
-        return self.deliveryFor(self.streams[index].view_distance);
-    }
-
-    /// How far the player's view must reach: what its stream delivers, or is about to as
-    /// the player asks for more.
-    fn coverage(self: *const Streaming, index: usize) i32 {
-        return @max(self.streamRadius(index), self.deliveryFor(self.views[index].view_distance));
-    }
-
-    fn updateAudience(self: *Streaming, index: usize) void {
-        const view = self.views[index];
-        const stream = self.streams[index];
-        const handle = view.handle orelse {
-            self.observers_index.update(index, null);
-            return;
-        };
-        const center = if (stream.generation == handle.generation and stream.life == view.life) stream.center else view.center;
-        self.observers_index.update(index, .{ .world = view.world, .x = center.x, .z = center.z });
-    }
-
-    pub const Observers = struct {
-        owner: *const Streaming,
-        views: []const View,
-        query: SpatialIndex.Query,
-        world: u32,
-        at: Position,
-
-        pub fn next(self: *Observers) ?usize {
-            while (self.query.next()) |index| {
-                if (self.owner.visibleView(index, self.views[index], self.world, self.at.x, self.at.z)) return index;
-            }
-            return null;
-        }
-    };
-
-    /// Borrows a background snapshot and delivered chunk membership until either changes.
-    pub fn visibleObservers(self: *const Streaming, views: []const View, world: u32, x: i32, z: i32) Observers {
-        assert(views.len == self.views.len);
-        return .{ .owner = self, .views = views, .world = world, .at = .{ .x = x, .z = z }, .query = self.candidateObservers(world, .{ .x = x, .z = z }) };
-    }
-
-    fn candidateObservers(self: *const Streaming, world: u32, at: Position) SpatialIndex.Query {
-        const center: SpatialIndex.Position = .{ .world = world, .x = at.x, .z = at.z };
-        if (self.tile) |tile| if (tile.audience) |audience| if (audience.query(center, self.deliveryRadius())) |query| return query;
-        return self.observers_index.query(center, self.deliveryRadius());
-    }
-
-    pub fn visibleView(self: *const Streaming, index: usize, view: View, world: u32, x: i32, z: i32) bool {
-        const handle = view.handle orelse return false;
-        const stream = self.streams[index];
-        return view.world == world and stream.generation == handle.generation and stream.life == view.life and
-            stream.setup != .opening and chunk_horizon.contains(self.streamRadius(index), stream.center, .{ .x = x, .z = z }) and self.hasSent(index, .{ .x = x, .z = z });
-    }
-
-    /// What block sync asks of a column a player holds: null where `visibleView` is false.
-    pub const HeldColumn = struct { ready: bool, occluded: u32, truthful: u32 };
-
-    pub fn heldColumn(self: *const Streaming, index: usize, view: View, at: Position) ?HeldColumn {
-        if (!self.visibleView(index, view, view.world, at.x, at.z)) return null;
-        const slot = self.columnIndex(index, at);
-        const occluded = self.occluded[slot];
-        return .{ .ready = self.stale[slot] & ~occluded == 0, .occluded = occluded, .truthful = self.truthful[slot] };
-    }
-
-    /// Records sections of a held column whose true states the player was sent, so they are
-    /// not sent again until a delivery replaces the column.
-    pub fn markTruthful(self: *Streaming, index: usize, at: Position, sections: u32) void {
-        assert(self.hasSent(index, at));
-        self.truthful[self.columnIndex(index, at)] |= sections;
-    }
-
-    /// The sections of a column within a player's reach.
-    fn truthMask(self: *const Streaming, index: usize, world: u32, at: Position, minimum: i32, count: usize) u32 {
-        const view = self.views[index];
-        if (view.world != world) return 0;
-        const box = view.reachSections();
-        if (at.x < box.min[0] or at.x > box.max[0] or at.z < box.min[2] or at.z > box.max[2]) return 0;
-        var mask: u32 = 0;
-        var y = box.min[1];
-        while (y <= box.max[1]) : (y += 1) {
-            const offset = y - minimum;
-            if (offset >= 0 and offset < count) mask |= @as(u32, 1) << @intCast(offset);
-        }
-        return mask;
-    }
-
-    /// The column's frame with the sections of `item.truth` baked from their true states rather
-    /// than with hull filler, in `truth_frame`, and those sections as a parcel holds them. Null while
-    /// one of them cannot be read yet.
-    fn bakeTruth(self: *Streaming, item: *const Pending, minimum: i32) !?[]const u8 {
-        const frame = self.deps.lighting.deliveryTerrain(item.disclosure).baked.view;
-        assert(item.truth != 0 and @popCount(item.truth) <= reach_sections_max);
-        var positions: [reach_sections_max]chunks.Section = undefined;
-        var offsets: [reach_sections_max]usize = undefined;
-        var count: usize = 0;
-        var bits = item.truth;
-        while (bits != 0) : (bits &= bits - 1) {
-            offsets[count] = @ctz(bits);
-            positions[count] = .{ .world = item.world, .x = item.at.x, .y = minimum + @as(i32, @intCast(offsets[count])), .z = item.at.z };
-            count += 1;
-        }
-        var leases: [reach_sections_max]chunks.Lease = undefined;
-        var ready: [1]bool = undefined;
-        try self.chunk_client.prepareMany(&.{.{ .sections = positions[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = item.owner } }}, &ready);
-        if (!ready[0]) return null;
-        defer self.deps.chunks.releaseMany(leases[0..count]);
-        var used: usize = 0;
-        for (leases[0..count]) |lease| {
-            const view = lease.view();
-            const output = self.truth_bytes[used..];
-            used += stitching.writeTruth(output, if (view == .uniform) .{ .uniform = view.uniform } else baked: {
-                for (0..256) |row| self.truth_baker.states[row * 16 ..][0..16].* = view.row(@intCast(row));
-                break :baked try self.truth_baker.encode(self.deps.lighting.terrain_properties, output[4..]);
-            });
-        }
-        self.truth_frame = frame.*;
-        try stitching.applyTruths(&self.truth_frame, item.truth, self.truth_bytes[0..used]);
-        return self.truth_bytes[0..used];
-    }
-
-    fn sentIndex(self: *const Streaming, index: usize, at: Position) chunk_horizon.Index.Bit {
-        return self.grid.bit(index, at);
-    }
-
-    fn hasSent(self: *const Streaming, index: usize, at: Position) bool {
-        const slot = self.sentIndex(index, at);
-        return self.sent[slot.word] & slot.mask != 0;
-    }
-
-    fn columnIndex(self: *const Streaming, index: usize, at: Position) usize {
-        return index * self.grid.columns + self.grid.at(at);
-    }
-
-    pub fn occludedMask(self: *const Streaming, index: usize, at: Position) u32 {
-        return if (self.hasSent(index, at)) self.occluded[self.columnIndex(index, at)] else std.math.maxInt(u32);
-    }
-
-    fn missingSections(self: *const Streaming, index: usize, at: Position, desired: u32) u32 {
-        const slot = self.columnIndex(index, at);
-        const painted = if (self.streams[index].debug_history) self.painted[slot] else 0;
-        return desired & (~self.disclosed[slot] | self.stale[slot] | painted) & ((@as(u32, 1) << @intCast(self.streams[index].section_count)) - 1);
-    }
-
-    fn retainLight(self: *const Streaming, at: Position, recipients: []const sessions.Handle, data: *lighting.Data) lighting.Receipt.Update {
-        assert(recipients.len != 0 and data.retained[0] == 0 and data.retained[1] == 0);
-        var retained: [2]u32 = @splat(std.math.maxInt(u32));
-        var update = self.light_receipts.capture(data.*);
-        for (recipients) |handle| {
-            const known = self.light_receipts.retained(self.columnIndex(handle.index, at), update);
-            for (&retained, known) |*bits, previous| bits.* &= previous;
-        }
-        data.retained = retained;
-        for (&update.selected, retained) |*selected, known| selected.* &= ~known;
-        if (data.selection == null) {
-            // A full send leaves the lit top of the column to clients that hold nothing there.
-            var absent: u32 = std.math.maxInt(u32);
-            for (recipients) |handle| absent &= self.light_receipts.absentSky(self.columnIndex(handle.index, at), update);
-            update.selected[1] &= ~data.leaveTop(absent);
-        }
-        return update;
-    }
-
-    fn canReuseColumn(self: *const Streaming, index: usize, at: Position, blocks_mask: u32, biomes_mask: u32) bool {
-        var painted: u32 = 0;
-        if (self.streams[index].debug_history) {
-            if (self.views[index].frontier_debug and self.disclosed[self.columnIndex(index, at)] & ~blocks_mask != 0) return false;
-            painted = self.frontierMask(index, at);
-            if (self.painted[self.columnIndex(index, at)] != painted) return false;
-        }
-        return self.hasSent(index, at) and self.missingSections(index, at, blocks_mask & ~painted) == 0 and
-            biomes_mask & ~self.biome_disclosed[self.columnIndex(index, at)] == 0;
-    }
-
-    fn hideSections(self: *Streaming, index: usize, at: Position, hidden: u32) void {
-        assert(self.hasSent(index, at));
-        assert(self.streams[index].section_count > 0 and self.streams[index].section_count <= 24);
-        const slot = self.columnIndex(index, at);
-        const mask = (@as(u32, 1) << @intCast(self.streams[index].section_count)) - 1;
-        const value = self.occluded[slot] | (hidden & mask);
-        if (self.occluded[slot] == value) return;
-        self.occluded[slot] = value;
-        self.dirty_words.set(self.sentIndex(index, at).word);
-        self.touch(index);
-    }
-
-    fn restoreSections(self: *Streaming, index: usize, at: Position, visible: u32) void {
-        assert(self.hasSent(index, at));
-        const slot = self.columnIndex(index, at);
-        const painted = if (self.streams[index].debug_history) self.painted[slot] else 0;
-        const known = visible & self.disclosed[slot] & ~(self.stale[slot] | painted);
-        const restored = self.occluded[slot] & known;
-        if (restored == 0) return;
-        self.occluded[slot] &= ~restored;
-        self.dirty_words.set(self.sentIndex(index, at).word);
-        self.touch(index);
-        assert(self.occluded[slot] & known == 0);
-    }
-
-    fn needsRefresh(self: *const Streaming, index: usize, at: Position) bool {
-        const rank = self.order.positionRank(self.streams[index].center, at);
-        return self.refresh_bits[index * self.grid.words + rank / 64] & (@as(u64, 1) << @intCast(rank % 64)) != 0;
-    }
-
-    fn clearRefresh(self: *Streaming, index: usize, at: Position) void {
-        if (!chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at)) return;
-        const rank = self.order.positionRank(self.streams[index].center, at);
-        self.refresh_bits[index * self.grid.words + rank / 64] &= ~(@as(u64, 1) << @intCast(rank % 64));
-    }
-
-    fn updateView(self: *Streaming, index: usize, current: View) void {
-        const previous = self.views[index];
-        const same = previous.world == current.world and previous.life == current.life and std.meta.eql(previous.handle, current.handle);
-        self.views[index] = current;
-        if (current.frontier_debug) self.streams[index].debug_history = true;
-        if (previous.teleport_id != current.teleport_id) self.streams[index].prepared_teleport = 0;
-        if (!same) self.biomes[index] = null;
-        if (same and previous.frontier_debug != current.frontier_debug) self.refreshReady(index);
-        self.floods.look(index, .{
-            .world = current.world,
-            .point = current.eyePoint(),
-            .center = current.center,
-            .radius = self.coverage(index),
-            .there = current.handle != null and current.ready,
-            .hides = current.occlusion,
-            .frontier = current.frontier_debug,
-        }, !same);
-        if (previous.occlusion != current.occlusion) self.refreshReady(index);
-    }
-
-    fn constantMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
-        const slot = self.columnIndex(index, .{ .x = column.x, .z = column.z });
-        return self.floods.geometry.skyAirForView(index, column, count) & ~self.stale[slot];
-    }
-
-    fn frontierMask(self: *const Streaming, index: usize, at: Position) u32 {
-        if (!self.views[index].frontier_debug) return 0;
-        const stream = self.streams[index];
-        const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
-        return self.floods.frontier(index, at) & ~self.nearMask(index, column, stream.section_count);
-    }
-
-    fn disclosureMasks(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) DisclosureMasks {
-        const occupied = self.nearMask(index, column, count);
-        if (!self.config.occlusion or !self.views[index].occlusion) {
-            const all = self.unrestrictedMask(index, count);
-            return .{ .visibility = all, .disclosure = all };
-        }
-        const at: Position = .{ .x = column.x, .z = column.z };
-        if (!self.floods.decided(index, at)) return .{ .visibility = occupied, .disclosure = occupied };
-        const visible = self.floods.visible(index, at) | occupied;
-        assert(visible >> 1 >> @intCast(count - 1) == 0);
-        return .{ .visibility = visible, .disclosure = visible | self.constantMask(index, column, count) };
-    }
-
-    fn occupiedColumn(self: *const Streaming, index: usize) ?DeliveryColumn {
-        const view = self.views[index];
-        const stream = self.streams[index];
-        const handle = view.handle orelse return null;
-        if (!view.ready or stream.setup != .streaming or stream.generation != handle.generation) return null;
-        for (0..9) |offset| {
-            const relative = chunk_horizon.spiral(offset);
-            const column: DeliveryColumn = .{ .world = view.world, .at = .{ .x = view.center.x + relative.x, .z = view.center.z + relative.z } };
-            if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) continue;
-            const occupied = self.nearMask(index, .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section }, stream.section_count);
-            if (occupied == 0) continue;
-            if (!self.hasSent(index, column.at) or self.missingSections(index, column.at, occupied) != 0 or self.occludedMask(index, column.at) & occupied != 0) return column;
-        }
-        return null;
-    }
-
-    fn beginTile(self: *Streaming, column: DeliveryColumn) void {
-        assert(self.tile == null);
-        const dimension = self.deps.worlds.get(column.world).?.dimension;
-        const group = self.deps.chunks.storageGroup(.{ .world = column.world, .x = column.at.x, .y = dimension.minimumSection(), .z = column.at.z });
-        self.tile_watch.configure(.{
-            .world = column.world,
-            .minimum = .{ .x = group.minimum.x, .y = dimension.minimumSection(), .z = group.minimum.z },
-            .maximum = .{ .x = group.minimum.x + group.side - 1, .y = dimension.minimumSection() + @as(i32, @intCast(dimension.sectionCount())) - 1, .z = group.minimum.z + group.side - 1 },
-        }, self.tile_revisions);
-        self.tile = .{ .world = column.world, .minimum = .{ .x = group.minimum.x, .z = group.minimum.z }, .side = group.side, .audience = self.observers_index.window(.{ .world = column.world, .x = group.minimum.x, .z = group.minimum.z }, self.deliveryRadius() + group.side - 1, self.tile_observers) };
-    }
-
-    fn tileColumn(self: *Streaming, at: Position) ?Pending {
-        const tile = self.tile.?;
-        var nearby = self.candidateObservers(tile.world, at);
-        while (nearby.next()) |index| {
-            if (!self.canDeliverColumn(index, .{ .world = tile.world, .at = at })) continue;
-            return .{ .world = tile.world, .at = at, .owner = index, .protocol = self.views[index].protocol };
-        }
-        return null;
-    }
-
-    fn nextTileColumn(self: *Streaming) ?Pending {
-        if (self.tile == null) return null;
-        while (self.tile.?.scanned < self.tile.?.columns()) {
-            const at = self.tile.?.at(self.tile.?.cursor);
-            if (self.tileColumn(at)) |candidate| return candidate;
-            self.tile.?.cursor = (self.tile.?.cursor + 1) % self.tile.?.columns();
-            self.tile.?.scanned += 1;
-        }
-        self.releaseTile();
-        return null;
-    }
-
-    pub fn releaseTile(self: *Streaming) void {
-        self.tile = null;
-    }
-
-    fn canDeliverColumn(self: *const Streaming, index: usize, column: DeliveryColumn) bool {
-        const view = self.views[index];
-        const handle = view.handle orelse return false;
-        const stream = self.streams[index];
-        if (!view.ready or view.world != column.world or stream.setup != .streaming or stream.generation != handle.generation) return false;
-        if (!chunk_horizon.contains(self.streamRadius(index), stream.center, column.at)) return false;
-        const ready = self.floods.decided(index, column.at);
-        // Vanilla sends a column once. Clients of 1.21.5 and later wait on their loading screen
-        // for the column they stand in and do not move where they have none, so no column goes
-        // ahead of the visibility that decides it, to be sent again whole once that is known.
-        if (self.floods.waitsFor(index) and !ready) return false;
-        // A concealed first column has no permitted biome for padding its hidden sections.
-        if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) return false;
-        if (self.hasSent(index, column.at)) {
-            if (!self.needsRefresh(index, column.at)) return false;
-            // Decided as the pass decides it (`disclosureMasks`), or a column let through as
-            // reused would be sent past the grant.
-            if (self.floods.decided(index, column.at)) {
-                const location: section_visibility_world.Column = .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section };
-                const masks = self.disclosureMasks(index, location, stream.section_count);
-                if (self.canReuseColumn(index, column.at, masks.disclosure, masks.visibility)) return true;
-            }
-        }
-        // One whose frame is on its way waits for it, and holds back no other.
-        if (self.awaited(column.world, column.at)) return false;
-        // As many as its client takes a tick, in batches it acknowledges.
-        const sender = self.senders[index];
-        return sender.generation == handle.generation and sender.planned < sender.grant;
-    }
-
-    /// Whether a column's frame is on its way: from light in memory, or its tile queued.
-    fn awaited(self: *const Streaming, world: u32, at: Position) bool {
-        return self.tileAwaited(world, at) or self.deps.lighting.frameAwaited(world, at.x, at.z);
-    }
-
-    /// Whether a column's tile is queued for this thread to produce.
-    fn tileAwaited(self: *const Streaming, world: u32, at: Position) bool {
-        const tile: Position = .{ .x = @divFloor(at.x, warm_tile), .z = @divFloor(at.z, warm_tile) };
-        if (self.floods.producing) |held| if (held.world == world and std.meta.eql(held.at, tile)) return true;
-        for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, tile)) return true;
-        return false;
-    }
-
-    /// `awaited` with light in memory as the pass first found it, taken whole at once. Light in
-    /// memory changes only between ticks, which any answer may already be behind.
-    fn awaitedThisPass(self: *Streaming, world: u32, at: Position) bool {
-        assert(self.passes != 0);
-        if (self.tileAwaited(world, at)) return true;
-        if (self.awaited_pass != self.passes) {
-            self.awaited_count = self.deps.lighting.framesAwaited(self.awaited_frames).len;
-            self.awaited_pass = self.passes;
-        }
-        const key: memory_light.Key = .{ .world = world, .x = at.x, .z = at.z };
-        return std.sort.binarySearch(memory_light.Key, self.awaited_frames[0..self.awaited_count], key, memory_light.Key.order) != null;
-    }
-
-    /// The nearest column a stream is still to send whose frame is not on its way.
-    fn nearestUnsent(self: *Streaming, index: usize) ?Position {
-        const side: usize = @intCast(2 * self.deliveryRadius() + 1);
-        const stream = self.streams[index];
-        const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
-        var rank = stream.cursor;
-        while (rank < side * side) {
-            const word = rank / 64;
-            const available = bits[word] & (@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(rank % 64)));
-            if (available == 0) {
-                rank = (word + 1) * 64;
-                continue;
-            }
-            rank = word * 64 + @as(usize, @ctz(available));
-            if (rank >= side * side) return null;
-            const at = self.order.at(stream.center, rank);
-            if (!self.awaitedThisPass(self.views[index].world, at)) return at;
-            rank += 1;
-        }
-        return null;
-    }
-
-    fn unrestrictedMask(self: *const Streaming, index: usize, count: usize) u32 {
-        assert(!self.config.occlusion or !self.views[index].occlusion);
-        return (@as(u32, 1) << @intCast(count)) - 1;
-    }
-
-    /// The sections of a column the player always holds whole: the 27 around its eye section
-    /// (`View.eyeSection`). They reach past vanilla's block interaction range and one block more
-    /// (5.5 at most, in creative), so nothing the client breaks on its own prediction, nor what
-    /// that opens, is hidden from it, and nothing it can fall or step into is either. A range
-    /// raised past 15 by an attribute would outgrow them. Block sync corrects their filler.
-    fn nearMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
-        const view = self.views[index];
-        assert(count > 0 and count <= section_views.maximum_sections);
-        assert(column.world == view.world and view.eye_max >= view.eye_min[1]);
-        const eye = view.eyeSection();
-        if (@abs(column.x - eye.x) > 1 or @abs(column.z - eye.z) > 1) return 0;
-        const middle = eye.y - column.minimum;
-        const last: i32 = @intCast(count - 1);
-        if (middle + 1 < 0 or middle - 1 > last) return 0;
-        const lower = @max(middle - 1, 0);
-        const upper = @min(middle + 1, last);
-        return ((@as(u32, 1) << @intCast(upper + 1)) - 1) & ~((@as(u32, 1) << @intCast(lower)) - 1);
-    }
-
-    fn disclosureState(self: *const Streaming, index: usize, at: Position) DisclosureState {
-        const stream = self.streams[index];
-        const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
-        const slot = self.columnIndex(index, at);
-        return .{
-            .column = column,
-            .count = @intCast(stream.section_count),
-            .masks = self.disclosureMasks(index, column, stream.section_count),
-            .stale = self.stale[slot],
-            .disclosed = self.disclosed[slot],
-            .biomes = self.biome_disclosed[slot],
-            .frontier = self.frontierMask(index, at),
-            .painted = if (self.streams[index].debug_history) self.painted[slot] else 0,
-            .debug = self.views[index].frontier_debug,
-        };
-    }
-
-    fn sameDisclosure(self: *const Streaming, a: usize, b: usize, at: Position) bool {
-        if (a == b) return true;
-        assert(self.views[a].world == self.views[b].world);
-        assert(self.streams[a].minimum_section == self.streams[b].minimum_section and self.streams[a].section_count == self.streams[b].section_count);
-        return std.meta.eql(self.disclosureState(a, at), self.disclosureState(b, at));
-    }
-
-    fn disclosedBiome(source: chunk_encoding.BiomeNeighborhood.Source, count: usize, disclosed: u32) ?u16 {
-        if (disclosed == 0) return null;
-        return source.get(count, 4, @ctz(disclosed)).?.get(0);
-    }
-
-    fn biomeMasks(self: *const Streaming, index: usize, at: Position, center_mask: u32, available: *const [9]u32, earlier: Earlier) [9]u32 {
-        var masks: [9]u32 = @splat(0);
-        masks[4] = center_mask & available[4];
-        if (!self.config.occlusion) return masks;
-        const radius = self.streamRadius(index);
-        const center = self.streams[index].center;
-        assert(@abs(@as(i64, at.x) - center.x) <= radius and @abs(@as(i64, at.z) - center.z) <= radius);
-        for (0..9) |column| {
-            if (column == 4 or available[column] == 0) continue;
-            const neighbor: Position = .{ .x = at.x + @as(i32, @intCast(column % 3)) - 1, .z = at.z + @as(i32, @intCast(column / 3)) - 1 };
-            if (@abs(@as(i64, neighbor.x) - center.x) > radius or @abs(@as(i64, neighbor.z) - center.z) > radius) continue;
-            if (earlier.biomeDisclosure(index, neighbor)) |disclosed| {
-                masks[column] = disclosed & available[column];
-                continue;
-            }
-            if (!self.hasSent(index, neighbor)) continue;
-            const slot = self.columnIndex(index, neighbor);
-            masks[column] = self.biome_disclosed[slot] & ~self.stale[slot] & available[column];
-        }
-        return masks;
-    }
-
-    fn coverBiome(self: *Streaming, index: usize, disclosed: ?u16) i32 {
-        if (disclosed) |biome| self.biomes[index] = biome;
-        return self.biomes[index] orelse self.config.fallback_biome;
-    }
-
-    /// Whether the view of what players hold the tick took as `ticks` was reached had this column for
-    /// the player for certain: a delivery is published after it is sent, and seen at the next capture
-    /// or the one after.
-    pub fn deliveredBy(self: *const Streaming, index: usize, at: Position, ticks: u64) bool {
-        return self.hasSent(index, at) and self.delivered_at[self.columnIndex(index, at)] + 2 <= ticks;
+        return @min(view_distance, self.deps.players.config.render_distance) + @as(i32, self.config.prefetch);
     }
 
     /// Whether the player's client was sent a column its view takes, null for a column outside the
-    /// view or a stream not delivering yet: what measures how long a column waits to go out.
-    pub fn sentInView(self: *const Streaming, index: usize, at: Position) ?bool {
-        const view = self.views[index];
-        const stream = self.streams[index];
-        const handle = view.handle orelse return null;
-        if (!view.ready or stream.setup != .streaming or stream.generation != handle.generation) return null;
-        if (!chunk_horizon.contains(self.viewDistance(view.view_distance), view.center, at)) return null;
-        return self.hasSent(index, at);
+    /// view or a player not sent any yet: what measures how long a column waits to go out.
+    pub fn sentInView(self: *const Streaming, player: usize, at: Position) ?bool {
+        const view = self.views[player];
+        if (self.choosing.places[player] == null) return null;
+        if (!chunk_horizon.contains(@min(view.view_distance, self.deps.players.config.render_distance), view.center, at)) return null;
+        return self.choosing.hasSent(player, at);
     }
 
-    pub fn visibilityReady(self: *const Streaming, index: usize, at: Position) bool {
-        return self.hasSent(index, at) and
-            self.stale[self.columnIndex(index, at)] & ~self.occludedMask(index, at) == 0;
+    /// Nothing is left to send a player: its client holds what it sees. For tests and benches.
+    pub fn settled(self: *const Streaming, player: usize) bool {
+        return self.choosing.settled(player);
     }
 
-    pub fn sectionMaskForChanges(self: *Streaming, index: usize, section: chunks.Section, output: *[64]u64) bool {
-        const at: Position = .{ .x = section.x, .z = section.z };
-        if (!self.visibilityReady(index, at)) return false;
-        @memset(output, if (self.sectionVisible(index, section)) std.math.maxInt(u64) else 0);
+    pub fn allSettled(self: *const Streaming) bool {
+        for (self.tracked.values()) |player| if (!self.settled(player)) return false;
         return true;
     }
 
-    fn advanceCursor(self: *Streaming, index: usize) void {
-        const stream = &self.streams[index];
-        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
-        const limit = side * side;
-        assert(stream.cursor <= limit);
-        const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
-        var cursor = stream.cursor;
-        while (cursor < limit) {
-            const word = cursor / 64;
-            const available = bits[word] & (@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(cursor % 64)));
-            if (available == 0) {
-                cursor = @min(limit, (word + 1) * 64);
-                continue;
-            }
-            cursor = word * 64 + @ctz(available);
-            if (cursor >= limit) break;
-            if (self.columnPending(index, cursor)) break;
-            bits[word] &= ~(@as(u64, 1) << @intCast(cursor % 64));
-            cursor += 1;
-        }
-        stream.cursor = @min(cursor, limit);
+    /// No client is owed light, and light in memory waits for nothing.
+    pub fn lightSettled(self: *const Streaming) bool {
+        for (self.light_owed) |word| if (word != 0) return false;
+        return self.deps.lighting.memoryIdle();
     }
 
-    fn scheduleColumn(self: *Streaming, index: usize, at: Position) void {
-        const stream = &self.streams[index];
-        const radius = self.streamRadius(index);
-        if (!chunk_horizon.contains(radius, stream.center, at)) return;
-        const rank = self.order.positionRank(stream.center, at);
-        const ready = !self.config.occlusion or !self.views[index].occlusion or self.floods.decided(index, at);
-        if (self.hasSent(index, at) and ready) {
-            const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
-            const masks = self.disclosureMasks(index, column, stream.section_count);
-            self.hideSections(index, at, ~masks.visibility);
-            self.restoreSections(index, at, masks.visibility);
-            if (self.canReuseColumn(index, at, masks.disclosure, masks.visibility)) {
-                self.clearRefresh(index, at);
-                self.deliveries.reused.add(1);
-                return;
-            }
-        }
-        self.refresh_bits[index * self.grid.words + rank / 64] |= @as(u64, 1) << @intCast(rank % 64);
-        stream.cursor = @min(stream.cursor, rank);
-        self.pending = true;
-    }
-
-    fn columnPending(self: *const Streaming, index: usize, cursor: usize) bool {
-        const stream = self.streams[index];
-        const at = self.order.at(stream.center, cursor);
-        if (!chunk_horizon.contains(self.streamRadius(index), stream.center, at)) return false;
-        return !self.hasSent(index, at) or self.needsRefresh(index, at);
-    }
-
-    /// Moves the stream to a new center and view distance: pending columns that stay within it
-    /// keep their place, and what it newly covers is scheduled.
-    fn moveCenter(self: *Streaming, index: usize, center: Position, view_distance: i32) void {
-        const stream = &self.streams[index];
-        const previous = stream.center;
-        const previous_radius = self.streamRadius(index);
-        const radius = self.deliveryFor(view_distance);
-        const side: usize = @intCast(2 * self.deliveryRadius() + 1);
-        const bits = self.refresh_bits[index * self.grid.words ..][0..self.grid.words];
-        @memset(self.pending_scratch, 0);
-        for (bits, 0..) |word, word_index| {
-            var pending = word;
-            while (pending != 0) : (pending &= pending - 1) {
-                const rank = word_index * 64 + @as(usize, @ctz(pending));
-                assert(rank < side * side);
-                const at = self.order.at(previous, rank);
-                if (!chunk_horizon.contains(radius, center, at)) continue;
-                const moved = self.order.positionRank(center, at);
-                self.pending_scratch[moved / 64] |= @as(u64, 1) << @intCast(moved % 64);
-            }
-        }
-        @memcpy(bits, self.pending_scratch);
-        stream.center = center;
-        stream.view_distance = view_distance;
-        self.floods.eyes[index].radius = self.coverage(index);
-        self.touch(index);
-        stream.cursor = 0;
-        var arrivals = chunk_horizon.Difference.resized(center, radius, previous, previous_radius);
-        while (arrivals.next()) |at| self.scheduleColumn(index, at);
-        self.advanceCursor(index);
-    }
-
-    /// Has the columns looked at again whose masks a new view decides otherwise.
-    fn takeAnswers(self: *Streaming) void {
-        for (self.floods.answered.values()) |index| self.refreshVisibility(index);
-        self.floods.answered.clear();
-    }
-
-    fn refreshVisibility(self: *Streaming, index: usize) void {
-        assert(self.floods.geometry.ready(index));
-        const revision = self.floods.geometry.revision(index);
-        if (self.streams[index].visibility_revision == revision) return;
-        const previous = self.streams[index].visibility_revision;
-        const previous_origin = self.streams[index].visibility_origin;
-        const source = self.floods.geometry.sourceSnapshot(index).section;
-        const origin: Position = .{ .x = source.x, .z = source.z };
-        self.streams[index].visibility_revision = revision;
-        self.streams[index].visibility_origin = origin;
-        if (previous == 0 or self.views[index].frontier_debug) {
-            self.forgetProvisional(index);
-            self.refreshReady(index);
-            return;
-        }
-        self.recheckProvisional(index);
-        var changed = self.floods.geometry.changes(index);
-        while (changed.next()) |at| self.scheduleColumn(index, at);
-        // Collision disclosure also depends on the observer, even when world masks agree.
-        for ([_]Position{ previous_origin, origin }, 0..) |center, i| {
-            if (i == 1 and std.meta.eql(previous_origin, origin)) continue;
-            for (0..9) |offset| {
-                const relative = chunk_horizon.spiral(offset);
-                self.scheduleColumn(index, .{ .x = center.x + relative.x, .z = center.z + relative.z });
-            }
-        }
-        self.advanceCursor(index);
-    }
-
-    /// Schedules the columns sent while a sweep was under way, now that one has finished.
-    fn recheckProvisional(self: *Streaming, index: usize) void {
-        if (self.streams[index].provisional == 0) return;
-        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
-        for (0..side * side) |rank| {
-            const at = self.order.at(self.streams[index].center, rank);
-            if (!chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at)) continue;
-            const slot = self.columnIndex(index, at);
-            if (!self.provisional[slot]) continue;
-            self.provisional[slot] = false;
-            self.scheduleColumn(index, at);
-        }
-        self.streams[index].provisional = 0;
-    }
-
-    /// A full refresh checks every column, provisional ones with them.
-    fn forgetProvisional(self: *Streaming, index: usize) void {
-        if (self.streams[index].provisional == 0) return;
-        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
-        for (0..side * side) |rank| {
-            const at = self.order.at(self.streams[index].center, rank);
-            if (!chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at)) continue;
-            self.provisional[self.columnIndex(index, at)] = false;
-        }
-        self.streams[index].provisional = 0;
-    }
-
-    fn refreshReady(self: *Streaming, index: usize) void {
-        if (self.floods.waitsFor(index)) return;
-        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
-        @memset(self.refresh_bits[index * self.grid.words ..][0..self.grid.words], 0);
-        self.streams[index].cursor = side * side;
-        self.deliveries.refresh_scans.add(1);
-        for (0..side * side) |rank| self.scheduleColumn(index, self.order.at(self.streams[index].center, rank));
-        self.deliveries.refresh_columns.add(side * side);
-        self.advanceCursor(index);
-        self.pending = true;
-    }
-
-    pub fn invalidateSection(self: *Streaming, index: usize, section: chunks.Section) void {
+    /// Whether what is sent of a section within a player's reach is still to be made true, and what it
+    /// is then marked as. Its column has to be here, and what the player sees of it current.
+    pub fn takeTruth(self: *Streaming, player: usize, section: chunks.Section) bool {
         const at: Position = .{ .x = section.x, .z = section.z };
-        if (!self.hasSent(index, at)) return;
-        const stream = self.streams[index];
-        const offset = section.y - stream.minimum_section;
-        assert(offset >= 0 and offset < stream.section_count);
-        self.stale[self.columnIndex(index, at)] |= @as(u32, 1) << @intCast(offset);
-        self.touch(index);
+        if (!self.choosing.hasSent(player, at) or !self.inWorld(section)) return false;
+        const column = self.choosing.index(player, at);
+        const occluded = self.choosing.occluded[column];
+        if (self.choosing.stale[column] & ~occluded != 0) return false;
+        const bit = @as(u32, 1) << @intCast(section.y - self.visibility.streams[player].minimum_section);
+        if ((occluded | self.choosing.truthful[column]) & bit != 0 or !self.inMemory(section)) return false;
+        self.choosing.truthful[column] |= bit;
+        return true;
     }
 
-    pub fn sectionVisible(self: *const Streaming, index: usize, section: chunks.Section) bool {
-        const dimension = self.deps.worlds.get(section.world) orelse return false;
-        const offset = section.y - dimension.dimension.minimumSection();
-        if (offset < 0 or offset >= dimension.dimension.sectionCount()) return false;
-        return self.occludedMask(index, .{ .x = section.x, .z = section.z }) & (@as(u32, 1) << @intCast(offset)) == 0;
-    }
-
-    fn touch(self: *Streaming, index: usize) void {
-        self.near_revisions[index] +%= 1;
-    }
-
-    /// What block sync compares to know nothing it reads of a player's near columns changed.
-    pub fn nearRevision(self: *const Streaming, index: usize) u64 {
-        return self.near_revisions[index];
-    }
-
-    fn markSent(self: *Streaming, index: usize, at: Position, value: bool) void {
-        if (value) assert(chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at));
-        const slot = self.sentIndex(index, at);
-        if (!value) {
-            if (self.streams[index].debug_history) self.painted[self.columnIndex(index, at)] = 0;
-            self.light_receipts.reset(self.columnIndex(index, at), 1);
-            self.biome_disclosed[self.columnIndex(index, at)] = 0;
-            self.occluded[self.columnIndex(index, at)] = std.math.maxInt(u32);
-            self.stale[self.columnIndex(index, at)] = 0;
-            self.disclosed[self.columnIndex(index, at)] = 0;
-            if (self.provisional[self.columnIndex(index, at)]) {
-                self.provisional[self.columnIndex(index, at)] = false;
-                self.streams[index].provisional -= 1;
+    /// What a client in a test or a bench does with a packet it takes: acknowledges each batch
+    /// of chunks it closes, as fast as it comes.
+    pub fn clientsTook(self: *Streaming, taken: sessions.Service.Taken) void {
+        // The packet id that closes a batch, a varint and all the two share, written once for each
+        // protocol met: every packet goes past this, to every recipient.
+        var buffer: [16]u8 = undefined;
+        var protocol: ?i32 = null;
+        var closing_id: []const u8 = &.{};
+        var pieces = sessions.Pieces.ofBytes(taken.bytes, taken.meta.pieces);
+        while (pieces.next()) |bytes| {
+            var recipients = taken.recipients.iterator();
+            while (recipients.next()) |handle| {
+                const player = &self.deps.players.records[handle.index];
+                if (protocol != player.protocol) {
+                    const closing = self.deps.packets.writePacket(writeBatchFinished, player.protocol, &buffer, .{0}) catch continue;
+                    var last: usize = 0;
+                    while (closing[last] & 0x80 != 0) last += 1;
+                    closing_id = closing[0 .. last + 1];
+                    protocol = player.protocol;
+                }
+                // The first byte rules out nearly every packet without a call.
+                if (bytes.len >= closing_id.len and bytes[0] == closing_id[0] and std.mem.eql(u8, bytes[0..closing_id.len], closing_id)) player.batches_received +%= 1;
             }
-            self.clearRefresh(index, at);
         }
-        self.sent[slot.word] = (self.sent[slot.word] & ~slot.mask) | (slot.mask * @intFromBool(value));
-        self.dirty_words.set(slot.word);
-        self.touch(index);
+    }
+
+    // The debug view.
+
+    pub fn attachDebug(self: *Streaming, slots: []streaming_debug.Slot) void {
+        assert(self.debug_slots.len == 0 and slots.len != 0);
+        self.debug_slots = slots;
+    }
+
+    /// Has a player shown where its view ends, or no more. False if it is not here.
+    pub fn debugFrontier(self: *Streaming, handle: sessions.Handle, enabled: bool) bool {
+        if (handle.index >= self.views.len or !std.meta.eql(self.views[handle.index].handle, handle)) return false;
+        if (self.frontier_debug[handle.index] == enabled) return true;
+        self.frontier_debug[handle.index] = enabled;
+        self.repaint(handle.index);
+        return true;
+    }
+
+    /// Columns painted otherwise than the view now ends are sent again.
+    fn repaint(self: *Streaming, player: usize) void {
+        const choosing = &self.choosing;
+        const place = choosing.places[player] orelse return;
+        for (0..choosing.grid.columns) |cell| {
+            const at = choosing.positionOf(place.center, cell);
+            if (!choosing.hasSent(player, at)) continue;
+            const painted = if (self.frontier_debug[player]) self.frontierAt(player, at) & ~place.near(at) & place.all() else 0;
+            if (painted != choosing.painted[player * choosing.grid.columns + cell]) choosing.want(player, at);
+        }
+    }
+
+    fn frontierAt(self: *const Streaming, player: usize, at: Position) u32 {
+        const answer = &self.choosing.answers[player];
+        return if (answer.at(at)) |index| answer.frontier[index] else 0;
+    }
+
+    pub fn requestDebug(self: *Streaming, index: usize, handle: sessions.Handle, world: u32, life: u32) void {
+        const slot = &self.debug_slots[index];
+        if (!std.meta.eql(slot.handle, handle) or slot.world != world or slot.life != life) slot.* = .{};
+        slot.handle = handle;
+        slot.world = world;
+        slot.life = life;
+        slot.requested = true;
+    }
+
+    pub fn readDebug(self: *const Streaming, index: usize, handle: sessions.Handle, world: u32, life: u32, output: *streaming_debug.Snapshot) bool {
+        const slot = &self.debug_slots[index];
+        if (!slot.ready or !std.meta.eql(slot.handle, handle) or slot.world != world or slot.life != life) return false;
+        output.* = slot.snapshot;
+        return true;
+    }
+
+    pub fn clearDebug(self: *Streaming, index: usize) void {
+        self.debug_slots[index] = .{};
+    }
+
+    fn publishDebug(self: *const Streaming) void {
+        const choosing = &self.choosing;
+        for (self.debug_slots) |*slot| {
+            if (!slot.requested) continue;
+            const handle = slot.handle orelse continue;
+            if (handle.index >= self.views.len) continue;
+            const view = self.views[handle.index];
+            const place = choosing.places[handle.index] orelse continue;
+            if (!std.meta.eql(view.handle, handle) or view.world != slot.world or view.life != slot.life) continue;
+            const stream = self.visibility.streams[handle.index];
+            const answer = &choosing.answers[handle.index];
+            const known = place.hides and answer.radius >= 0;
+            const eye = view.eyeSection();
+            const snapshot = &slot.snapshot;
+            snapshot.* = .{
+                .world = view.world,
+                .life = view.life,
+                .epoch = choosing.tick,
+                .cell = .{ eye.x, eye.y, eye.z },
+                .source = if (known) answer.source.bounds() else null,
+                .component = if (known) answer.source.component else 0,
+                .occlusion_active = known,
+                .queued_columns = choosing.delivered[handle.index],
+                .total_columns = chunk_horizon.count(place.radius),
+            };
+            const middle_y = @divFloor(view.eye_min[1], 16);
+            for (0..streaming_debug.Snapshot.capacity) |i| {
+                const at: Position = .{ .x = view.center.x + @as(i32, @intCast(i % 3)) - 1, .z = view.center.z + @as(i32, @intCast(i / 3 % 3)) - 1 };
+                const y = middle_y + @as(i32, @intCast(i / 9)) - 1;
+                const offset = y - stream.minimum_section;
+                if (offset < 0 or offset >= stream.section_count) continue;
+                const bit = @as(u32, 1) << @intCast(offset);
+                // After a teleport the view is where the player is and its columns are still where it
+                // was. Nothing is known there about columns around the view.
+                const sent = choosing.hasSent(handle.index, at);
+                const column = if (sent) choosing.index(handle.index, at) else 0;
+                snapshot.sections[snapshot.count] = .{
+                    .bounds = .{ .minimum = .{ at.x * 16, y * 16, at.z * 16 }, .maximum = .{ at.x * 16 + 16, y * 16 + 16, at.z * 16 + 16 } },
+                    .status = streaming_debug.Status.classify(sent, sent and choosing.occluded[column] & bit == 0, sent and choosing.disclosed[column] & bit != 0, sent and choosing.stale[column] & ~choosing.occluded[column] != 0),
+                };
+                snapshot.count += 1;
+            }
+            slot.ready = true;
+            slot.requested = false;
+        }
+    }
+
+    // Packets.
+
+    fn writeBatchStart(packet: wire_1_21_5.play.toClient.packet_chunk_batch_start.Writer) ![]u8 {
+        return packet.finish();
+    }
+
+    fn writeBatchFinished(packet: wire_1_21_5.play.toClient.packet_chunk_batch_finished.Writer, size: u32) ![]u8 {
+        return (try packet.batchSize(@intCast(size))).finish();
     }
 
     fn writeUnload(packet: wire_1_21_5.play.toClient.packet_forget_level_chunk.Writer, at: Position) ![]u8 {
@@ -4014,223 +1674,6 @@ pub const Streaming = struct {
         return (try (try packet.x(at.x)).z(at.z)).finish();
     }
 };
-
-fn columnRange(side: usize, words: usize, word: usize) struct { begin: usize, count: usize } {
-    assert(words == (side * side + 63) / 64);
-    const offset = (word % words) * 64;
-    assert(offset < side * side);
-    return .{ .begin = word / words * side * side + offset, .count = @min(64, side * side - offset) };
-}
-
-const DeterministicIo = storage.system.DeterministicIo;
-
-test "visibility metadata batches respect background capacity and release leases before the next batch" {
-    const Generator = struct {
-        generated: usize = 0,
-        fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| {
-                self.generated += 1;
-                request.result = chunks.uniform(game_data.registry.block_stone_default_state, request.output);
-            }
-        }
-    };
-    for ([_]usize{ 24, 168 }) |capacity| {
-        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
-        defer deterministic.deinit();
-        const io = deterministic.io();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        const path = "visibility";
-        var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
-        defer store.deinit();
-        var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
-        defer registry.deinit();
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = capacity + 1 }, .{
-            .metrics = &registry,
-            .storage = try store.openSpace(chunks.Chunks.id),
-            .record_workspaces = try persistent_records.Workspaces.init(allocator, io, .{}),
-        });
-        const metadata = try Streaming.prepareMetadata(allocator, terrain);
-        terrain.attach();
-        defer terrain.stop();
-        const catalog = try worlds.Worlds.allocate(allocator, .{ .maximum = 1 });
-        const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 24 } });
-        var visible = try Floods.init(allocator, .{
-            .metrics = &registry,
-            .chunks = terrain,
-            .worlds = catalog,
-            .lighting = undefined,
-            .client = try terrain.client(.{ .name = "streaming", .sections = capacity }),
-            .classification = metadata,
-        }, 1, true, 3);
-        var positions: [section_visibility_world.World.batch_max]chunks.Section = undefined;
-        for (&positions, 0..) |*position, index| position.* = .{ .world = world, .x = @as(i32, @intCast(index / 24 % 3)) - 1, .y = @intCast(index % 24), .z = @as(i32, @intCast(index / 72)) - 1 };
-        try std.testing.expect(try visible.learnSources(&positions, 0));
-        try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-        try std.testing.expectEqual(@as(usize, 0), terrain.cache.pinned_entries);
-        for (positions) |position| try std.testing.expect(visible.geometry.known(position, 0, 24));
-
-        visible.geometry.invalidate();
-        var generator: Generator = .{};
-        terrain.stop();
-        terrain.setSource(chunks.Source.init(&generator, Generator.read));
-        terrain.attach();
-        var attempts: usize = 0;
-        while (true) : (attempts += 1) {
-            try std.testing.expect(attempts < positions.len * 2);
-            var missing: [positions.len]chunks.Section = undefined;
-            var count: usize = 0;
-            for (positions) |position| {
-                if (visible.geometry.known(position, 0, 24)) continue;
-                missing[count] = position;
-                count += 1;
-            }
-            if (count == 0) break;
-            _ = try visible.learnSources(missing[0..count], 0);
-            try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-            try std.testing.expect(terrain.cache.pinned_entries <= capacity);
-            while (try terrain.generation.processOne(io)) {}
-        }
-        try std.testing.expectEqual(positions.len, generator.generated);
-        try std.testing.expectEqual(@as(usize, 0), terrain.cache.pinned_entries);
-        for (positions) |position| try std.testing.expect(visible.geometry.stoneMask(.{ .world = world, .x = position.x, .z = position.z, .minimum = 0 }, 24) & (@as(u32, 1) << @intCast(position.y)) != 0);
-    }
-}
-
-test "sections changed between passes are all kept, whatever their number, taken whole while the other set fills" {
-    const Pages = chunks.section_tables.Pages;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const Fixture = struct {
-        fn published(memory: std.mem.Allocator, pages: usize) !*Streaming.Published {
-            const self = try memory.create(Streaming.Published);
-            self.geometry_pool = try .init(memory, pages * Pages.page_bytes);
-            for (&self.geometry_sets) |*set| set.* = try .init(memory, &self.geometry_pool);
-            self.geometry_writing = 0;
-            self.geometry_reading = .idle;
-            self.geometry_overflow = false;
-            self.geometry_revision = 0;
-            self.updated = false;
-            return self;
-        }
-
-        // Spread over worlds, signs and heights, so every part of a key counts.
-        fn section(at: usize) chunks.Section {
-            const n: i32 = @intCast(at);
-            return .{ .world = @intCast(at % 3), .x = @divFloor(n, 7) - 300, .y = @mod(n, 5) - 2, .z = 150 - @divFloor(n, 11) };
-        }
-
-        fn edit(at: usize, index: u12) geometry_bounds.Box {
-            return Streaming.GeometryChange.boundsFor(section(at), &.{.{ .index = index, .state = 1 }}).?;
-        }
-    };
-    const published = try Fixture.published(allocator, 32);
-    const count = 5000;
-    // Far more than a pass could once take, each section twice, the second within other bounds.
-    for (0..count) |at| published.addGeometry(Fixture.section(at), Fixture.edit(at, 0), at % 3 == 0);
-    for (0..count) |at| published.addGeometry(Fixture.section(at), Fixture.edit(at, 4095), at % 4 == 0);
-    const taken = published.takeGeometry().?;
-    try std.testing.expect(!taken.overflow);
-    try std.testing.expectEqual(@as(usize, count), taken.set.len);
-    for (0..count) |at| {
-        const extent = taken.set.get(Streaming.GeometryChange.key(Fixture.section(at))).?;
-        const whole = Streaming.GeometryChange.boundsFor(Fixture.section(at), &.{ .{ .index = 0, .state = 1 }, .{ .index = 4095, .state = 1 } }).?;
-        try std.testing.expectEqual(whole, extent.bounds);
-        try std.testing.expectEqual(at % 3 == 0 or at % 4 == 0, extent.occlusion);
-    }
-    var walk: Streaming.GeometryChange.Walk = .init(taken.set);
-    var walked: usize = 0;
-    while (walk.next()) |change| : (walked += 1) try std.testing.expect(taken.set.get(Streaming.GeometryChange.key(change.section)) != null);
-    try std.testing.expectEqual(@as(usize, count), walked);
-    // While it is read, changes go to the other set, and nothing more is taken.
-    published.addGeometry(Fixture.section(count), Fixture.edit(count, 7), true);
-    try std.testing.expectEqual(@as(usize, count), taken.set.len);
-    try std.testing.expect(published.takeGeometry() == null);
-    // Read: the simulation empties it at its next turn, and the other is taken.
-    published.geometry_reading = .done;
-    published.addGeometry(Fixture.section(count + 1), Fixture.edit(count + 1, 7), false);
-    try std.testing.expectEqual(@as(usize, 0), taken.set.len);
-    const next = published.takeGeometry().?;
-    try std.testing.expect(next.set != taken.set and !next.overflow);
-    try std.testing.expectEqual(@as(usize, 2), next.set.len);
-
-    // An owner's budget too small for a burst says so, and the set is taken as if all changed.
-    const small = try Fixture.published(allocator, 4);
-    var at: usize = 0;
-    while (!small.geometry_overflow) : (at += 1) small.addGeometry(Fixture.section(at), Fixture.edit(at, 0), true);
-    try std.testing.expect(at > 256);
-    try std.testing.expect(small.takeGeometry().?.overflow);
-}
-
-test "visibility snapshots remain stable until the simulation captures another publication" {
-    var streams = [_]Streaming.Snapshot{.{ .generation = 1, .life = 4, .setup = .streaming, .section_count = 24 }};
-    var sent = [_]u64{1};
-    var published_occluded: [9]u32 = @splat(0);
-    var published: Streaming.Published = .{
-        .occluded = &published_occluded,
-        .light_mail = undefined,
-        .geometry_pool = undefined,
-        .geometry_sets = undefined,
-        .views = &.{},
-        .streams = &streams,
-        .sent = &sent,
-        .dirty_words = try .initEmpty(std.testing.allocator, sent.len),
-        .changed_views = try lightning_rod.system.IndexSet.init(std.testing.allocator, streams.len),
-        .dirty_streams = try lightning_rod.system.IndexSet.init(std.testing.allocator, streams.len),
-    };
-    defer published.dirty_words.deinit(std.testing.allocator);
-    defer published.changed_views.deinit(std.testing.allocator);
-    defer published.dirty_streams.deinit(std.testing.allocator);
-    published.dirty_streams.insert(0);
-    var snapshot_streams: [1]Streaming.Snapshot = @splat(.{});
-    var changed: [1]u64 = undefined;
-    var snapshot_sent = [_]u64{0};
-    var snapshot_occluded: [9]u32 = @splat(0);
-    var snapshot: Streaming.Visibility = .{ .occluded = &snapshot_occluded, .reset = try lightning_rod.system.IndexSet.init(std.testing.allocator, snapshot_streams.len), .changed = &changed, .changed_words = try lightning_rod.system.IndexSet.init(std.testing.allocator, sent.len), .streams = &snapshot_streams, .sent = &snapshot_sent, .grid = .init(3), .radius = 1 };
-    defer snapshot.changed_words.deinit(std.testing.allocator);
-    defer snapshot.reset.deinit(std.testing.allocator);
-    var player: players.Players.Player = .{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .life = 4 };
-    published.dirty_words.set(0);
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expect(snapshot.visible(0, &player, 0, 0, 0));
-    try std.testing.expectEqualSlices(usize, &.{0}, snapshot.reset.values());
-    try std.testing.expectEqualSlices(usize, &.{0}, snapshot.changed_words.values());
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.reset.count);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.changed_words.count);
-    const section: chunks.Section = .{ .world = 0, .x = 0, .y = streams[0].minimum_section, .z = 0 };
-    published_occluded[0] = 1;
-    published.dirty_words.set(0);
-    try std.testing.expect(snapshot.sectionVisible(0, &player, section));
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expect(snapshot.visible(0, &player, 0, 0, 0));
-    try std.testing.expect(!snapshot.sectionVisible(0, &player, section));
-    try std.testing.expectEqual(@as(u64, 1), snapshot.changed[0]);
-    published_occluded[0] = 0;
-    published.dirty_words.set(0);
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expect(snapshot.sectionVisible(0, &player, section));
-    try std.testing.expectEqual(@as(u64, 1), snapshot.changed[0]);
-    sent[0] = 0;
-    published.dirty_words.set(0);
-    try std.testing.expect(snapshot.visible(0, &player, 0, 0, 0));
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expect(!snapshot.visible(0, &player, 0, 0, 0));
-    try std.testing.expectEqual(@as(usize, 0), snapshot.reset.count);
-    try std.testing.expectEqual(@as(u64, 1), snapshot.changed[0]);
-    sent[0] = 1;
-    streams[0].generation = 2;
-    published.dirty_streams.insert(0);
-    published.dirty_words.set(0);
-    snapshot.capture(&published, std.testing.io);
-    try std.testing.expect(!snapshot.visible(0, &player, 0, 0, 0));
-    player.handle.?.generation = 2;
-    try std.testing.expect(snapshot.visible(0, &player, 0, 0, 0));
-    player.life += 1;
-    try std.testing.expect(!snapshot.visible(0, &player, 0, 0, 0));
-}
 
 test "a filtered audience keeps whoever sees a section of the box, its column and its block, one at a time" {
     const allocator = std.testing.allocator;
@@ -4250,13 +1693,14 @@ test "a filtered audience keeps whoever sees a section of the box, its column an
             stream.* = .{
                 .generation = rng.uintLessThan(u32, 2) + 1,
                 .life = rng.uintLessThan(u32, 2),
-                .setup = if (rng.uintLessThan(u8, 8) == 0) .opening else .streaming,
+                .world = rng.uintLessThan(u32, 2),
                 .center = .{ .x = rng.intRangeAtMost(i32, -3, 3), .z = rng.intRangeAtMost(i32, -3, 3) },
                 .minimum_section = rng.intRangeAtMost(i32, -4, 0),
                 .section_count = rng.intRangeAtMost(usize, 1, 24),
                 .view_distance = rng.intRangeAtMost(i32, 0, 4),
             };
-            record.* = .{ .handle = if (rng.uintLessThan(u8, 8) == 0) null else .{ .index = @intCast(index), .generation = rng.uintLessThan(u32, 2) + 1 }, .world = rng.uintLessThan(u32, 2), .life = rng.uintLessThan(u32, 2) };
+            record.* = .{ .handle = if (rng.uintLessThan(u8, 8) == 0) null else .{ .index = @intCast(index), .generation = rng.uintLessThan(u32, 2) + 1 }, .world = stream.world, .life = rng.uintLessThan(u32, 2) };
+            if (rng.uintLessThan(u8, 8) == 0) record.world ^= 1;
         }
         rng.bytes(std.mem.sliceAsBytes(&sent));
         // Mostly shown, so a few occluded sections decide.
@@ -4277,7 +1721,7 @@ test "a filtered audience keeps whoever sees a section of the box, its column an
         for (0..count) |index| if (rng.uintLessThan(u8, 4) != 0) row.insert(index);
         var expected: [count]bool = undefined;
         for (&expected, 0..) |*keep, player| {
-            // One player and one section at a time, as the checks were asked before.
+            // One player and one section at a time.
             const stream = streams[player];
             const radius = @min(stream.view_distance, snapshot.radius);
             const last = stream.minimum_section + @as(i32, @intCast(stream.section_count)) - 1;
@@ -4299,65 +1743,6 @@ test "a filtered audience keeps whoever sees a section of the box, its column an
         snapshot.filter(&records, .{ .world = world, .bounds = bounds, .column = column, .block = block }, row);
         for (expected, 0..) |keep, player| try std.testing.expectEqual(keep, row.view().contains(player));
     }
-}
-
-test "light mail carries each patched section as it was and refuses what it has no room for" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const mail = try Streaming.LightMail.create(arena.allocator(), 1);
-    try std.testing.expect(mail.empty());
-    var dense: [3][memory_light.section_bytes]u8 = undefined;
-    for (&dense, 0..) |*bytes, index| @memset(bytes, @intCast(index + 1));
-    var light: memory_light.Sections = undefined;
-    light.light[0][2] = .{ .dense = &dense[0] };
-    light.light[0][5] = .{ .uniform = 7 };
-    light.light[1][2] = .{ .dense = &dense[1] };
-    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b100 }, &light, .{}));
-    // The mail holds its own copy. What the store does next cannot change it.
-    @memset(&dense[0], 0xee);
-    var view: memory_light.Sections = undefined;
-    mail.view(&mail.deltas[0], &view);
-    try std.testing.expectEqual(@as(u8, 1), view.light[0][2].dense[100]);
-    // The column patched again before its delta went out keeps one delta, of the sections of
-    // both, as they are now, written over the bytes it held: only the section new to it takes room.
-    light.light[1][0] = .{ .dense = &dense[2] };
-    try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0, 0b1 }, &light, .{}));
-    try std.testing.expect(!mail.empty());
-    try std.testing.expectEqual(@as(usize, 1), mail.count);
-    try std.testing.expectEqual(@as(usize, 3), mail.used);
-    const first = &mail.deltas[0];
-    mail.view(first, &view);
-    try std.testing.expectEqual([2]u32{ 0b100100, 0b101 }, first.sections);
-    try std.testing.expectEqual(@as(u8, 0xee), view.light[0][2].dense[100]);
-    try std.testing.expectEqual(@as(u4, 7), view.light[0][5].uniform);
-    try std.testing.expectEqual(@as(u8, 2), view.light[1][2].dense[0]);
-    try std.testing.expectEqual(@as(u8, 3), view.light[1][0].dense[2047]);
-    for (0..8) |_| try std.testing.expect(mail.add(3, .{ .x = -4, .z = 9 }, .{ 0b100100, 0b101 }, &light, .{}));
-    try std.testing.expectEqual(@as(usize, 1), mail.count);
-    try std.testing.expectEqual(@as(usize, 3), mail.used);
-
-    // Without room for every dense section of a column nothing of it is taken.
-    var everything: memory_light.Sections = undefined;
-    for (0..2) |layer| for (0..memory_light.sections_max) |section| {
-        everything.light[layer][section] = .{ .dense = &dense[1] };
-    };
-    const all = (@as(u32, 1) << memory_light.sections_max) - 1;
-    var taken: usize = 0;
-    while (mail.add(0, .{ .x = @intCast(taken), .z = 0 }, .{ all, all }, &everything, .{})) taken += 1;
-    try std.testing.expect(taken >= 1);
-    try std.testing.expectEqual(@as(usize, 1 + taken), mail.count);
-    try std.testing.expectEqual(@as(usize, 3 + taken * 2 * memory_light.sections_max), mail.used);
-    // Uniform sections need none, so they still fit until the list of columns is full.
-    var z: i32 = 1;
-    while (mail.add(0, .{ .x = 0, .z = z }, .{ 0b100000, 0 }, &light, .{})) z += 1;
-    try std.testing.expectEqual(mail.deltas.len, mail.count);
-    // A column it holds still takes its patches.
-    try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light, .{}));
-
-    mail.next = mail.count;
-    try std.testing.expect(mail.empty());
-    mail.clear();
-    try std.testing.expectEqual(@as(usize, 0), mail.used);
 }
 
 test "a face feeds the section across it where a cell of it holds light 2 or more" {
@@ -4404,66 +1789,25 @@ test "a face feeds the section across it where a cell of it holds light 2 or mor
     try std.testing.expectEqual([4]u32{ 0b1000, 0b0100, 0, 0b1100 }, feeds.sides);
 }
 
-test "one column that begins and ends the batch of everyone in a crowd fits its parcel" {
-    const parcel = sessions.parcel;
+test "a parcel holds the columns of a batch, each for a player of their own or all for everyone" {
     const recipients = try std.testing.allocator.alloc(u16, 4096);
     defer std.testing.allocator.free(recipients);
     for (recipients, 0..) |*slot, at| slot.* = @intCast(at);
-    const truths: [stitching.truthBytes(Streaming.reach_sections_max)]u8 = @splat(1);
     for ([_]usize{ 1, 64, 1024, 4096 }) |playing| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const room = parcel.Writer.bytesFor(Streaming.batchContent(1, playing, playing), playing, 1);
+        const room = parcel.Writer.bytesFor(Streaming.batchContent(playing, playing), playing, 1);
         // No page more than was asked for.
         var memory: @typeInfo(@FieldType(parcel.Blocks, "memory")).pointer.child = try .init(arena.allocator(), room);
         var blocks: parcel.Blocks = try .init(arena.allocator(), &memory);
         const block = blocks.take(room, 0).?;
         var writer: parcel.Writer = .{ .blocks = &blocks, .block = block, .shares = .{ .slots = playing } };
         const batch_bytes: [Streaming.batch_end_bytes]u8 = @splat(2);
-        for (recipients[0..playing]) |slot| writer.packet(&batch_bytes, &.{slot});
-        var chunk = std.mem.zeroes(parcel.Chunk);
-        chunk.truths = blocks.put(block, &truths);
-        writer.chunk(&chunk, recipients[0..playing]);
-        for (recipients[0..playing]) |slot| writer.packet(&batch_bytes, &.{slot});
+        const chunk = std.mem.zeroes(parcel.Chunk);
+        for (recipients[0..playing]) |slot| {
+            writer.packet(&batch_bytes, &.{slot});
+            writer.chunk(&chunk, &.{slot});
+            writer.packet(&batch_bytes, &.{slot});
+        }
     }
-}
-
-test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {
-    var view: Streaming.View = .{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 0, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .chunks_per_tick = 6 };
-    var sender: Streaming.Sender = .{};
-    // Before the first acknowledgement one tick may go unacknowledged, however many passes it
-    // sends its columns in.
-    // Nine a tick until the client says how many it takes, as vanilla.
-    sender.pace(view, 1, .client);
-    try std.testing.expectEqual(@as(u32, 9), sender.grant);
-    sender.sent(2);
-    sender.sent(3);
-    sender.pace(view, 0, .client);
-    try std.testing.expectEqual(@as(u32, 4), sender.grant);
-    sender.sent(1);
-    sender.pace(view, 1, .client);
-    try std.testing.expectEqual(@as(u32, 0), sender.grant);
-    // Acknowledged batches free the tick they were sent in, and then ten ticks may wait.
-    view.batches_received = 3;
-    for (0..10) |_| {
-        sender.pace(view, 1, .client);
-        try std.testing.expect(sender.grant >= 1);
-        sender.sent(1);
-        sender.pace(view, 0, .client);
-        sender.sent(1);
-    }
-    sender.pace(view, 1, .client);
-    try std.testing.expectEqual(@as(u32, 0), sender.grant);
-    // One of a tick's two batches acknowledged leaves that tick waiting; both free it.
-    view.batches_received += 1;
-    sender.pace(view, 1, .client);
-    try std.testing.expectEqual(@as(u32, 0), sender.grant);
-    view.batches_received += 1;
-    sender.pace(view, 1, .client);
-    try std.testing.expect(sender.grant >= 1);
-    // All acknowledged, the quota starts again from one column, as vanilla's does.
-    view.batches_received += 18;
-    sender.pace(view, 0, .client);
-    try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
-    try std.testing.expectEqual(@as(f32, 1), sender.quota);
 }

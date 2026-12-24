@@ -30,7 +30,7 @@ pub const Parts = struct {
 
         pub fn of(simulation: anytype, keeper: *Keeper) World {
             return .{
-                .terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(terrain.streaming.Streaming), .blocks = simulation.get(terrain.block_sync.BlockSynchronization), .io = simulation.io },
+                .terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(terrain.streaming.Streaming), .io = simulation.io },
                 .disk = .{ .keeper = keeper },
             };
         }

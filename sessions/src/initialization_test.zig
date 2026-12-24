@@ -297,21 +297,59 @@ const Answer = struct {
         service.publishEarly();
         self.shown = log.published.load(.acquire) == log.position();
         self.woken = self.ready.load(.acquire) != 0;
-        var to: [3][1]network.Handle = @splat(.{handle});
-        var packets: [3]service_module.Service.Packet = undefined;
-        try std.testing.expectEqual(3, try service.reserveMany(1, &packets));
-        var bundle: [3]service_module.Service.Publication = undefined;
-        for (&bundle, &packets, &to, "[b]") |*publication, *packet, *recipient, byte| {
+        for ("[b]") |byte| {
+            var packet = try service.reserve(1);
             packet.bytes[0] = byte;
-            publication.* = .{ .packet = packet, .length = 1, .recipients = recipient };
+            try packet.publish(1, &.{handle});
         }
-        var accepted: [3]usize = undefined;
-        service.publishManyReady(&bundle, &accepted);
-        try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &accepted);
         self.bundle_hidden = log.published.load(.acquire) < log.position();
         if (self.fail) return error.TickFailed;
     }
 };
+
+test "a parcel goes out where it was sent, and with no memory for it those it is for go" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var hooks: Hooks = .{};
+    const endpoint = try createEndpoint(arena.allocator(), &hooks);
+    const handles = [_]network.Handle{ .{ .index = 0, .generation = 1 }, .{ .index = 1, .generation = 1 } };
+    for (handles) |handle| {
+        endpoint.credit[handle.index].store((@as(u64, handle.generation) << 32) | service_module.Service.active, .release);
+        endpoint.openOutput(handle);
+    }
+    endpoint.beginTick();
+    try endpoint.append(&handles, .{}, "before");
+    var writer = endpoint.reserveParcel(.{ .packets = 1, .recipients = 2, .bytes = 6 }).?;
+    writer.packet("parcel", &.{ 0, 1 });
+    endpoint.publishParcel(&writer, &.{}, &handles);
+    try endpoint.append(&handles, .{}, "after");
+    endpoint.endAndFlush(true);
+    for (handles) |handle| {
+        var at: u64 = 0;
+        var scratch: [16]u8 = @splat(0);
+        for ([_][]const u8{ "before", "parcel", "after" }) |packet| {
+            const entry = endpoint.log.nextFor(&at, @intCast(handle.index), endpoint.log.position()).?;
+            const bytes = if (entry.kind == .parcel) parcel: {
+                var records = endpoint.log.recordsOf(entry, 0);
+                break :parcel endpoint.log.blocks.whole(records.next().?.item.packet, &scratch);
+            } else entry.bytes.whole(&scratch);
+            try std.testing.expectEqualStrings(packet, bytes);
+        }
+        try std.testing.expectEqual(null, endpoint.log.nextFor(&at, @intCast(handle.index), endpoint.log.position()));
+    }
+
+    // Every page taken: the next parcel has nowhere to go, and nobody waits for it.
+    endpoint.beginTick();
+    writer = endpoint.reserveParcel(.{ .packets = 1, .recipients = 2, .bytes = 4 }).?;
+    writer.packet("lost", &.{ 0, 1 });
+    while (endpoint.log.memory.pool.take()) |_| {} else |_| {}
+    while (true) endpoint.log.append(&.{.{ .index = 1, .generation = 1 }}, .{}, "x") catch break;
+    const position = endpoint.log.position();
+    endpoint.publishParcel(&writer, &.{}, &handles);
+    try std.testing.expectEqual(position, endpoint.log.position());
+    for (handles) |handle| try std.testing.expect(!endpoint.reaches(handle));
+    endpoint.endAndFlush(true);
+}
 
 test "an answer published at the block changes' turn is read before the tick ends, failed or not" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -314,6 +314,8 @@ pub const View = struct {
     terrain: [maximum_sections]?prepared.Section.Encoded = @splat(null),
     heightmap: ?Heightmap = null,
     metadata: ?Metadata = null,
+    /// Where its sections' blocks begin, after its biomes.
+    terrain_offset: usize = 0,
     /// Where its light begins: what comes before is of its blocks alone.
     light_offset: usize = 0,
 
@@ -608,6 +610,47 @@ pub const Workspace = struct {
         self.reserved = false;
     }
 
+    /// Begins a frame as `previous` up to its sections' blocks, to be made again where they changed.
+    /// Every section follows, then the heightmap and the light, each made or copied. The revisions
+    /// and metadata stay those of `previous`: they say what the store holds, which nobody who
+    /// stitches a packet reads.
+    pub fn beginRepair(self: *Workspace, previous: *const View) void {
+        const length = previous.terrain_offset;
+        assert(length >= header_bytes and length <= previous.light_offset and length <= self.raw.len);
+        @memcpy(self.raw[0..length], previous.bytes[0..length]);
+        self.raw[41] &= ~flag_trailing;
+        self.header_offset = prefix_bytes + if (previous.metadata) |metadata_| 32 + metadata_.bytes.len else @as(usize, 0);
+        // Which sections are of one state, those states, and the bound of the others.
+        @memset(self.raw[self.header_offset + 112 ..][0 .. header_bytes - prefix_bytes - 112], 0);
+        self.biome_count = 0;
+        self.dictionary_count = 0;
+        self.reference = null;
+        self.run = 0;
+        self.cursor = length;
+        self.sections = @as(usize, previous.header.count) + 2;
+        self.written = 0;
+        self.terrain_written = 0;
+        self.heightmap_written = false;
+        self.reserved = false;
+    }
+
+    /// The next light section as another frame has it.
+    pub fn copySection(self: *Workspace, previous: *const View, index: usize, at: usize) void {
+        const value = switch (previous.layer(index, at)) {
+            .uniform => |level| return self.uniformSection(level),
+            .dense => unreachable, // A frame read holds none.
+            .encoded => |encoded| encoded,
+        };
+        _ = self.section();
+        // Its tag, decoded length, checksum and length, as `commitSection` writes them.
+        const length = 1 + 12 + value.fragment.bytes.len;
+        const start = previous.layers[index][at].offset() - 1;
+        @memcpy(self.raw[self.cursor..][0..length], previous.bytes[start..][0..length]);
+        self.cursor += length;
+        self.written += 1;
+        self.reserved = false;
+    }
+
     /// A light section of one level, which needs no plane.
     pub fn uniformSection(self: *Workspace, level: u4) void {
         _ = self.section();
@@ -757,6 +800,7 @@ pub const Workspace = struct {
             }
         }
         if (remaining != 0) return error.Corrupt;
+        view.terrain_offset = cursor;
         for (view.terrain[0..count], 0..) |*terrain, index| {
             if (view.header.uniform & (@as(u32, 1) << @intCast(index)) != 0) continue;
             if (raw.len - cursor < 2) return error.Corrupt;

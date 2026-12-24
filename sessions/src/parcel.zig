@@ -74,7 +74,7 @@ pub const Stitcher = struct {
     pub const Calls = struct {
         /// Another parcel is read from here on.
         begin: *const fn (*anyopaque) void,
-        stitch: *const fn (*anyopaque, *const Blocks, *const Chunk, []u8) anyerror!Stitched,
+        stitch: *const fn (*anyopaque, *const Blocks, *const Blocks, *const Chunk, []u8) anyerror!Stitched,
     };
     context: *anyopaque,
     calls: *const Calls,
@@ -111,26 +111,17 @@ fn recordBytes(kind: @FieldType(Header, "kind"), recipients: usize) usize {
 pub const Block = struct {
     const none = std.math.maxInt(u32);
     first: u32,
-    last: u32,
     pages: u32,
-    /// Where the next bytes go, in `last_filled`.
+    /// The page the next bytes go in, and how much of it is used.
     filling: u32,
     used: u32 = 0,
     /// The last entry that names it.
     entry: ?Position = null,
     /// Whoever filled it may name it still.
     held: bool = true,
-    /// Parcels naming it that no entry holds yet.
-    waiting: u32 = 0,
-    /// Of a parcel: where each share begins, whom it is for, a bit a connection, the blocks it names
-    /// besides its own, and the parcel that waits after it.
-    firsts: [Shares.count_max]Span = undefined,
-    audience: Span = .{},
-    names: Span = .{},
-    next: ?*Block = null,
 
     fn goes(self: *const Block, least: Position) bool {
-        return !self.held and self.waiting == 0 and (self.entry == null or self.entry.? < least);
+        return !self.held and (self.entry == null or self.entry.? < least);
     }
 };
 
@@ -185,18 +176,22 @@ pub const Blocks = struct {
             last = page;
         }
         self.after[last] = Block.none;
-        block.* = .{ .first = first, .last = last, .pages = @intCast(pages), .filling = first };
+        block.* = .{ .first = first, .pages = @intCast(pages), .filling = first };
         return block;
     }
 
     /// Whoever took a block names it no more. What it did not fill goes back now.
     pub fn letGo(self: *Blocks, block: *Block) void {
-        assert(block.held);
+        self.trim(block);
         block.held = false;
+    }
+
+    /// Whoever took a block puts nothing more in it. What it did not fill goes back.
+    pub fn trim(self: *Blocks, block: *Block) void {
+        assert(block.held);
         const spare = self.after[block.filling];
         if (spare == Block.none) return;
         self.after[block.filling] = Block.none;
-        block.last = block.filling;
         block.pages -= @intCast(self.give(spare));
         assert(block.pages > 0);
     }
@@ -245,7 +240,7 @@ pub const Blocks = struct {
     pub fn keeps(self: *const Blocks, stands: Position) bool {
         for (self.order[0..self.count]) |id| {
             const block = &self.blocks[id];
-            if (!block.held and block.waiting == 0 and !block.goes(stands)) return true;
+            if (!block.held and !block.goes(stands)) return true;
         }
         return false;
     }
@@ -303,11 +298,6 @@ pub const Blocks = struct {
             done += count;
         }
         return scratch[0..done];
-    }
-
-    /// Values placed in a block, where they lie.
-    pub fn values(self: *const Blocks, comptime T: type, span: Span) []T {
-        return @alignCast(std.mem.bytesAsSlice(T, self.pageAt(span.page)[span.offset..][0..span.length]));
     }
 
     pub fn idOf(self: *const Blocks, block: *const Block) u32 {
@@ -368,9 +358,6 @@ pub const Writer = struct {
     /// A run is a machine page, or the one record longer than that.
     const run_bytes = 4096;
 
-    /// The most blocks a parcel names besides its own.
-    pub const names_max = 64;
-
     /// What a parcel holds at most: its records, how many connections those are for in all, each
     /// counted once for every record it is named in, and the bytes they name.
     pub const Content = struct { chunks: usize = 0, packets: usize = 0, recipients: usize, bytes: usize };
@@ -387,8 +374,7 @@ pub const Writer = struct {
         // is less than the record that did not fit, so runs take twice their records at most, and
         // each share's last one.
         const records = chunk_records * (recordBytes(.chunk, 0) + 8) + packet_records * (recordBytes(.packet, 0) + 8) + content.recipients * @sizeOf(u16);
-        const total = 2 * records + @min(shares, content.recipients) * run_bytes + (content.chunks + content.packets) * 8 + content.bytes +
-            output_log.audienceWords(connections) * 8 + names_max * 4 + 16;
+        const total = 2 * records + @min(shares, content.recipients) * run_bytes + (content.chunks + content.packets) * 8 + content.bytes;
         // A page is left with less than the longest record free.
         const filled = page_bytes - longest + 1;
         return (std.math.divCeil(usize, total, filled) catch unreachable) * page_bytes;
@@ -401,23 +387,6 @@ pub const Writer = struct {
     pub fn packet(self: *Writer, bytes: []const u8, recipients: []const u16) void {
         const span = self.blocks.put(self.block, bytes);
         self.record(.packet, std.mem.asBytes(&span), recipients);
-    }
-
-    /// Whom it is for and what it names, as it is done.
-    pub fn finish(self: *Writer, audience: []const u64, names: []const *Block) void {
-        assert(names.len <= names_max);
-        const block = self.block;
-        block.firsts = self.firsts;
-        block.audience = self.blocks.place(block, audience.len * 8);
-        @memcpy(self.blocks.values(u64, block.audience), audience);
-        block.names = .{};
-        if (names.len == 0) return;
-        block.names = self.blocks.place(block, names.len * 4);
-        for (self.blocks.values(u32, block.names), names) |*id, named| {
-            assert(named.held);
-            named.waiting += 1;
-            id.* = self.blocks.idOf(named);
-        }
     }
 
     /// One record for each share some of them are in.

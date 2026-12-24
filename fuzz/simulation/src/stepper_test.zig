@@ -48,10 +48,10 @@ test "a batch acknowledged after a tick reaches streaming with the next, and is 
     for (0..ticks) |index| {
         const taken = player.batches_received;
         try tick(&running, &counters, index, true);
-        const view = streaming.views[handles[0].index];
+        const acknowledged = streaming.choosing.senders[handles[0].index].acknowledged;
         // What the clients took before this tick, and nothing they took after it.
-        try std.testing.expectEqual(taken, view.batches_received);
-        const fresh = player.batches_received != view.batches_received;
+        try std.testing.expectEqual(taken, acknowledged);
+        const fresh = player.batches_received != acknowledged;
         try std.testing.expectEqual(fresh, fuzz.harness.acknowledgedUnseen(streaming, handles, &.{taken}));
         // Taken a tick earlier and still unseen, it is a wake missed, not one on its way.
         if (fresh) try std.testing.expect(!fuzz.harness.acknowledgedUnseen(streaming, handles, &.{player.batches_received}));

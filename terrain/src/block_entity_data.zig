@@ -1,6 +1,5 @@
 //! What clients are sent of block entities after a block or section update tells them the blocks:
-//! the data each stored, read in batches as it is now, `{}` where none is stored. Block changes and
-//! block synchronization both send it, each its own packets the way it sends the blocks.
+//! the data each stored, read in batches as it is now, `{}` where none is stored.
 
 const std = @import("std");
 const chunks = @import("chunks");

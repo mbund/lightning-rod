@@ -20,6 +20,8 @@ const server_module = @import("server.zig");
 const Server = server_module.Server;
 const Simulation = server_module.Simulation;
 const Swarm = @import("swarm.zig").Swarm;
+const LightWork = @import("light_work.zig").LightWork;
+const prepared = @import("prepared.zig");
 const tape_module = @import("tape.zig");
 const Tape = tape_module.Tape;
 const explorer = @import("explorer.zig");
@@ -386,11 +388,12 @@ const terrain_steps_max = 4096;
 /// between any two of them: a tile copied and solved, or light taken and read.
 fn interleave(server: *Server, random: std.Random) !void {
     const steps = comptime std.enums.values(Terrain.Step);
-    _ = try gap(server, random, if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 2 * steps.len) else terrain_steps_max);
+    _ = try gap(server, random, if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 2 * steps.len) else terrain_steps_max, null);
 }
 
-/// A gap whose terrain stops after `stop` steps, if it is not quiet before. Whether it is quiet.
-fn gap(server: *Server, random: std.Random, stop: usize) !bool {
+/// A gap whose terrain stops after `stop` steps, if it is not quiet before, what it does for light
+/// counted in `work`. Whether it is quiet.
+fn gap(server: *Server, random: std.Random, stop: usize, work: ?*LightWork) !bool {
     const steps = comptime std.enums.values(Terrain.Step);
     const terrain = server_module.streamed;
     assert(terrain == null or terrain == &server.terrain);
@@ -412,7 +415,9 @@ fn gap(server: *Server, random: std.Random, stop: usize) !bool {
             } else _ = try server.store.maintain();
             continue;
         }
-        const progressed = try terrain.?.step(steps[server.terrain_next]);
+        const step = steps[server.terrain_next];
+        const progressed = try terrain.?.step(step);
+        if (work) |counted| try counted.stepped(terrain.?.streaming.deps.lighting);
         server.terrain_next = (server.terrain_next + 1) % steps.len;
         quiet = if (progressed) 0 else quiet + 1;
         taken += 1;
@@ -438,18 +443,19 @@ fn quietTerrain(terrain: *Terrain, quiet: usize) bool {
 /// A flood its next pass reads again is not waiting.
 fn floodWaitsOnWork(terrain: *Terrain) !void {
     const streaming = terrain.streaming;
-    if (!streaming.floods.floodWaits()) return;
-    const stalled = streaming.floods.stalled.?;
-    const geometry = &streaming.floods.geometry;
+    const floods = &streaming.preparing.floods;
+    if (!floods.floodWaits()) return;
+    const stalled = floods.stalled.?;
+    const geometry = &floods.geometry;
     const batch = geometry.missing[0..geometry.missing_count];
     assert(batch.len > 0);
-    if ((try streaming.floods.learnTopologies(batch, geometry.active.?)).any) {
+    if ((try floods.learnTopologies(batch, geometry.active.?)).any) {
         std.log.err("flood stalled with work: tile {d},{d}, batch of {d} from {d},{d}", .{ stalled.at.x, stalled.at.z, batch.len, batch[0].x, batch[0].z });
         return error.FloodStalledWithWork;
     }
     // Held only by light handed for it, which the next gap makes frames of.
-    const held = streaming.floods.producing orelse streaming.floods.named orelse return;
-    if (!streaming.deps.lighting.handedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
+    const held = floods.producing orelse floods.named orelse return;
+    if (!streaming.deps.lighting.askHandedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
         std.log.err("flood tile {d},{d} waits on nothing queued", .{ held.at.x, held.at.z });
         return error.FloodTileUnresolved;
     }
@@ -487,6 +493,11 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     // Frames asked of memory and not answered, by column, each with the tick it was first seen so.
     var unanswered: [requests_max]Unanswered = undefined;
     var unanswered_count: usize = 0;
+    // Ticks in a row that only a frame or view landed for, and that sent nobody anything.
+    var landings: usize = 0;
+    // What is done for each column's light, which its blocks bound.
+    var work: LightWork = undefined;
+    try work.begin(lighting, blocks);
     while (true) {
         for (handles[0..count]) |handle| server.service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
         const streams = streamsAt(streaming);
@@ -495,21 +506,35 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
         try server_module.tickOnce(simulation, server.service, handles[0..count], .one_moving, &counters[0], &counters[1], &counters[2]);
         // What the tick's end answered is no longer unanswered, whatever is asked of it again.
         unanswered_count = keepUnanswered(memory, unanswered[0..unanswered_count], &unanswered, null);
-        const quiet = try gap(server, random, terrain_steps_max);
+        work.ticked(blocks);
+        const quiet = try gap(server, random, terrain_steps_max, &work);
         settled += 1;
+        if (work.looping) |entry| {
+            try writer.print("fuzz seed={d} light is made again and again {d} ticks after the last: {s} {d},{d} of world {d} {t} {d} times, and the {d} changes near it account for {d}\n", .{ seed, settled, if (entry.kind == .solved) "the tile at" else "column", entry.column.x, entry.column.z, entry.column.world, entry.kind, entry.done, entry.changes, entry.most() });
+            return false;
+        }
         unanswered_count = keepUnanswered(memory, unanswered[0..unanswered_count], &unanswered, settled);
         unlit = 0;
         var rows = domains.simulation.iterator(.readable);
         while (rows.next()) |change| unlit += @intFromBool(!blocks.thereRow(change.row) or !memory.light.isLit(change.row));
-        if (unlit == 0 and !streaming.pending and streaming.lightSettled() and lighting.held == null) break;
+        if (unlit == 0 and streaming.allSettled() and streaming.lightSettled() and lighting.held == null) break;
         // Terrain still at work after the most steps a gap takes is not waiting on anything.
         if (!quiet) continue;
-        if (idleBesideWork(server)) |work| {
-            try writer.print("fuzz seed={d} terrain went quiet {d} ticks after the last with {s} it could do\n", .{ seed, settled, work });
+        if (idleBesideWork(server)) |left| {
+            try writer.print("fuzz seed={d} terrain went quiet {d} ticks after the last with {s} it could do\n", .{ seed, settled, left });
             return false;
         }
-        if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
-        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, blocks.arrivals.lights });
+        // Light under way hides no loop: it is no reason to count anew, and is counted itself.
+        const moved = streamsAt(streaming) != streams;
+        if (moved) landings = 0;
+        if (onItsWay(server, moved, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
+        if (landings < landings_max and streaming.preparing.answersWait()) {
+            landings += 1;
+            continue;
+        }
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming settled {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.allSettled(), streaming.preparing.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, blocks.arrivals.lights });
+        try writer.print("fuzz seed={d} {d} ticks in a row a frame or view landed and nobody was sent anything\n", .{ seed, landings });
+        try streaming.choosing.explain(writer);
         return false;
     }
     // A tile at a time, the columns of each read from one solve: the first column of a tile met
@@ -539,6 +564,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             return false;
         }
     }
+    if (!try prepared.holds(std.heap.page_allocator, streaming, blocks, handles[0..count], seed, writer)) return false;
     try writer.print("fuzz seed={d} light settled {d} ticks after the last, {d} columns lit as their blocks are\n", .{ seed, settled, columns });
     return true;
 }
@@ -563,7 +589,9 @@ fn idleBesideWork(server: *Server) ?[]const u8 {
 /// - the tick's own work on light: each tick does its share of it;
 /// - a stream that delivered this tick and has more: the next tick, as clients take a batch a tick;
 /// - a batch acknowledged: streaming learns of it with the next tick.
-/// What the tick wants it asks for as it can, so if nothing is on its way, it could not.
+/// What the tick wants it asks for as it can, so if nothing is on its way, it could not. Frames and
+/// views made for the tick are taken by the next too, but the same one could come for ever, so the
+/// caller counts those by `landings_max`.
 fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Handle, taken: []const u32, unanswered: []const Unanswered, tick: usize) bool {
     if (acknowledgedUnseen(server.terrain.streaming, handles, taken)) return true;
     const lighting = server.terrain.streaming.deps.lighting;
@@ -573,9 +601,15 @@ fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Hand
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     for (memory.requests[0..memory.request_count]) |request| if (request.answer != .asked) return true;
     for (unanswered) |entry| if (entry.since == tick) return true;
-    if (server.terrain.streaming.pending and streams_moved) return true;
-    return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
+    if (!server.terrain.streaming.allSettled() and streams_moved) return true;
+    return memory.relight_count != 0 or memory.pending.len != 0;
 }
+
+/// Ticks in a row a frame or view may land with nobody sent anything. A gap run to quiet reads the
+/// disk to the end however slow it is, so what a tick asks for is there for the next. A column waits
+/// for a view, a frame, and the frame once more with its light, and each may be overtaken once by a
+/// change and come again.
+const landings_max = 2 * 3;
 
 /// A frame asked of memory and not answered, and the tick it was first seen so after a gap.
 const Unanswered = struct { key: Key, since: usize };
@@ -600,14 +634,14 @@ fn keepUnanswered(memory: *const MemoryLight, before: []const Unanswered, into: 
 }
 
 /// Whether a client acknowledged a batch in this tick that streaming learns of with the next.
-/// Clients take what a tick sent after the tick captured its players for streaming, so a stream
-/// out of grant waits a tick on it. `taken` is what each of `handles` acknowledged before the tick:
+/// Clients take what a tick sent once it is over, and the next paces them by it as it starts, so a
+/// stream out of grant waits a tick on it. `taken` is what each of `handles` acknowledged before the tick:
 /// streaming has seen all of it, or a wake was missed and nothing is on its way.
 pub fn acknowledgedUnseen(streaming: *const Streaming, handles: []const sessions.Handle, taken: []const u32) bool {
     assert(handles.len == taken.len);
     var unseen = false;
     for (handles, taken) |handle, acknowledged| {
-        const seen = streaming.views[handle.index].batches_received;
+        const seen = streaming.choosing.senders[handle.index].acknowledged;
         if (seen != acknowledged) return false;
         unseen = unseen or streaming.deps.players.records[handle.index].batches_received != seen;
     }
@@ -617,7 +651,8 @@ pub fn acknowledgedUnseen(streaming: *const Streaming, handles: []const sessions
 /// Where every stream is in its delivery, which changes as any delivers.
 fn streamsAt(streaming: *const Streaming) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    for (streaming.streams) |stream| hasher.update(std.mem.asBytes(&[_]usize{ stream.cursor, stream.delivered, @backingInt(stream.setup) }));
+    hasher.update(std.mem.sliceAsBytes(streaming.choosing.delivered));
+    hasher.update(std.mem.sliceAsBytes(streaming.choosing.in_flight));
     return hasher.final();
 }
 
@@ -941,6 +976,9 @@ fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
             return true;
         }
     }
+    // The frames of columns edited since they came into memory were behind as it crashed, however long
+    // ago that was: none of them may be taken for current.
+    if (crash.why == .last) return lightSettles(&server, &events, turns.random(), straight.seed, writer);
     return true;
 }
 

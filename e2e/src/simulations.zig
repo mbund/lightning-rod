@@ -6,7 +6,6 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const host = @import("host");
 const vanilla = @import("vanilla");
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Chat = @import("chat").chat.Chat;
 const Chunks = @import("chunks").Chunks;
 const Inventories = @import("inventories").Inventories;
@@ -101,10 +100,9 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
     std.debug.assert(plugins.len == endpoints.len);
     std.debug.assert(plugins.len == 2 or plugins.len == 3);
     const limits = .{
-        // The default budgets of edits, the simulation, streaming, the lighting solver and block sync,
-        // and a few columns nothing holds, so the cache evicts all the time.
-        lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + 8 + 48, .cache_groups = 6 }),
-        lightning_rod.plugin.configured(BlockSynchronization, BlockSynchronization.Configuration{ .delta_sections = 8, .queued_sections = 8 }),
+        // The default budgets of edits, the simulation, streaming and the lighting solver, and a few
+        // columns nothing holds, so the cache evicts all the time.
+        lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + 48, .cache_groups = 6 }),
         lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = vanilla.crafting.maximum_inputs + 1, .format = vanilla.item_data.format }),
         lightning_rod.plugin.configured(Chat, Chat.Configuration{ .pending_messages = 8 }),
     };
@@ -130,8 +128,6 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         .inherited_listener = try host.inheritedListener(init),
         .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = args.port } },
         .endpoints = &endpoint_configurations,
-        // The worlds tick on this thread, and each has a terrain thread of its own that sends.
-        .background_threads = plugins.len,
     }, .{ .memory = &memory, .metrics = &network_registry });
     defer network.deinit();
     var network_exporter = try lightning_rod.metrics.Exporter.init(allocator, init.io, &network_registry, metrics_export, plugins.len, &.{});

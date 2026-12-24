@@ -175,7 +175,7 @@ test "past 512 players, with as many ranges as a server has, a tile takes more t
 
 /// What streaming shows the players, made up: each stream at its player's column, columns sent
 /// and sections hidden at random and changed a little every tick, as deliveries and edits change
-/// them, and told to tracking as Visibility.capture tells it.
+/// them, and told to tracking as streaming tells it.
 const Terrain = struct {
     const Stream = @typeInfo(@FieldType(Streaming.Visibility, "streams")).pointer.child;
     const radius = 6;
@@ -214,12 +214,11 @@ const Terrain = struct {
             const next: Stream = .{
                 .generation = record.handle.?.generation,
                 .life = record.life,
-                .setup = .streaming,
                 .center = .{ .x = @intFromFloat(@floor(record.position.x / 16)), .z = @intFromFloat(@floor(record.position.z / 16)) },
                 .section_count = section_count,
                 .view_distance = radius,
             };
-            if (next.generation != stream.generation or next.life != stream.life or next.setup != stream.setup or !std.meta.eql(next.center, stream.center)) visibility.reset.insert(player);
+            if (next.generation != stream.generation or next.life != stream.life or !std.meta.eql(next.center, stream.center)) visibility.reset.insert(player);
             stream.* = next;
             for (0..grid.columns) |slot| {
                 const word = player * grid.words + slot / 64;

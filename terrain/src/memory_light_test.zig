@@ -47,12 +47,9 @@ const Fixture = struct {
     reference: *Workspace,
     ground: Ground,
     commits: u64 = 0,
-    /// Columns whose changed light the sink took, and what of it, by layer.
+    /// Columns whose changed light the sink took.
     patched: usize = 0,
-    taken: [2]u32 = .{ 0, 0 },
     unlit: usize = 0,
-    /// Columns the sink refuses before it takes any, as a full mail does.
-    refusals: usize = 0,
     /// Whether the terrain thread prepares the tiles the tick waits on for light.
     producing: bool = true,
     /// Columns whose frames were made from the light handed as they went, since last emptied.
@@ -94,16 +91,9 @@ const Fixture = struct {
         self.deterministic.deinit();
     }
 
-    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, sections: [2]u32, _: [4]u32, _: bool) bool {
+    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, _: [2]u32, _: [4]u32) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        if (self.refusals > 0) {
-            self.refusals -= 1;
-            return false;
-        }
         self.patched += 1;
-        self.taken[0] |= sections[0];
-        self.taken[1] |= sections[1];
-        return true;
     }
 
     fn onUnlit(raw: *anyopaque, _: u32, _: i32, _: i32) void {
@@ -139,7 +129,7 @@ const Fixture = struct {
 
     /// Makes frames from the light handed as columns went, as the producer does before any tile.
     fn bakeHanded(self: *Fixture) !void {
-        for (0..1024) |_| switch (try self.service.copyHanded()) {
+        for (0..1024) |_| switch (try self.service.copyHanded(true)) {
             .none => return,
             .waiting => {
                 while (try self.terrain.generation.processOne(self.database.io)) {}
@@ -314,36 +304,6 @@ test "light in memory is the blocks' through edits, saves, baked frames and colu
     }
 }
 
-test "patched light the sink has no room for waits, and comes whole with what changed since" {
-    var fixture: Fixture = undefined;
-    try fixture.init(1 << 15);
-    defer fixture.deinit();
-    fixture.place(0, 0);
-    try fixture.settle();
-    const unlit = fixture.unlit;
-    const patched = fixture.patched;
-    // The sink refuses every column for two ticks: nothing is offered past the first refusal.
-    fixture.refusals = 2;
-    fixture.taken = .{ 0, 0 };
-    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
-    try fixture.tick();
-    try testing.expectEqual(patched, fixture.patched);
-    try testing.expectEqual(@as(usize, 1), fixture.refusals);
-    try testing.expect(!fixture.service.memoryIdle());
-    // Another edit while it waits: its light comes with the first.
-    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 40, .z = 8 }, state("minecraft:glowstone"));
-    try fixture.tick();
-    try testing.expectEqual(patched, fixture.patched);
-    try fixture.tick();
-    try testing.expect(fixture.patched > patched);
-    // Both edits' sections of the edited column, in one offer, and never lost to a solve.
-    try testing.expect(fixture.taken[0] & (1 << 2) != 0 and fixture.taken[0] & (1 << 3) != 0);
-    try testing.expectEqual(unlit, fixture.unlit);
-    try fixture.settle();
-    try testing.expect(fixture.service.memoryIdle());
-    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
-}
-
 test "a frame made from the light a column had as it went equals one solved from its blocks" {
     var compared: usize = 0;
     var asked: usize = 0;
@@ -398,7 +358,7 @@ test "a frame made from the light a column had as it went equals one solved from
     try testing.expect(compared > 0 and asked > 0);
 }
 
-test "the light of columns many players' edits left frames stale goes to frames once quiet, none solved, and none again as they all leave" {
+test "the light of columns many players' edits left frames stale goes to frames once, as they all leave, none solved" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
@@ -430,12 +390,22 @@ test "the light of columns many players' edits left frames stale goes to frames 
     }
     try fixture.settle();
     try testing.expectEqual(players * 49, try fixture.expectAllExact());
+    // Nobody asks for a frame, so none is made while the columns are here.
+    try testing.expectEqual(0, fixture.handed_count);
+    try testing.expectEqual(handed, fixture.memory().counters.handed);
+    // What is stored says so itself, for a start after a crash: no read takes it for current.
+    for (0..players) |slot| for (0..9) |index| {
+        const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;
+        const z: i32 = @as(i32, @intCast(index / 3)) - 1;
+        try testing.expectEqual(null, try fixture.service.storedFrame(0, x, z, fixture.dimension));
+    };
+    // All of them go in one tick.
+    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);
+    try fixture.settle();
     const counters = fixture.memory().counters;
     try testing.expectEqual(@as(u64, 0), counters.slots_full);
     try testing.expectEqual(@as(u64, 0), counters.memory_full);
-    try testing.expect(counters.handed - handed >= players * 9);
-    // The frame of every column around an edit was made from the light it had once quiet, not
-    // solved.
+    // The frame of every column around an edit was made from the light it went with, not solved.
     for (0..players) |slot| for (0..9) |index| {
         const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;
         const z: i32 = @as(i32, @intCast(index / 3)) - 1;
@@ -450,10 +420,6 @@ test "the light of columns many players' edits left frames stale goes to frames 
     // the light new, nothing baked. And each is the frame its tile solved from blocks makes.
     try testing.expect(fixture.service.frames_spliced - spliced >= players * 8);
     try testing.expect(try fixture.expectHandedSolved(allocator, &read) >= players * 9);
-    // All of them go in one tick: their frames are made already, and stay those of their blocks.
-    for (0..players) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 10), 40);
-    try fixture.settle();
-    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.slots_full);
     try testing.expectEqual(players * 49, try fixture.expectAllExact());
     for (0..players) |slot| for (0..9) |index| {
         const x: i32 = @as(i32, @intCast(slot * 10 + index % 3)) - 1;

@@ -4,8 +4,8 @@
 //! a packet into the log, so a packet holds its lane only while it is written.
 //!
 //! A lane holds the most its thread writes at once, which its senders bound: a tick's group of
-//! packets, or a background batch of columns a page each, so lanes are of two roles. Taking more is a bound broken, not a
-//! state to wait out, so nothing that sends can fail for room.
+//! packets. Taking more is a bound broken, not a state to wait out, so nothing that sends can fail
+//! for room.
 
 const std = @import("std");
 const Reserved = @import("system").Reserved;
@@ -16,10 +16,7 @@ pub const Staging = struct {
     /// Packets a lane holds at once at the most.
     entries_max: usize,
 
-    pub const Role = enum { tick, background };
-
     pub const Lane = struct {
-        role: Role,
         /// The thread writing in it, zero while none has.
         thread: std.atomic.Value(u64) = .init(0),
         bytes: []u8,
@@ -33,14 +30,16 @@ pub const Staging = struct {
     const Entry = struct { start: usize, freed: bool };
 
     pub const Configuration = struct {
-        /// The bytes of each lane, one a thread that sends, and what the thread does.
-        lanes: []const struct { bytes: usize, role: Role },
+        /// One a thread that sends.
+        lanes: usize,
+        /// Of each lane.
+        bytes: usize,
         entries: usize = 256,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration) !Staging {
-        assert(config.lanes.len > 0 and config.entries > 0);
-        const lanes = try allocator.alloc(Lane, config.lanes.len);
+        assert(config.lanes > 0 and config.entries > 0);
+        const lanes = try allocator.alloc(Lane, config.lanes);
         errdefer allocator.free(lanes);
         var made: usize = 0;
         errdefer for (lanes[0..made]) |each| {
@@ -48,10 +47,10 @@ pub const Staging = struct {
             Reserved(Entry).release(allocator, each.entries);
         };
         // A lane is written before it is read, below what it holds, so its room is reserved.
-        for (lanes, config.lanes) |*each, wanted| {
-            const memory = try Reserved(u8).places(allocator, wanted.bytes);
+        for (lanes) |*each| {
+            const memory = try Reserved(u8).places(allocator, config.bytes);
             errdefer Reserved(u8).release(allocator, memory);
-            each.* = .{ .role = wanted.role, .bytes = memory, .entries = try Reserved(Entry).places(allocator, config.entries) };
+            each.* = .{ .bytes = memory, .entries = try Reserved(Entry).places(allocator, config.entries) };
             made += 1;
         }
         return .{ .lanes = lanes, .entries_max = config.entries };
@@ -73,30 +72,21 @@ pub const Staging = struct {
         return total;
     }
 
-    /// The lane of the calling thread in `role`, taken for it the first time.
-    pub fn lane(self: *Staging, role: Role) *Lane {
+    /// The lane of the calling thread, taken for it the first time.
+    pub fn lane(self: *Staging) *Lane {
         const id: u64 = std.Thread.getCurrentId();
         assert(id != 0);
-        for (self.lanes) |*each| if (each.role == role and each.thread.load(.acquire) == id) return each;
+        for (self.lanes) |*each| if (each.thread.load(.acquire) == id) return each;
         for (self.lanes) |*each| {
-            if (each.role == role and each.thread.cmpxchgStrong(0, id, .acq_rel, .acquire) == null) return each;
+            if (each.thread.cmpxchgStrong(0, id, .acq_rel, .acquire) == null) return each;
         }
         // More threads send than there are lanes: a bound of the server broken.
         @panic("staging: a thread sends with no lane left for it");
     }
 
-    /// The calling thread sends no more in `role`: its lane is for whichever thread goes on with it.
-    pub fn leave(self: *Staging, role: Role) void {
-        const id: u64 = std.Thread.getCurrentId();
-        for (self.lanes) |*each| if (each.role == role and each.thread.load(.acquire) == id) {
-            assert(each.count == 0);
-            each.thread.store(0, .release);
-        };
-    }
-
     /// `length` bytes on top of the calling thread's lane.
-    pub fn take(self: *Staging, role: Role, length: usize) []u8 {
-        const own = self.lane(role);
+    pub fn take(self: *Staging, length: usize) []u8 {
+        const own = self.lane();
         assert(length > 0);
         // A lane overrun is a sender holding more than it was sized for.
         assert(own.used + length <= own.bytes.len);
@@ -109,8 +99,8 @@ pub const Staging = struct {
     }
 
     /// Gives back bytes `take` gave the calling thread, freed once all above them are.
-    pub fn give(self: *Staging, role: Role, bytes: []u8) void {
-        const own = self.lane(role);
+    pub fn give(self: *Staging, bytes: []u8) void {
+        const own = self.lane();
         assert(own.count > 0);
         const start = @intFromPtr(bytes.ptr) - @intFromPtr(own.bytes.ptr);
         assert(start < own.bytes.len);
@@ -130,7 +120,7 @@ pub const Staging = struct {
 };
 
 test "a lane gives back what is freed once all above it is, in any order" {
-    var staging = try Staging.init(std.testing.allocator, .{ .lanes = &.{ .{ .bytes = 4096, .role = .tick }, .{ .bytes = 4096, .role = .background } }, .entries = 64 });
+    var staging = try Staging.init(std.testing.allocator, .{ .lanes = 1, .bytes = 4096, .entries = 64 });
     defer staging.deinit(std.testing.allocator);
     var random = std.Random.DefaultPrng.init(17);
     // A model: the bytes held, each with its length, in the order taken.
@@ -139,12 +129,12 @@ test "a lane gives back what is freed once all above it is, in any order" {
     var count: usize = 0;
     var next_tag: u8 = 0;
     for (0..20_000) |_| {
-        const own = staging.lane(.tick);
+        const own = staging.lane();
         if (count < held.len and (count == 0 or random.random().boolean())) {
             const room: usize = own.bytes.len - own.used;
             if (room == 0) continue;
             const length = random.random().intRangeAtMost(usize, 1, @min(room, 300));
-            const bytes = staging.take(.tick, length);
+            const bytes = staging.take(length);
             next_tag +%= 1;
             @memset(bytes, next_tag);
             held[count] = bytes;
@@ -152,7 +142,7 @@ test "a lane gives back what is freed once all above it is, in any order" {
             count += 1;
         } else {
             const at = random.random().uintLessThan(usize, count);
-            staging.give(.tick, held[at]);
+            staging.give(held[at]);
             held[at] = held[count - 1];
             tags[at] = tags[count - 1];
             count -= 1;
@@ -169,6 +159,6 @@ test "a lane gives back what is freed once all above it is, in any order" {
             try std.testing.expect(a_start + a.len <= b_start or b_start + b.len <= a_start);
         };
     }
-    while (count > 0) : (count -= 1) staging.give(.tick, held[count - 1]);
-    try std.testing.expectEqual(@as(usize, 0), staging.lane(.tick).used);
+    while (count > 0) : (count -= 1) staging.give(held[count - 1]);
+    try std.testing.expectEqual(@as(usize, 0), staging.lane().used);
 }

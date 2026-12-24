@@ -485,10 +485,7 @@ pub const Lighting = struct {
         /// Patches changed these light sections of this column, by layer, since it was last
         /// taken, and these of the four columns beside it, west, east, north and south, both
         /// layers together. Their light can be read with `storedLight` until the callback returns.
-        /// Answers whether they were taken: if not, the column is offered again next tick with
-        /// what changed meanwhile, and no column after it is offered before. Whole, the column's
-        /// light was asked for (`lightComing`), and all of it is to be sent to whoever is owed it.
-        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32, [4]u32, bool) bool,
+        patched: *const fn (*anyopaque, u32, i32, i32, [2]u32, [4]u32) void,
         /// No patch could follow an edit of this column: the light of the nine around it is
         /// gone from memory, and whoever was sent them is owed it from the frames made for
         /// their blocks as they are now.
@@ -548,7 +545,6 @@ pub const Lighting = struct {
     tile_prefixes: [tile * tile][chunks.Light.Prefix.record_bytes_max]u8 = undefined,
     terrain_baker: *chunks.Prepared.Baker,
     terrain_properties: []const u8,
-    delivery_generation: u64 = 0,
     stored_view: ?*const chunks.Light.View = null,
     fallback_view: chunks.Light.View = undefined,
     stored_region: ?Workspace.Region = null,
@@ -556,10 +552,6 @@ pub const Lighting = struct {
     fallback_watch: *chunks.Watch,
     prepared: [delivery_batch_max]Prepared,
     classification: ?*const chunks.classification.Index = null,
-    delivery_prepared: bool = false,
-    delivery_metadata_ready: bool = false,
-    delivery_active: bool = false,
-    delivery_sections: [maximum_sections]Section = undefined,
     /// A section of light solved again, for `memoryExact` to compare with the one in memory.
     exact_section: [2048]u8 = undefined,
     /// Hidden blocks are replaced before terrain reaches clients.
@@ -673,42 +665,19 @@ pub const Lighting = struct {
         return result;
     }
 
-    pub fn releaseDelivery(self: *Lighting) void {
-        self.releaseCurrent();
-    }
-
-    fn releaseCurrent(self: *Lighting) void {
-        self.delivery_active = false;
-        self.delivery_metadata_ready = false;
-    }
-
-    pub fn currentDelivery(self: *const Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) bool {
-        if (!self.delivery_prepared) return false;
-        const region: Workspace.Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = dimension.sectionCount(), .skylight = dimension.skylight };
-        return self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
-    }
-
     fn watchDelivery(watch: *chunks.Watch, region: Workspace.Region) !void {
         watch.observe(.{ .world = region.world, .minimum = .{ .x = try std.math.sub(i32, region.x, 1), .y = region.minimum, .z = try std.math.sub(i32, region.z, 1) }, .maximum = .{ .x = try std.math.add(i32, region.x, 1), .y = region.minimum + @as(i32, @intCast(region.count)) - 1, .z = try std.math.add(i32, region.z, 1) } });
     }
 
-    /// Columns must be distinct. Borrowed frames remain valid until the next batch.
-    /// Watches cover edits during the read.
-    pub fn prepareDeliveries(self: *Lighting, deliveries: []const Delivery, cache: *chunks.Delivery.ReadBatch) !void {
-        assert(deliveries.len <= delivery_batch_max and deliveries.len == cache.keys.len and !self.delivery_active);
-        self.stored_region = null;
-        self.stored_view = null;
+    /// Reads the frames of distinct columns, of their blocks as they are. Terrain thread. What is
+    /// found is borrowed until the next read. Watches cover edits during the read.
+    pub fn readFrames(self: *Lighting, deliveries: []const Delivery) !void {
+        assert(deliveries.len <= delivery_batch_max);
         for (&self.prepared) |*entry| {
             entry.region = null;
             entry.view = null;
         }
-        errdefer for (&self.prepared) |*entry| {
-            entry.region = null;
-        };
-        if (deliveries.len == 0) {
-            cache.submitted = true;
-            return;
-        }
+        if (deliveries.len == 0) return;
         var requests: [delivery_batch_max]chunks.Light.Request = undefined;
         for (deliveries, requests[0..deliveries.len], self.prepared[0..deliveries.len], 0..) |delivery, *request, *entry, index| {
             const count = delivery.dimension.sectionCount();
@@ -716,8 +685,6 @@ pub const Lighting = struct {
             const region: Workspace.Region = .{ .world = delivery.world, .x = delivery.x, .z = delivery.z, .minimum = delivery.dimension.minimumSection(), .count = count, .skylight = delivery.dimension.skylight };
             for (self.prepared[0..index]) |previous| assert(!std.meta.eql(previous.region.?, region));
             entry.region = region;
-            entry.complete = false;
-            entry.clean = false;
             try watchDelivery(entry.watch, region);
             request.* = .{ .column = .{ .world = region.world, .x = region.x, .z = region.z }, .minimum = region.minimum, .count = region.count };
         }
@@ -725,32 +692,61 @@ pub const Lighting = struct {
         var complete: [delivery_batch_max]bool = undefined;
         var clean: [delivery_batch_max]bool = undefined;
         var trails: [delivery_batch_max]bool = undefined;
-        var batch: chunks.Light.FrameBatch = .{ .bytes = &.{}, .frames = frames[0..deliveries.len], .complete = complete[0..deliveries.len], .clean = clean[0..deliveries.len], .trails = trails[0..deliveries.len] };
-        try self.deps.chunks.deliveryFrames(requests[0..deliveries.len], &batch, cache);
+        var batch: chunks.Light.FrameBatch = .{ .bytes = self.stored_workspace.raw, .frames = frames[0..deliveries.len], .complete = complete[0..deliveries.len], .clean = clean[0..deliveries.len], .trails = trails[0..deliveries.len] };
+        try self.deps.chunks.deliveryFrames(requests[0..deliveries.len], &batch, null);
         for (self.prepared[0..deliveries.len], frames[0..deliveries.len], complete[0..deliveries.len], clean[0..deliveries.len], trails[0..deliveries.len]) |*entry, frame, finished, unchanged, behind| {
             entry.complete = finished;
             entry.clean = unchanged;
-            if (!finished or !unchanged or !entry.watch.unchanged()) continue;
-            const data = frame orelse continue;
-            self.stored_decodes.add(1);
-            var view = self.stored_workspace.decode(data) catch continue;
-            if (!self.validStored(&view, unchanged, entry.watch, entry.region.?)) continue;
-            // An edit beside the column left its light behind: it is sent as a trailing frame is,
-            // and whoever is sent it is owed the light.
-            if (behind) view.header.trailing = true;
-            entry.view = view;
+            if (!finished) continue;
+            entry.view = found: {
+                const data = frame orelse break :found null;
+                self.stored_decodes.add(1);
+                var view = self.stored_workspace.decode(data) catch break :found null;
+                if (!self.validStored(&view, unchanged, entry.watch, entry.region.?)) break :found null;
+                var uniform = view.header.uniform;
+                while (uniform != 0) : (uniform &= uniform - 1) {
+                    if (view.header.states[@ctz(uniform)] >= self.deps.blocks.light.states.len) return error.Corrupt;
+                }
+                // An edit beside the column left its light behind: it is sent as a trailing frame
+                // is, and whoever is sent it is owed the light.
+                if (behind) view.header.trailing = true;
+                break :found view;
+            };
+            if (entry.view == null) self.stored_misses.add(1) else self.stored_hits.add(1);
         }
     }
 
-    /// What the batch read found of this column's stored frame.
-    pub fn deliveryStored(self: *const Lighting, world: u32, x: i32, z: i32) DeliveryStatus {
-        for (&self.prepared) |*entry| {
-            const region = entry.region orelse continue;
-            if (region.world != world or region.x != x or region.z != z) continue;
-            if (!entry.complete) return .reading;
-            return if (entry.view != null) .ready else .missing;
+    pub const FrameRead = union(enum) {
+        ready: *const chunks.Light.View,
+        /// The frames read before it filled the room of the read.
+        reading,
+        /// No frame is kept for its blocks as they are.
+        missing,
+    };
+
+    pub fn frameRead(self: *const Lighting, index: usize) FrameRead {
+        const entry = &self.prepared[index];
+        assert(entry.region != null);
+        if (!entry.complete) return .reading;
+        return if (entry.view) |*view| .{ .ready = view } else .missing;
+    }
+
+    /// Whether nothing changed the blocks a frame is of since it was read.
+    pub fn frameHolds(self: *const Lighting, index: usize) bool {
+        return self.prepared[index].watch.unchanged();
+    }
+
+    /// A frame's sections as occlusion geometry learns them: only what is uniform is told, the rest
+    /// comes from its metadata.
+    pub fn frameSections(view: *const chunks.Light.View, sections: *[maximum_sections]Section) []const Section {
+        for (sections[0..view.header.count], 0..) |*section, index| {
+            const state = view.header.states[index];
+            section.* = if (view.header.uniform >> @intCast(index) & 1 != 0)
+                .{ .stamp = .{ .constant = state }, .view = .{ .uniform = state } }
+            else
+                .{ .stamp = .{}, .view = .unavailable };
         }
-        return .missing;
+        return sections[0..view.header.count];
     }
 
     pub fn includeClassification(self: *Lighting, index: *const chunks.classification.Index) void {
@@ -758,22 +754,6 @@ pub const Lighting = struct {
         assert(codec.maximum > 0 and codec.maximum <= chunks.Light.maximum_metadata);
         assert(self.classification == null or self.classification.? == index);
         self.classification = index;
-    }
-
-    /// Borrows the current frame until the next preparation.
-    pub fn deliveryFrame(self: *const Lighting) ?*const chunks.Light.View {
-        return if (self.delivery_prepared) self.stored_view else null;
-    }
-
-    /// Bytes of the frames the batch read found.
-    pub fn deliveryBytes(self: *const Lighting) usize {
-        var total: usize = 0;
-        for (&self.prepared) |*entry| {
-            if (entry.region != null) if (entry.view) |view| {
-                total += view.bytes.len;
-            };
-        }
-        return total;
     }
 
     fn validStored(self: *const Lighting, view: *const chunks.Light.View, clean: bool, watch: *const chunks.Watch, region: Workspace.Region) bool {
@@ -915,13 +895,14 @@ pub const Lighting = struct {
 
     /// The first step of a frame made from light a column was handed as it went from memory, which
     /// is the light of its blocks as they are, so its tile is not solved: the blocks around it
-    /// copied. Terrain thread.
-    pub fn copyHanded(self: *Lighting) !Copied {
+    /// copied. Of a column somebody waits for, or if `any`, else of the one longest ready. Terrain
+    /// thread.
+    pub fn copyHanded(self: *Lighting, any: bool) !Copied {
         assert(self.held == null);
         const memory = self.memory orelse return .none;
         var light: memory_light.Sections = .{};
         var let_go = false;
-        const handed = while (memory.nextHanded(&light)) |next| {
+        const handed = while (memory.nextHanded(any, &light)) |next| {
             if (!next.stale or next.trails) break next;
             // An edit near it changed its light since, and the column is gone: the frame would not
             // be kept, so its blocks are not copied for it.
@@ -1034,7 +1015,6 @@ pub const Lighting = struct {
     pub fn storedFrame(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !?*const chunks.Light.View {
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
-        assert(!self.delivery_active);
         self.stored_region = null;
         self.stored_view = null;
         return self.readFrame(.{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight });
@@ -1055,60 +1035,6 @@ pub const Lighting = struct {
         return if (self.validStored(&self.fallback_view, clean[0], self.stored_watch, region)) &self.fallback_view else null;
     }
 
-    /// The column's frame, which every delivery is made from: the one the batch read, or else read now.
-    pub fn prepareDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !DeliveryStatus {
-        const count = dimension.sectionCount();
-        if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
-        if (self.delivery_active and self.currentDelivery(world, x, z, dimension)) return .ready;
-        self.releaseCurrent();
-        assert(self.delivery_generation < std.math.maxInt(u64));
-        self.delivery_generation += 1;
-        self.delivery_prepared = false;
-        const region: Workspace.Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight };
-        var valid = self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
-        if (!valid) {
-            self.stored_region = null;
-            self.stored_view = null;
-            var prepared: ?*Prepared = null;
-            for (&self.prepared) |*entry| {
-                if (entry.region == null or !std.meta.eql(entry.region.?, region) or !entry.watch.unchanged()) continue;
-                if (!entry.complete) return .reading;
-                self.stored_watch = entry.watch;
-                prepared = entry;
-                break;
-            }
-            const found: ?*const chunks.Light.View = if (prepared) |entry| prefetched: {
-                const view = if (entry.view) |*view| view else break :prefetched null;
-                break :prefetched if (self.validStored(view, entry.clean, self.stored_watch, region)) view else null;
-            } else try self.readFrame(region);
-            if (found) |view| {
-                valid = true;
-                self.stored_region = region;
-                self.stored_view = view;
-            }
-        }
-        if (!valid) {
-            self.stored_misses.add(1);
-            return .missing;
-        }
-        const view = self.stored_view.?;
-        var uniform = view.header.uniform;
-        while (uniform != 0) : (uniform &= uniform - 1) {
-            if (view.header.states[@ctz(uniform)] >= self.deps.blocks.light.states.len) return error.Corrupt;
-        }
-        self.delivery_prepared = true;
-        self.delivery_active = true;
-        self.stored_hits.add(1);
-        return .ready;
-    }
-
-    pub fn validateDelivery(self: *Lighting) bool {
-        assert(self.delivery_prepared and self.delivery_active and bakedSelection(self.stored_view.?, std.math.maxInt(u32)));
-        if (self.stored_watch.unchanged()) return true;
-        self.releaseDelivery();
-        return false;
-    }
-
     fn bakedSelection(view: *const chunks.Light.View, selection: u32) bool {
         const all = (@as(u32, 1) << @intCast(view.header.count)) - 1;
         var missing = selection & all & ~view.header.uniform;
@@ -1116,46 +1042,6 @@ pub const Lighting = struct {
             if (view.terrain[@ctz(missing)] == null) return false;
         }
         return true;
-    }
-
-    pub fn deliveryTerrain(self: *Lighting, selection: u32) chunk_encoding.Sections {
-        assert(self.delivery_prepared and self.delivery_active and bakedSelection(self.stored_view.?, selection));
-        return .{ .baked = .{ .view = self.stored_view.? } };
-    }
-
-    pub fn deliveryMetadata(self: *Lighting) []const Section {
-        assert(self.delivery_prepared and self.delivery_active);
-        const count = self.stored_region.?.count;
-        if (!self.delivery_metadata_ready) {
-            const view = self.stored_view.?;
-            for (self.delivery_sections[0..count], 0..) |*section, index| {
-                const uniform = view.header.uniform & (@as(u32, 1) << @intCast(index)) != 0;
-                const state = view.header.states[index];
-                if (uniform) section.* = .{ .stamp = .{ .constant = state }, .view = .{ .uniform = state } } else section.* = .{ .stamp = .{ .generation = self.delivery_generation, .index = index, .storage = .baked }, .view = .unavailable };
-                section.biomes = if (view.biome(4, index)) |biome| switch (biome) {
-                    .uniform => |value| .{ .constant = value },
-                    .dense => |bytes| .{ .encoded = .{ .bytes = bytes } },
-                    .palette => |values| .{ .palette = values },
-                } else null;
-            }
-            self.delivery_metadata_ready = true;
-        }
-        return self.delivery_sections[0..count];
-    }
-
-    pub fn deliveryBiomes(self: *const Lighting) chunk_encoding.BiomeNeighborhood.Source {
-        assert(self.delivery_prepared);
-        return .{ .baked = self.stored_view.? };
-    }
-
-    pub fn deliveryCoverage(self: *const Lighting) u32 {
-        assert(self.delivery_prepared);
-        return self.stored_view.?.header.coverage;
-    }
-
-    pub fn deliveryData(self: *const Lighting) Data {
-        assert(self.delivery_prepared);
-        return frameData(self.stored_view.?);
     }
 
     /// The light a frame holds, as updates and deliveries send it.
@@ -1298,34 +1184,19 @@ pub const Lighting = struct {
             if (biomes[neighbor] & (@as(u32, 1) << @intCast(section)) != 0) frame.biome(&workspace.biome_values[workspace.around(neighbor) * maximum_sections + section]);
         };
         var heights: [256]u16 = @splat(0);
-        for (workspace.sections(), 0..) |section, index| {
-            const destination = frame.terrainSection();
-            const base: u16 = @intCast(index * 16);
-            switch (section.view) {
-                .uniform => |state| {
-                    frame.commitUniformTerrain(state);
-                    if (state >= self.terrain_properties.len) return error.InvalidBlockState;
-                    if (self.terrain_properties[state] & 1 == 0) @memset(&heights, base + 16);
-                },
-                else => {
-                    for (0..256) |row| baker.states[row * 16 ..][0..16].* = section.view.row(@intCast(row));
-                    const faces = workspace.hullFaces(self.hull.table, index);
-                    _ = section_hull.apply(&baker.states, &faces, self.hull.table);
-                    if (self.lastSection(previous, region, index, &baker.states)) |encoded| {
-                        @memcpy(destination[0..encoded.bytes.len], encoded.bytes);
-                        frame.commitTerrain(encoded.bytes.len);
-                        encoded.view().heights.decode(&baker.heights);
-                        self.sections_reused += 1;
-                    } else switch (try baker.encode(self.terrain_properties, destination)) {
-                        .uniform => |state| frame.commitUniformTerrain(state),
-                        .section => |bytes| frame.commitTerrain(bytes.len),
-                    }
-                    for (&heights, baker.heights) |*value, local| if (local != 0) {
-                        value.* = base + local;
-                    };
-                },
-            }
-        }
+        const baking = self.sectionBaking();
+        for (workspace.sections(), 0..) |section, index| switch (section.view) {
+            .uniform => |state| try baking.uniform(frame, &heights, index, state),
+            else => {
+                for (0..256) |row| baker.states[row * 16 ..][0..16].* = section.view.row(@intCast(row));
+                const faces = workspace.hullFaces(self.hull.table, index);
+                baking.hide(baker, &faces);
+                if (self.lastSection(previous, region, index, &baker.states)) |encoded| {
+                    SectionBaking.copy(frame, baker, &heights, index, encoded);
+                    self.sections_reused += 1;
+                } else try baking.encode(frame, baker, &heights, index);
+            },
+        };
         try frame.heightmap(&heights);
         if (light) |held| return try frameLight(frame, held, region.count);
         for ([_]lighting.Layer{ .block, .sky }) |layer| for (0..region.count + 2) |section| {
@@ -1334,6 +1205,11 @@ pub const Lighting = struct {
         };
         _ = try frame.finish();
         return true;
+    }
+
+    /// How this service bakes sections, for whoever repairs its frames.
+    pub fn sectionBaking(self: *const Lighting) SectionBaking {
+        return .{ .properties = self.terrain_properties, .table = self.hull.table };
     }
 
     /// Ends a frame with light held in memory, both layers.
@@ -1477,14 +1353,6 @@ pub const Lighting = struct {
         return memory.askFrame(.{ .world = world, .x = x, .z = z }) == .coming;
     }
 
-    /// Terrain thread. A column was sent from a trailing frame, whose holders are owed its light.
-    /// Answers whether it comes whole through the sink from light in memory, as the next tick ends,
-    /// or is to be sent from a frame its tile keeps.
-    pub fn lightComing(self: *Lighting, world: u32, x: i32, z: i32) bool {
-        const memory = self.memory orelse return false;
-        return memory.askLight(.{ .world = world, .x = x, .z = z }) == .coming;
-    }
-
     /// Terrain thread. Whether a column's frame is on its way from light in memory.
     pub fn frameAwaited(self: *Lighting, world: u32, x: i32, z: i32) bool {
         const memory = self.memory orelse return false;
@@ -1503,12 +1371,12 @@ pub const Lighting = struct {
         return memory.awaitedCapacity();
     }
 
-    /// Terrain thread. Whether the frame of a column of the tile at this first column is to be made
-    /// from light handed from memory.
-    pub fn handedIn(self: *Lighting, world: u32, x: i32, z: i32) bool {
+    /// Terrain thread. The tile at this first column is wanted. Whether the frame of a column of it is
+    /// to be made from light handed from memory, which it is before what nobody waits for.
+    pub fn askHandedIn(self: *Lighting, world: u32, x: i32, z: i32) bool {
         assert(@mod(x, tile) == 0 and @mod(z, tile) == 0);
         const memory = self.memory orelse return false;
-        return memory.handedIn(world, x, z, tile);
+        return memory.askHandedIn(world, x, z, tile);
     }
 
     /// Terrain thread. A tile not prepared for its blocks as they are, of a column the tick waits on
@@ -1526,7 +1394,7 @@ pub const Lighting = struct {
             if (last != null and std.meta.eql(last.?, origin)) continue;
             last = origin;
             // Its frame comes from light handed for it.
-            if (memory.handedIn(origin.world, origin.x, origin.z, tile)) continue;
+            if (memory.askHandedIn(origin.world, origin.x, origin.z, tile)) continue;
             // Those behind one being generated go on without it.
             if (try self.windowGenerating(origin.world, origin.x, origin.z)) continue;
             if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
@@ -1536,6 +1404,50 @@ pub const Lighting = struct {
             after = null;
         }
         return null;
+    }
+};
+
+/// A section's blocks put in a frame, the one way they are, whoever makes it: a tile's frames made
+/// anew, and the sections of a frame that changed on its way. Each goes after those below it, and
+/// raises `heights`, the highest block of each of the column's 256.
+pub const SectionBaking = struct {
+    properties: []const u8,
+    table: section_hull.Table,
+
+    /// One of one state all through.
+    pub fn uniform(self: SectionBaking, frame: *chunks.Light.Workspace, heights: *[256]u16, index: usize, state: u16) !void {
+        if (state >= self.properties.len) return error.InvalidBlockState;
+        _ = frame.terrainSection();
+        frame.commitUniformTerrain(state);
+        if (self.properties[state] & 1 == 0) @memset(heights, @intCast(index * 16 + 16));
+    }
+
+    /// Replaces the blocks of `baker.states` nobody can see, by the occluders beside its faces.
+    pub fn hide(self: SectionBaking, baker: *chunks.Prepared.Baker, faces: *const section_hull.Faces) void {
+        _ = section_hull.apply(&baker.states, faces, self.table);
+    }
+
+    /// The hidden states of `baker.states`.
+    pub fn encode(self: SectionBaking, frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, heights: *[256]u16, index: usize) !void {
+        switch (try baker.encode(self.properties, frame.terrainSection())) {
+            .uniform => |state| frame.commitUniformTerrain(state),
+            .section => |bytes| frame.commitTerrain(bytes.len),
+        }
+        raise(heights, &baker.heights, index);
+    }
+
+    /// The bytes another frame has for the same hidden states.
+    pub fn copy(frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, heights: *[256]u16, index: usize, encoded: chunks.Prepared.Section.Encoded) void {
+        @memcpy(frame.terrainSection()[0..encoded.bytes.len], encoded.bytes);
+        frame.commitTerrain(encoded.bytes.len);
+        encoded.view().heights.decode(&baker.heights);
+        raise(heights, &baker.heights, index);
+    }
+
+    fn raise(heights: *[256]u16, own: *const [256]u8, index: usize) void {
+        for (heights, own) |*value, local| if (local != 0) {
+            value.* = @intCast(index * 16 + local);
+        };
     }
 };
 
@@ -1642,7 +1554,7 @@ pub const Data = struct {
     /// more sections above the highest section with blocks, the run a full send may leave to the
     /// client. Vanilla keeps sky data up to one section above the blocks, and a client that holds
     /// none for a section with blocks relights the whole column.
-    fn fullSkyTop(self: Data) u32 {
+    pub fn fullSkyTop(self: Data) u32 {
         if (self.source == .patched) return 0;
         const lit = self.nonzero()[1];
         // The light engine proves 15 only in the air two sections above its highest block.
@@ -1781,8 +1693,6 @@ pub const Receipt = struct {
         selection: u32,
         selected: [2]u32,
         nonzero: [2]u32,
-        /// Sent from a trailing frame: its holders are owed the light.
-        trailing: bool = false,
     };
 
     revision: u64 = 0,
@@ -1851,16 +1761,14 @@ pub const Receipts = struct {
             assert(@as(usize, header.count) + 2 == data.count);
             assert(header.coverage == (@as(u32, 1) << @intCast(header.count)) - 1);
         }
-        const trailing = data.source == .stored and data.source.stored.header.trailing;
         return .{
             .owner = self,
             // Light that trails the blocks its revisions name is not theirs, so none of it is held
             // as theirs.
             .version = switch (data.source) {
-                .stored => |view| if (trailing) null else view.header.revision(),
+                .stored => |view| if (view.header.trailing) null else view.header.revision(),
                 .computed, .patched => null,
             },
-            .trailing = trailing,
             .count = @intCast(data.count),
             .selection = data.selection orelse (@as(u32, 1) << @intCast(data.count)) - 1,
             .selected = data.selected(),

@@ -178,7 +178,7 @@ pub const Workspace = struct {
         self.baked_generation = self.preparation;
         const sections = self.representation(chunk);
         try self.prepareSections(sections);
-        self.data = try .init(chunk.entities);
+        self.data = try .init(chunk.entities, chunk.disclosure & ~chunk.frontier);
         return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation } };
     }
 
@@ -213,7 +213,7 @@ pub const Workspace = struct {
         index: usize = 0,
         at: usize = 0,
 
-        const Entity = struct { cell: u16, base: i32, state: u16 };
+        const Entity = struct { cell: u16, base: i32, state: u16, section: usize };
 
         fn init(workspace: *Workspace, chunk: Chunk, sections: []const section_views.Section) EntityIterator {
             const all: u32 = @truncate((@as(u64, 1) << @intCast(sections.len)) - 1);
@@ -232,9 +232,10 @@ pub const Workspace = struct {
                         .cell = std.mem.readInt(u16, baked.entities[self.at * 4 ..][0..2], .little),
                         .state = std.mem.readInt(u16, baked.entities[self.at * 4 + 2 ..][0..2], .little),
                         .base = base,
+                        .section = index,
                     };
                     // A section filled with one state that carries a block entity.
-                    return .{ .cell = @intCast(self.at), .state = self.sections[index].view.uniform, .base = base };
+                    return .{ .cell = @intCast(self.at), .state = self.sections[index].view.uniform, .base = base, .section = index };
                 }
                 self.remaining &= self.remaining - 1;
                 self.at = 0;
@@ -1072,7 +1073,7 @@ fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, proto
     while (entities.next()) |entity| {
         var tag: []const u8 = &empty_compound;
         if (data.count != 0 and workspace.blocks.carriesData(entity.state)) {
-            const bytes = data.next();
+            const bytes = data.next(entity.section);
             if (bytes.len != 0) tag = bytes;
         }
         const kind = try mapping.blockEntity(protocol, workspace.blocks, entity.state) orelse continue;
@@ -1091,23 +1092,26 @@ pub fn blockEntityType(protocol: *const sessions.Protocol, name: []const u8) ?i3
     return protocol.registryId("minecraft:block_entity_type", name) catch null;
 }
 
-/// What clients are sent of the block entities of a column, read from the store as it is chosen, so
-/// whoever writes the packet reads nothing: how many carry data, how long that of each is in the
-/// order the packet lists them, and then all of it, none for one without.
+/// What clients are sent of the block entities of a column, read from the store with its frame, so
+/// whoever writes the packet reads nothing: how many of each section carry data, how long that of
+/// each is in the order the packet lists them, and then all of it, none for one without. A packet
+/// passes over the sections it does not show.
 pub const BlockEntityData = struct {
     source: *chunks.Chunks,
     blocks: *const BlockProperties,
-    /// How many, then their lengths.
+    /// How many of each section, then their lengths.
     lengths: []u32,
+    count: usize = 0,
     bytes: []u8,
     used: usize = 0,
     /// Where a batch is read, in what order the store likes.
     batch: []u8,
 
-    const entities_max = section_views.maximum_sections * 4096;
+    const sections_max = section_views.maximum_sections;
+    const entities_max = sections_max * 4096;
 
     /// The most a column has.
-    pub const bytes_max = 4 * (1 + entities_max) + sessions.packet_bytes_max;
+    pub const bytes_max = 4 * (sections_max + entities_max) + sessions.packet_bytes_max;
 
     pub const Found = struct { lengths: []const u8, bytes: []const u8 };
 
@@ -1119,7 +1123,7 @@ pub const BlockEntityData = struct {
         return .{
             .source = source,
             .blocks = blocks,
-            .lengths = try lightning_rod.system.Reserved(u32).places(allocator, if (none) 1 else 1 + entities_max),
+            .lengths = try lightning_rod.system.Reserved(u32).places(allocator, if (none) 1 else sections_max + entities_max),
             .bytes = try lightning_rod.system.Reserved(u8).places(allocator, if (none) 1 else sessions.packet_bytes_max),
             .batch = try lightning_rod.system.Reserved(u8).places(allocator, if (none) 1 else sessions.packet_bytes_max),
         };
@@ -1127,9 +1131,10 @@ pub const BlockEntityData = struct {
 
     /// Of the sections of a frame that are shown. Good until the next.
     pub fn read(self: *BlockEntityData, column: chunks.Light.Column, view: *const chunks.Light.View, shown: u32) !Found {
-        self.lengths[0] = 0;
-        self.used = 0;
         if (self.blocks.data_max == 0) return .{ .lengths = &.{}, .bytes = &.{} };
+        @memset(self.lengths[0..sections_max], 0);
+        self.count = 0;
+        self.used = 0;
         var positions: [chunks.Chunks.block_entity_batch_max]chunks.Position = undefined;
         var pending: usize = 0;
         var remaining = shown & ((@as(u64, 1) << @intCast(view.header.count)) - 1);
@@ -1144,15 +1149,15 @@ pub const BlockEntityData = struct {
                 if (uniform == null and !self.blocks.carriesData(std.mem.readInt(u16, listed[at * 4 + 2 ..][0..2], .little))) continue;
                 positions[pending] = .{ .x = column.x * 16 + cell % 16, .y = base + cell / 256, .z = column.z * 16 + cell / 16 % 16 };
                 pending += 1;
+                self.lengths[index] += 1;
                 if (pending < positions.len) continue;
                 try self.readBatch(column.world, &positions);
                 pending = 0;
             }
         }
         if (pending != 0) try self.readBatch(column.world, positions[0..pending]);
-        const count = self.lengths[0];
-        if (count == 0) return .{ .lengths = &.{}, .bytes = &.{} };
-        return .{ .lengths = std.mem.sliceAsBytes(self.lengths[0 .. 1 + count]), .bytes = self.bytes[0..self.used] };
+        if (self.count == 0) return .{ .lengths = &.{}, .bytes = &.{} };
+        return .{ .lengths = std.mem.sliceAsBytes(self.lengths[0 .. sections_max + self.count]), .bytes = self.bytes[0..self.used] };
     }
 
     fn readBatch(self: *BlockEntityData, world: u32, positions: []const chunks.Position) !void {
@@ -1166,42 +1171,67 @@ pub const BlockEntityData = struct {
             if (bytes.len > self.bytes.len - self.used) return error.ColumnExceedsPacket;
             @memcpy(self.bytes[self.used..][0..bytes.len], bytes);
             self.used += bytes.len;
-            self.lengths[0] += 1;
-            self.lengths[self.lengths[0]] = @intCast(bytes.len);
+            self.lengths[sections_max + self.count] = @intCast(bytes.len);
+            self.count += 1;
         }
     }
 
     /// Reads it back, in order.
     const Reader = struct {
-        lengths: []const u8 = &.{},
+        numbers: []const u8 = &.{},
         rest: []const u8 = &.{},
+        /// Those of the sections shown, and how many of them were read.
         count: usize = 0,
         read: usize = 0,
+        /// The section being read, what is left of it, and the next length.
+        section: usize = 0,
+        left: usize = 0,
+        at: usize = sections_max,
         /// Bytes past the empty compounds they are in place of.
         extra: usize = 0,
 
-        fn init(all: []const u8) !Reader {
+        fn init(all: []const u8, shown: u32) !Reader {
             if (all.len == 0) return .{};
-            const count = std.mem.readInt(u32, all[0..4], .little);
-            var self: Reader = .{ .lengths = all[4..][0 .. count * 4], .rest = all[4 + count * 4 ..], .count = count };
+            var self: Reader = .{ .numbers = all };
+            var at: usize = sections_max;
             var total: usize = 0;
-            for (0..count) |at| {
-                const length = self.lengthAt(at);
-                total += length;
-                self.extra += length -| empty_compound.len;
+            for (0..sections_max) |section| {
+                const visible = shown >> @intCast(section) & 1 != 0;
+                const entities = self.number(section);
+                if (visible) self.count += entities;
+                for (0..entities) |_| {
+                    const length = self.number(at);
+                    at += 1;
+                    total += length;
+                    if (visible) self.extra += length -| empty_compound.len;
+                }
             }
+            self.rest = all[at * 4 ..];
             if (total != self.rest.len) return error.Corrupt;
+            self.left = self.number(0);
             return self;
         }
 
-        fn lengthAt(self: *const Reader, at: usize) usize {
-            return std.mem.readInt(u32, self.lengths[at * 4 ..][0..4], .little);
+        fn number(self: *const Reader, at: usize) usize {
+            return std.mem.readInt(u32, self.numbers[at * 4 ..][0..4], .little);
         }
 
-        fn next(self: *Reader) []const u8 {
-            const length = self.lengthAt(self.read);
-            defer self.rest = self.rest[length..];
+        /// The next of a section, those of the sections before it left out.
+        fn next(self: *Reader, section: usize) []const u8 {
+            while (self.section < section) {
+                while (self.left != 0) _ = self.take();
+                self.section += 1;
+                self.left = self.number(self.section);
+            }
             self.read += 1;
+            return self.take();
+        }
+
+        fn take(self: *Reader) []const u8 {
+            const length = self.number(self.at);
+            defer self.rest = self.rest[length..];
+            self.at += 1;
+            self.left -= 1;
             return self.rest[0..length];
         }
     };
@@ -1776,6 +1806,18 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     // Written again, as for a player of another protocol, it is the same.
     const again = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition }), inflated);
     try std.testing.expectEqual(packet.len, again.len);
+
+    // Data read for sections a packet does not show is passed over, not taken for that of others.
+    const upper: BlockEntityData.Reader = try .init(chunk.entities, 2);
+    try std.testing.expectEqual(0, upper.count);
+    var numbers: [BlockEntityData.sections_max + 3]u32 = @splat(0);
+    numbers[0] = 2;
+    numbers[3] = 1;
+    numbers[BlockEntityData.sections_max..].* = .{ 3, 0, 4 };
+    const several = try std.mem.concat(allocator, u8, &.{ std.mem.sliceAsBytes(&numbers), "onetwo2" });
+    var passing: BlockEntityData.Reader = try .init(several, 1 << 3);
+    try std.testing.expectEqual(1, passing.count);
+    try std.testing.expectEqualStrings("two2", passing.next(3));
 
     // A column whose data no packet holds cannot be sent at all.
     var huge: [64]u8 = @splat(1);

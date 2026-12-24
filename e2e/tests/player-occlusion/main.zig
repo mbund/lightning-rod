@@ -97,11 +97,7 @@ const Probe = struct {
 
     pub fn tick(self: *Probe) !void {
         if (self.phase != .settling) return;
-        const visibility = self.deps.streaming.snapshotVisibility();
-        for (self.deps.players.activeSlots()) |index| {
-            const stream = visibility.streams[index];
-            if (stream.setup != .streaming or stream.cursor != (2 * render_distance + 1) * (2 * render_distance + 1)) return;
-        }
+        for (self.deps.players.activeSlots()) |index| if (!self.deps.streaming.settled(index)) return;
         self.phase = .editing;
         self.checked = @splat(false);
         try self.nextEdit();

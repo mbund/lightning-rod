@@ -498,7 +498,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     const stitched = stitched: {
                         const timing = self.instruments.stitching.start();
                         defer timing.end();
-                        break :stitched stitcher.calls.stitch(stitcher.context, &endpoint.log.blocks, chunk, storage[0..@import("service.zig").packet_bytes_max]);
+                        break :stitched stitcher.calls.stitch(stitcher.context, &endpoint.log.blocks, &endpoint.log.frames, chunk, storage[0..@import("service.zig").packet_bytes_max]);
                     } catch |err| {
                         endpoint.refuseChunk(chunk, record.recipients, entry.audience, err);
                         return null;
@@ -1179,10 +1179,6 @@ const OutputTest = struct {
         reads: bool = true,
         expected: std.ArrayList(u8) = .empty,
         given: usize = 0,
-        /// Sent by another thread, it is given after what the tick sent, as the tick ends.
-        background: std.ArrayList(u8) = .empty,
-        /// Gone to another world this tick: what another thread made for it before is not given.
-        forgotten: bool = false,
     };
 
     hooks: TestHooks = .{},
@@ -1225,7 +1221,6 @@ const OutputTest = struct {
         for (&self.clients, 0..) |*client, index| {
             if (client.open) self.leave(index);
             client.expected.deinit(std.testing.allocator);
-            client.background.deinit(std.testing.allocator);
         }
         for (self.owner.engine.connections) |*connection| connection.sending = false;
         self.owner.abort(std.testing.io);
@@ -1247,7 +1242,6 @@ const OutputTest = struct {
         client.open = true;
         client.reads = true;
         client.expected.clearRetainingCapacity();
-        client.background.clearRetainingCapacity();
         client.given = 0;
         const handle = self.handleAt(index);
         const connection = &self.owner.engine.connections[index];
@@ -1388,67 +1382,8 @@ const OutputTest = struct {
         }
     }
 
-    /// The tick ends: what another thread sent follows what the tick did.
-    fn endTick(self: *OutputTest) !void {
-        self.endpoints[0].endTick(true);
-        for (&self.clients) |*client| {
-            try client.expected.appendSlice(std.testing.allocator, client.background.items);
-            client.background.clearRetainingCapacity();
-            client.forgotten = false;
-        }
-    }
-
-    /// During a tick, a player goes to another world.
-    fn forget(self: *OutputTest, index: usize) void {
-        self.endpoints[0].forgetBackground(index);
-        self.clients[index].forgotten = true;
-        self.clients[index].background.clearRetainingCapacity();
-    }
-
-    /// What another thread sends, during a tick or between.
-    fn sendBackground(self: *OutputTest, random: std.Random) !void {
-        const service = self.endpoints[0];
-        var packets: [3]Service.Packet = undefined;
-        var recipients: [3][connections]network.Handle = undefined;
-        var publications: [3]Service.Publication = undefined;
-        var accepted: [3]usize = undefined;
-        var marks: [3]u32 = undefined;
-        const epoch = service.backgroundEpoch();
-        for (&packets, &recipients, &publications, &marks, 0..) |*packet, *to, *publication, *mark, at| {
-            const length = random.intRangeAtMost(usize, 1, 3000);
-            // The last was made for a tick that is over by now.
-            if (at == 2) try std.testing.expectError(error.Stale, service.reserveBackground(3000, epoch -% 2));
-            packet.* = try service.reserveBackground(3000, epoch);
-            if (at == 2) packet.epoch = epoch -% 2;
-            mark.* = self.nextMark(1);
-            for (packet.bytes[0..length], 0..) |*byte, place| byte.* = byteOf(mark.*, 1, place);
-            var count: usize = 0;
-            for (0..connections) |index| if (self.clients[index].protocol == 1 and random.boolean()) {
-                to[count] = self.handleAt(index);
-                count += 1;
-            };
-            publication.* = .{ .packet = packet, .length = length, .recipients = to[0..count] };
-        }
-        var wanted: [3][connections]bool = @splat(@splat(false));
-        for (publications, &wanted) |publication, *those| for (publication.recipients) |handle| {
-            those[handle.index] = self.clients[handle.index].open and service.reaches(handle);
-        };
-        service.publishManyReady(&publications, &accepted);
-        for (publications, marks, wanted, accepted, 0..) |publication, mark, those, count, at| {
-            var expected_count: usize = 0;
-            // Made for a tick that is over, it goes to nobody.
-            if (at < 2) for (those, 0..) |to, index| if (to) {
-                expected_count += 1;
-                const client = &self.clients[index];
-                if (!client.forgotten) for (0..publication.length) |place| try client.background.append(std.testing.allocator, byteOf(mark, client.protocol, place));
-            };
-            try std.testing.expectEqual(expected_count, count);
-        }
-        try self.sentBackground();
-    }
-
-    /// Chunks from another thread, one for the clients of each version out of one frame, which it
-    /// lets go of at once: whoever stands still has them stitched when it reads on.
+    /// Chunks, one for the clients of each version out of one frame, let go of at once: whoever
+    /// stands still has them stitched when it reads on.
     fn sendChunks(self: *OutputTest, random: std.Random) !void {
         const service = self.endpoints[0];
         const mark = self.nextMark(1);
@@ -1459,7 +1394,7 @@ const OutputTest = struct {
         defer service.letGoOf(&.{frames});
         var writer = service.reserveParcel(.{ .chunks = 2, .recipients = connections, .bytes = 0 }) orelse return error.NoRoom;
         var chunk = std.mem.zeroes(parcel.Chunk);
-        chunk.frame = writer.blocks.put(frames, frame);
+        chunk.frame = service.log.frames.put(frames, frame);
         var handles: [connections]network.Handle = undefined;
         var slots: [connections]u16 = undefined;
         var count: usize = 0;
@@ -1469,35 +1404,25 @@ const OutputTest = struct {
                 handles[count] = self.handleAt(index);
                 slots[count] = @intCast(index);
                 count += 1;
-                if (client.open and service.reaches(self.handleAt(index)) and !client.forgotten)
-                    for (0..frame.len) |at| try client.background.append(std.testing.allocator, byteOf(mark, protocol, at));
+                if (client.open and service.reaches(self.handleAt(index))) try self.expect(index, mark, frame.len);
             };
             if (count == first) continue;
             chunk.protocol = protocol;
             writer.chunk(&chunk, slots[first..count]);
             self.chunks += 1;
         }
-        try std.testing.expect(service.publishParcel(&writer, &.{frames}, handles[0..count], service.backgroundEpoch()));
-        try self.sentBackground();
+        service.publishParcel(&writer, &.{frames}, handles[0..count]);
     }
 
     fn beginStitching(_: *anyopaque) void {}
 
     /// The frame's bytes as the chunk's version has them.
-    fn stitch(context: *anyopaque, blocks: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
+    fn stitch(context: *anyopaque, _: *const parcel.Blocks, frames: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
         const self: *OutputTest = @ptrCast(@alignCast(context));
         self.stitched += 1;
-        const frame = blocks.whole(chunk.frame, output);
+        const frame = frames.whole(chunk.frame, output);
         for (output[0..frame.len], frame) |*byte, held| byte.* = held +% byteOf(0, chunk.protocol, 0);
         return .{ .bytes = output[0..frame.len], .decoded = 0 };
-    }
-
-    /// Between ticks what another thread sent goes out at once, after the tick it was made from.
-    fn sentBackground(self: *OutputTest) !void {
-        if (self.endpoints[0].between_ticks) for (&self.clients) |*client| {
-            try client.expected.appendSlice(std.testing.allocator, client.background.items);
-            client.background.clearRetainingCapacity();
-        };
     }
 };
 
@@ -1525,7 +1450,7 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             }
             service.beginTick();
             for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
-            if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
+            if (random.uintLessThan(u8, 4) == 0) try output.sendChunks(random);
             // What the tick sent so far goes out before it ends, and is read while it goes on.
             if (random.boolean()) {
                 service.publishEarly();
@@ -1535,13 +1460,9 @@ test "each connection is given exactly what was sent to it, in order, whatever i
                 }
                 for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
             }
-            if (random.uintLessThan(u8, 10) == 0) output.forget(random.uintLessThan(usize, OutputTest.connections));
-            if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
             if (random.uintLessThan(u8, 4) == 0) try output.sendChunks(random);
-            try output.endTick();
+            service.endTick(true);
             service.flush();
-            if (random.uintLessThan(u8, 3) == 0) try output.sendBackground(random);
-            if (random.uintLessThan(u8, 4) == 0) try output.sendChunks(random);
             for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
                 try output.owner.deliver(std.testing.io);
                 behind = @max(behind, output.owner.behind.count);
@@ -1553,10 +1474,6 @@ test "each connection is given exactly what was sent to it, in order, whatever i
                 cut += 1;
             };
         }
-        // The last tick ends, and with it goes what another thread sent after the one before.
-        service.beginTick();
-        try output.endTick();
-        service.flush();
         // Everyone reads on, and has it all.
         for (0..4000) |_| {
             try output.owner.deliver(std.testing.io);
@@ -1568,6 +1485,7 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         };
         service.flush();
         try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);
+        try std.testing.expectEqual(0, service.log.frames.count);
         errdefer std.log.err("seed {d}: {d} bytes given, {d} behind at most, {d} joined, {d} cut off, {d} chunks stitched {d} times", .{ seed, output.given, behind, joined, cut, output.chunks, output.stitched });
         try std.testing.expect(output.given > 500_000);
         try std.testing.expect(behind > 1);
