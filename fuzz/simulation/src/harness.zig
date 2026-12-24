@@ -542,10 +542,12 @@ fn idleBesideWork(server: *Server) ?[]const u8 {
 
 /// Whether anything the columns wait on is on its way as terrain went quiet: answers it made that
 /// the next tick takes, light a tile kept since lights, a tile held for light the tick hands, light
-/// handed to make frames of, frames asked of memory, the tick's own work on light, which each tick
-/// does its share of, a stream that delivered this tick and has more for the next, as clients
-/// take a batch a tick, or a batch acknowledged that streaming learns of with the next tick. What
-/// the tick wants it asks for as it can, so if nothing is on its way, it could not.
+/// handed to make frames of, frames asked of memory and answered for the terrain thread to read (one
+/// still unanswered after a tick ends waits on something else here, or on nothing), the tick's own
+/// work on light, which each tick does its share of, a stream that delivered this tick and has more
+/// for the next, as clients take a batch a tick, or a batch acknowledged that streaming learns of
+/// with the next tick. What the tick wants it asks for as it can, so if nothing is on its way, it
+/// could not.
 fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Handle, taken: []const u32) bool {
     if (acknowledgedUnseen(server.terrain.streaming, handles, taken)) return true;
     const lighting = server.terrain.streaming.deps.lighting;
@@ -555,7 +557,8 @@ fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Hand
     const kept = lighting.tiles_kept.load(.acquire);
     for (memory.asked[0..memory.asked_count]) |asked| if (!asked.waiting or asked.kept != kept) return true;
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
-    if (memory.request_count != 0 or (server.terrain.streaming.pending and streams_moved)) return true;
+    for (memory.requests[0..memory.request_count]) |request| if (request.answer != .asked) return true;
+    if (server.terrain.streaming.pending and streams_moved) return true;
     return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
 }
 

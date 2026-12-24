@@ -322,10 +322,10 @@ pub const Server = struct {
         errdefer self.service.deinit();
         // Players apart each keep 441 rows, a flat column 7.4 KiB of blocks and their lists and 2.5
         // KiB of light as measured on columns fuzz seed 4, beside the pages the pool keeps free to
-        // ask for the next column.
+        // ask for the next column and those the light handed for reads keeps.
         const page_bytes = @import("chunks").section_tables.Pages.page_bytes;
         const row_pages = std.math.divCeil(usize, maximum * 441 * (7_578 + 2_560), page_bytes) catch unreachable;
-        const block_memory = vanilla.WorldBlocks.poolPages(row_pages) * page_bytes;
+        const block_memory = (vanilla.WorldBlocks.poolPages(row_pages) + @import("terrain").lighting.Lighting.handover_pages) * page_bytes;
         const plugins = lightning_rod.plugin.compose(.{
             lightning_rod.plugin.replace(vanilla.plugins(), .{
                 lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),

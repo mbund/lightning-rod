@@ -821,3 +821,33 @@ test "a lamp clock beside a column that came back costs one relight, not a tile 
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
+
+test "a read that finds no frame for a column edited every tick is handed its light as the tick ends, the blocks holding the pool" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const spot: chunks.Position = .{ .x = 8, .y = 20, .z = 8 };
+    // Written once before, as a world's sections are, so the edits after take no page for blocks.
+    try fixture.blocks.set(0, &.{.{ .position = spot, .state = state("minecraft:stone") }}, .{});
+    try fixture.settle();
+    // The blocks hold every page but those they keep to ask for a column and those light keeps for
+    // columns on their way: none is left that light handed for frames could take.
+    const pool = &fixture.blocks.pool;
+    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.in_flight + 1) * memory_light.column_pages + 1) _ = try pool.take();
+    fixture.handed_count = 0;
+    var answered: ?usize = null;
+    for (0..8) |tick| {
+        try fixture.blocks.set(0, &.{.{ .position = spot, .state = state(if (tick % 2 == 0) "minecraft:glowstone" else "minecraft:stone") }}, .{});
+        // A delivery's read found no frame.
+        if (tick == 0) try testing.expect(fixture.service.frameComing(0, 0, 0));
+        try fixture.tick();
+        for (fixture.handed[0..fixture.handed_count]) |column| {
+            if (column.x == 0 and column.z == 0 and answered == null) answered = tick;
+        }
+    }
+    // Handed as the tick it was asked in ends, and made into a frame before the next.
+    try testing.expectEqual(@as(?usize, 0), answered);
+    try testing.expect(!fixture.service.frameAwaited(0, 0, 0));
+}

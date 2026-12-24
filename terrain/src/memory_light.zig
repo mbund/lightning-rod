@@ -106,7 +106,13 @@ pub const Shape = struct {
 pub const in_flight = 16;
 const capacity = 2 * sections_max;
 /// Pages the light of one column takes at its densest, in the pool its dense sections are kept in.
-const column_pages = (capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
+pub const column_pages = (capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
+/// Columns whose frame reads ask for at once.
+const asks = lighting_module.Lighting.delivery_batch_max;
+/// Pages the handover holds from the start for the light of every column asked for at its densest,
+/// which the blocks never take: an ask is handed in the tick it is answered, however full the pool.
+/// For whoever sizes the pool.
+pub const asks_pages = (asks * capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
 /// Edits of one column patched together.
 const patch_edits = 1024;
 
@@ -174,6 +180,8 @@ pub const Handed = struct {
     /// the frame is kept with its light trailing (`chunks.Light.Header.trailing`), and made again
     /// once the column is quiet.
     trails: bool = false,
+    /// Asked for by a read that found no frame: it may take the room kept for asks.
+    asked: bool = false,
 };
 
 /// Whether a frame no read found comes from light in memory, or from its tile solved.
@@ -206,6 +214,11 @@ const HandedLight = struct {
 /// Dense sections lie in pages of the blocks' pool, the owner's budget the light in memory lives in
 /// too, a page taken as sections need one and given back once all of its are free. More light than
 /// the slots or the pages allowed hold is not handed, and its tile is solved when next needed.
+///
+/// Light a read asked for is answered the tick it is heard, as its column is never solved: the
+/// handover holds pages for `kept` asks at their densest from the start, and other light leaves
+/// those pages and as many slots free. An ask finds no room only while asks hold it, which the
+/// terrain thread frees as it makes their frames.
 const Handover = struct {
     entries: []Handed,
     light: []HandedLight,
@@ -220,6 +233,8 @@ const Handover = struct {
     /// Light handed only in case an edit beside it might leave its frame stale, let go for light
     /// whose frame one did.
     evicted: u64 = 0,
+    /// Asks whose room light not asked for leaves free.
+    kept: usize,
 
     const per_page = Pages.page_bytes / section_bytes;
     comptime {
@@ -236,17 +251,32 @@ const Handover = struct {
         return players * (4 * (side + 1) + 2 * side - 1) + lighting_module.Lighting.delivery_batch_max;
     }
 
-    fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, slot_count: usize) !Handover {
-        assert(slot_count > 0);
-        const self: Handover = .{
+    fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, slot_count: usize, kept: usize) !Handover {
+        assert(slot_count > kept);
+        var self: Handover = .{
             .entries = try system.Reserved(Handed).places(allocator, slot_count),
             .light = try system.Reserved(HandedLight).places(allocator, slot_count),
             .pool = pool,
             .free = try allocator.alloc(u32, pool.pageCount()),
             .held = try system.Reserved(u32).places(allocator, pool.pageCount()),
+            .kept = kept,
         };
         @memset(self.free, 0);
+        // Taken before the blocks ask for any column, so they never hold these pages.
+        while (self.free_sections < self.keptSections()) self.hold(try pool.take());
         return self;
+    }
+
+    fn keptSections(self: *const Handover) usize {
+        return self.kept * capacity;
+    }
+
+    fn hold(self: *Handover, page: u32) void {
+        assert(self.free[page] == 0 and self.held_count < self.held.len);
+        self.free[page] = all_free;
+        self.held[self.held_count] = page;
+        self.held_count += 1;
+        self.free_sections += per_page;
     }
 
     fn live(self: *Handover) []Handed {
@@ -262,7 +292,7 @@ const Handover = struct {
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             if (sections.light[layer][section] == .dense) dense += 1;
         };
-        try self.makeRoom(dense, spare_pages, evict);
+        try self.makeRoom(dense, spare_pages, evict, entry.asked);
         const light = &self.light[self.count];
         light.dense = .{ 0, 0 };
         light.dense_count = 0;
@@ -282,18 +312,14 @@ const Handover = struct {
         self.count += 1;
     }
 
-    fn makeRoom(self: *Handover, dense: usize, spare_pages: usize, evict: bool) Full!void {
+    fn makeRoom(self: *Handover, dense: usize, spare_pages: usize, evict: bool, asked: bool) Full!void {
+        // Light not asked for leaves the asks' room free.
+        const left_slots: usize = if (asked) 0 else self.kept;
+        const needed = dense + if (asked) 0 else self.keptSections();
         var spare = spare_pages;
-        while (self.free_sections < dense and spare > 0) : (spare -= 1) {
-            const page = self.pool.take() catch break;
-            assert(self.free[page] == 0 and self.held_count < self.held.len);
-            self.free[page] = all_free;
-            self.held[self.held_count] = page;
-            self.held_count += 1;
-            self.free_sections += per_page;
-        }
-        const roomy = self.count < self.entries.len;
-        if (roomy and self.free_sections >= dense) return;
+        while (self.free_sections < needed and spare > 0) : (spare -= 1) self.hold(self.pool.take() catch break);
+        const roomy = self.count + left_slots < self.entries.len;
+        if (roomy and self.free_sections >= needed) return;
         const bound: Full = if (!roomy) error.HandoverSlotsFull else error.HandoverMemoryFull;
         if (!evict) return bound;
         // Only if letting light go makes room enough.
@@ -304,8 +330,8 @@ const Handover = struct {
             speculative += 1;
             reclaimable += light.dense_count;
         };
-        if (speculative == 0 or reclaimable < dense) return bound;
-        while (self.count == self.entries.len or self.free_sections < dense) {
+        if (speculative == 0 or reclaimable < needed or self.count - speculative + left_slots >= self.entries.len) return bound;
+        while (self.count + left_slots >= self.entries.len or self.free_sections < needed) {
             var oldest: ?usize = null;
             for (self.live(), 0..) |entry, at| {
                 if (!entry.dirty and (oldest == null or entry.stamp < self.entries[oldest.?].stamp)) oldest = at;
@@ -360,12 +386,13 @@ const Handover = struct {
         self.light[at] = self.light[self.count];
     }
 
-    /// Gives the pool back the pages no light here holds. Under `mutex`, simulation thread.
+    /// Gives the pool back the pages no light here holds, beside the asks' room. Under `mutex`,
+    /// simulation thread.
     fn trim(self: *Handover) void {
         var at: usize = 0;
         while (at < self.held_count) {
             const page = self.held[at];
-            if (self.free[page] != all_free) {
+            if (self.free[page] != all_free or self.free_sections - per_page < self.keptSections()) {
                 at += 1;
                 continue;
             }
@@ -543,7 +570,7 @@ pub const MemoryLight = struct {
             .leaving = try allocator.alloc(Key, rows),
             .inputs = blocks.deps.inputs,
             .named = try allocator.alloc(Named, rows + in_flight),
-            .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius)),
+            .handover = try .init(allocator, &blocks.pool, Handover.slots(domains.simulation.sources.len, domains.simulation.maximum_radius), asks),
         };
         @memset(self.unsent, .{});
         @memset(self.pending_counts, 0);
@@ -1478,10 +1505,10 @@ pub const MemoryLight = struct {
 
     /// Copies a row's light into the handover. Light whose frame an edit left stale takes the room of
     /// light handed only in case one beside it might. Under `mutex`. Answers whether there was room.
-    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false }) bool {
+    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false, trails: bool = false, stale: bool = false, asked: bool = false }) bool {
         var sections: Sections = .{};
         self.light.view(row, &sections);
-        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails };
+        const entry: Handed = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .stale = flags.stale, .dirty = flags.dirty, .ready = flags.ready, .trails = flags.trails, .asked = flags.asked };
         defer self.counters.evicted = self.handover.evicted;
         self.handover.put(entry, &sections, self.handoverPages(), flags.dirty) catch |full| {
             self.counters.unhanded += 1;
@@ -1661,10 +1688,11 @@ pub const MemoryLight = struct {
         const shape = self.shapeOf(key.world) orelse return .declined;
         // Light being solved again, or with patches near it waiting, is handed as it is: the frame
         // made from it is kept with its light trailing and made again once the column is quiet,
-        // so a column edited every tick is still sent a tick after it is asked for. Without room
-        // it waits a tick for the handover to be taken.
+        // so a column edited every tick is still sent a tick after it is asked for. It takes the room
+        // kept for asks, short only while asks hold it, which the terrain thread frees as it makes
+        // their frames.
         const quiet = self.handable(key, row) != null;
-        if (!self.store(key, row, shape, .{ .dirty = true, .ready = true, .trails = true, .stale = !quiet })) return .asked;
+        if (!self.store(key, row, shape, .{ .dirty = true, .ready = true, .trails = true, .stale = !quiet, .asked = true })) return .asked;
         if (quiet) self.clearStale(row) else self.markStale(row);
         return .handed;
     }
@@ -1979,7 +2007,7 @@ test "handed light keeps its dense sections in pages of the pool, each given bac
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var pool = try Pages.Pool.init(arena.allocator(), 4 * Pages.page_bytes);
-    var handover = try Handover.init(arena.allocator(), &pool, 8);
+    var handover = try Handover.init(arena.allocator(), &pool, 8, 0);
     const bytes = try arena.allocator().create([8][capacity][section_bytes]u8);
 
     // Uniform light takes no page.
@@ -2012,7 +2040,7 @@ test "handed light past its slots or pages is refused, and light whose frame is 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var pool = try Pages.Pool.init(arena.allocator(), 2 * Pages.page_bytes);
-    var handover = try Handover.init(arena.allocator(), &pool, 3);
+    var handover = try Handover.init(arena.allocator(), &pool, 3, 0);
     const bytes = try arena.allocator().create([capacity][section_bytes]u8);
 
     // One page allowed: 32 sections.
