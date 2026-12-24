@@ -11,6 +11,9 @@ pub const Test = struct {
     arguments: [2][]const u8,
     replaced: bool = false,
     released: bool = false,
+    /// Whether the server before reads worlds of version 1, and this one's version 4 is refused by
+    /// it. True of one commit only: from the next on both are 4, and this goes.
+    refused: bool = false,
 
     pub fn releases(allocator: std.mem.Allocator) ![]const u8 {
         var names: [protocols.versions.len - 1][]const u8 = undefined;
@@ -100,11 +103,16 @@ pub const Test = struct {
             .current_executable = current,
         }, .{});
         try cwd.writeFile(init.io, .{ .sub_path = try std.fs.path.join(allocator, &.{ artifacts, "upgrade.json" }), .data = evidence });
-        try validateImages(init.io, executable, replacement);
+        const refused = try readsVersion(allocator, init.io, executable, 1) and try readsVersion(allocator, init.io, replacement, 4);
+        if (refused) {
+            // Told beforehand, since the players read the refusal in chat before anything else says so.
+            try cwd.writeFile(init.io, .{ .sub_path = try std.fs.path.join(allocator, &.{ artifacts, "upgrade.refusal-expected" }), .data = "ready" });
+        } else try validateImages(init.io, executable, replacement);
         const key = init.environ_map.get("LIGHTNING_ROD_E2E_KEY") orelse return error.MissingEncryptionKey;
         return .{
             .executable = executable,
             .replacement = replacement,
+            .refused = refused,
             .arguments = .{
                 try std.fmt.allocPrint(allocator, "--encryption-key={s}", .{key}),
                 try std.fmt.allocPrint(allocator, "--metrics-directory={s}", .{artifacts}),
@@ -121,13 +129,30 @@ pub const Test = struct {
             try std.posix.kill(server, .USR1);
             self.replaced = true;
         }
-        if (self.replaced and !self.released and try artifacts_api.allMarkers(init, artifacts, peers[0..2], ".upgrade-after")) {
+        if (!self.replaced or self.released) return;
+        const answered = if (self.refused) try wasRejected(init, artifacts) else try artifacts_api.allMarkers(init, artifacts, peers[0..2], ".upgrade-after");
+        if (answered) {
             try std.Io.Dir.cwd().writeFile(init.io, .{
-                .sub_path = try std.fs.path.join(init.arena.allocator(), &.{ artifacts, "upgrade.retry" }),
+                .sub_path = try std.fs.path.join(init.arena.allocator(), &.{ artifacts, if (self.refused) "upgrade.refused" else "upgrade.retry" }),
                 .data = "ready",
             });
             self.released = true;
         }
+    }
+
+    fn readsVersion(allocator: std.mem.Allocator, io: std.Io, path: []const u8, version: u8) !bool {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+        defer allocator.free(bytes);
+        return std.mem.find(u8, bytes, &("LRRESUME".* ++ [_]u8{ version, 0, 0, 0 })) != null;
+    }
+
+    /// Whether the running server said it goes on as it is.
+    fn wasRejected(init: std.process.Init, artifacts: []const u8) !bool {
+        const path = try std.fs.path.join(init.gpa, &.{ artifacts, "server.log" });
+        defer init.gpa.free(path);
+        const log = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .unlimited);
+        defer init.gpa.free(log);
+        return std.mem.find(u8, log, "event=reload_rejected reason=IncompatibleResume") != null;
     }
 };
 

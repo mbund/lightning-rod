@@ -5,7 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 
 final class UpgradeFixture extends Fixture {
-    private enum Phase { BEFORE, WAITING, RESUMED, REJECTED, RETRYING, COMPLETE }
+    private enum Phase { BEFORE, WAITING, RESUMED, REJECTED, RETRYING, REFUSED, COMPLETE }
     private final boolean newcomer;
     private Phase phase = Phase.BEFORE;
     private boolean positioned;
@@ -30,9 +30,15 @@ final class UpgradeFixture extends Fixture {
     }
 
     @Override void poll(Minecraft game) {
+        if (phase == Phase.COMPLETE && client.hasMarker("upgrade.refused")) complete();
         if (phase != Phase.REJECTED) return;
         if (!client.screenshot("new_protocol_rejected").done()) return;
         if (!client.hasMarker(r.peer + ".upgrade-rejected")) client.marker(r.peer + ".upgrade-rejected");
+        if (client.hasMarker("upgrade.refused")) {
+            client.marker(r.peer + ".upgrade-verified");
+            phase = Phase.COMPLETE;
+            return;
+        }
         if (!client.hasMarker("upgrade.retry")) return;
         phase = Phase.RETRYING;
         client.reconnect();
@@ -40,14 +46,20 @@ final class UpgradeFixture extends Fixture {
 
     @Override void chat(String text) {
         super.chat(text);
+        if (text.startsWith("Reload rejected") && client.hasMarker("upgrade.refusal-expected")) return;
         if (text.startsWith("Reload rejected") || text.startsWith("Reload failed")) client.fail("upgrade_failed: " + text);
+    }
+
+    private void complete() {
+        for (String peer : r.expectedPeers) if (!client.hasMarker(peer + ".upgrade-verified")) return;
+        client.pass(client.hasMarker("upgrade.refused") ? "refused_upgrade_left_everyone_playing"
+            : newcomer ? "new_protocol_rejected_before_upgrade_and_admitted_after"
+            : "existing_encrypted_connection_survived_protocol_upgrade");
     }
 
     @Override void tick(Minecraft game, int loaded, int missing) {
         if (phase == Phase.COMPLETE) {
-            for (String peer : r.expectedPeers) if (!client.hasMarker(peer + ".upgrade-verified")) return;
-            client.pass(newcomer ? "new_protocol_rejected_before_upgrade_and_admitted_after"
-                : "existing_encrypted_connection_survived_protocol_upgrade");
+            complete();
             return;
         }
         if (newcomer && phase != Phase.RETRYING) {
@@ -97,6 +109,20 @@ final class UpgradeFixture extends Fixture {
             if (!client.screenshot("before_upgrade").done()) return;
             client.marker(r.peer + ".upgrade-before");
             phase = Phase.WAITING;
+        }
+        if (phase == Phase.WAITING && client.hasMarker("upgrade.refused")) {
+            game.getConnection().sendChat("still-playing-" + r.peer);
+            phase = Phase.REFUSED;
+        }
+        if (phase == Phase.REFUSED) {
+            if (r.joins != 1 || game.getConnection().getConnection() != connection) {
+                client.fail("refused_upgrade_replaced_connection");
+                return;
+            }
+            if (!r.receivedChat.contains("<" + otherName + "> still-playing-" + otherName) || !allPlayersPresent(game, 2)) return;
+            client.marker(r.peer + ".upgrade-verified");
+            phase = Phase.COMPLETE;
+            return;
         }
         if (phase == Phase.WAITING) {
             if (r.joins == 1) return;

@@ -118,6 +118,12 @@ pub fn validateFrame(bytes: *Frame, offset: u64) bool {
     return saved == actual;
 }
 
+/// The version of a store's files, which they begin with. It is that of the rows kept in them too: it
+/// goes up whenever a server could not read those an older one wrote. An older world is then refused
+/// before anything in it is touched, and a server that runs on one refuses to hand over to this build.
+pub const version = 4;
+const metadata_magic = std.fmt.comptimePrint("LRMETA{d:0>2}", .{version});
+
 pub const Metadata = struct {
     identity: [16]u8,
     sequence: u64 = 0,
@@ -139,7 +145,7 @@ pub const Metadata = struct {
 
     pub fn encode(self: *const Metadata) Page {
         var bytes: Page = @splat(0);
-        @memcpy(bytes[0..8], "LRMETA03");
+        @memcpy(bytes[0..8], metadata_magic);
         @memcpy(bytes[8..24], &self.identity);
         put(u64, &bytes, 24, self.sequence);
         put(u64, &bytes, 32, self.tick);
@@ -158,7 +164,7 @@ pub const Metadata = struct {
     }
 
     pub fn decode(bytes: *const Page) Error!Metadata {
-        if (!std.mem.eql(u8, bytes[0..8], "LRMETA03")) return error.UnsupportedFormat;
+        if (!std.mem.eql(u8, bytes[0..8], metadata_magic)) return error.UnsupportedFormat;
         var self: Metadata = .{ .identity = bytes[8..24].*, .sequence = get(u64, bytes, 24), .tick = get(u64, bytes, 32), .pages = get(u64, bytes, 40), .free = get(u64, bytes, 48), .free_pages = get(u64, bytes, 56), .free_count = get(u16, bytes, 64), .boot = bytes[boot_offset..][0..16].* };
         if (self.pages == 0 or self.free >= self.pages or self.free_pages >= self.pages or self.free_count > free_batch or self.free_count > self.free_pages or
             (self.free == 0) != (self.free_count == 0) or (self.free == 0) != (self.free_pages == 0)) return error.Corrupt;

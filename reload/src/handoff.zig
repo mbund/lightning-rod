@@ -1,9 +1,10 @@
 const std = @import("std");
 const fields = @import("fields.zig");
 
-/// Opens every handoff and is embedded in every executable that can receive one. Everything after
-/// it is tagged fields, so this stays version 1: new state is a new tag, never a new manifest.
-pub const manifest: [12]u8 = "LRRESUME".* ++ [_]u8{ 1, 0, 0, 0 };
+/// Opens every handoff and is embedded in every executable that can receive one, with the version of
+/// the worlds it reads: a server goes on as it is when asked to hand over to a build that could not
+/// open its world. Everything after it is tagged fields: new state is a new tag.
+pub const manifest: [12]u8 = "LRRESUME".* ++ [_]u8{ @import("storage").format_version, 0, 0, 0 };
 pub const reply_token_capacity = 256;
 
 /// The handoff's first list: when the old process stopped and who asked for the reload. The

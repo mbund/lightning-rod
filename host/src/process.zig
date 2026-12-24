@@ -137,7 +137,10 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.reload_after = try registry.timer(.{ .name = "server.reload.after_exec", .description = "Replacement process entry through readiness" });
             self.reload_checkpoint = try registry.timer(.{ .name = "server.reload.checkpoint", .description = "Save complete simulation and wait for durability" });
             self.reload_quiesce = try registry.timer(.{ .name = "server.reload.quiesce", .description = "Pause network and terrain components" });
-            self.owned_store = if (options.persistence == null) try storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers, .damage = options.damage }) else null;
+            self.owned_store = if (options.persistence == null) storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers, .damage = options.damage }) catch |err| {
+                if (err == error.UnsupportedFormat) std.log.err("event=world_unsupported world={s} The world was saved by another version of Lightning Rod, which this one cannot read. Nothing in it was changed. Start it with the version that saved it, or import the Minecraft world again into a new directory with world-import.", .{options.storage_path});
+                return err;
+            } else null;
             errdefer if (self.owned_store) |*store| store.deinit();
             self.store = options.persistence orelse &self.owned_store.?;
             self.keeper = try Keeper.open(memory.allocator("keeper"), process_init.io, self.store, options.keeper);

@@ -6,7 +6,6 @@ const assert = std.debug.assert;
 
 const section_name = ".lightning_rod.resume";
 // The handoff manifest, embedded so a running server can tell whether an executable can resume it.
-// Saved data identifies its own format when opened, so it has no part here.
 pub const manifest = reload.handoff.manifest;
 
 pub const Service = struct {

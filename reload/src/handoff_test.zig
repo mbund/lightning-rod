@@ -3,7 +3,7 @@ const reload = @import("reload");
 const fields = reload.fields;
 
 // The released encoding of the header list; new state is a new tag, so these bytes stay valid.
-const frozen = "LRRESUME\x01\x00\x00\x00" ++
+const frozen = "LRRESUME\x04\x00\x00\x00" ++
     "\x01\x00\x08\x00\x00\x00" ++ "\x08\x07\x06\x05\x04\x03\x02\x01" ++
     "\x02\x00\x0c\x00\x00\x00" ++ "\x0c\x0b\x0a\x09\x08\x07\x06\x05\x04\x03\x02\x01" ++
     "\x03\x00\x03\x00\x00\x00" ++ "abc" ++

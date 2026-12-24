@@ -512,19 +512,14 @@ test "a tick waited durable while a roll is under way is durable, and a clean st
     }
 }
 
-/// A world the version before wrote, when its settle synced the log and rolled it in place: each
-/// file compressed, and the ticks it must recover one of. It wrote one or two rows a tick from a
-/// generator seeded 61, as `writeFew` draws them, on a store of `rolling_options`.
+/// A world an older version wrote, each file compressed.
 const OldWorld = struct {
-    name: []const u8,
-    durable: u64,
-    committed: u64,
     files: []const struct { name: []const u8, compressed: []const u8 },
 };
 
 const old_worlds = [_]OldWorld{
     // Stopped cleanly at tick 40.
-    .{ .name = "stopped", .durable = 40, .committed = 40, .files = &.{
+    .{ .files = &.{
         .{ .name = "world", .compressed = @embedFile("testdata/old_layout/stopped/world.zst") },
         .{ .name = "world.wal", .compressed = @embedFile("testdata/old_layout/stopped/world.wal.zst") },
         .{ .name = "world.wal.next", .compressed = @embedFile("testdata/old_layout/stopped/world.wal.next.zst") },
@@ -532,7 +527,7 @@ const old_worlds = [_]OldWorld{
     } },
     // Power cut, keeping only what was synced, right after a settle: the segment it ended not yet
     // cut.
-    .{ .name = "settling", .durable = 31, .committed = 31, .files = &.{
+    .{ .files = &.{
         .{ .name = "world", .compressed = @embedFile("testdata/old_layout/settling/world.zst") },
         .{ .name = "world.wal", .compressed = @embedFile("testdata/old_layout/settling/world.wal.zst") },
         .{ .name = "world.wal.next", .compressed = @embedFile("testdata/old_layout/settling/world.wal.next.zst") },
@@ -540,7 +535,7 @@ const old_worlds = [_]OldWorld{
         .{ .name = "world.log.000000000004", .compressed = @embedFile("testdata/old_layout/settling/world.log.000000000004.zst") },
     } },
     // Power cut, tearing what was not synced, some ticks after a settle.
-    .{ .name = "later", .durable = 35, .committed = 36, .files = &.{
+    .{ .files = &.{
         .{ .name = "world", .compressed = @embedFile("testdata/old_layout/later/world.zst") },
         .{ .name = "world.wal", .compressed = @embedFile("testdata/old_layout/later/world.wal.zst") },
         .{ .name = "world.wal.next", .compressed = @embedFile("testdata/old_layout/later/world.wal.next.zst") },
@@ -548,46 +543,52 @@ const old_worlds = [_]OldWorld{
     } },
 };
 
-/// The model `writeFew` leaves, with no tables.
-fn writeFewModel(model: *Model, random: std.Random, count: *u32) void {
-    const which = random.uintLessThan(usize, 2);
-    const size = 1 + random.uintLessThan(usize, 2);
-    for (0..size) |_| {
-        const number = random.uintLessThan(usize, keys);
-        count.* += 1;
-        const gone = random.uintLessThan(u8, 5) == 0;
-        model.values[which][number] = if (gone) null else count.*;
+/// What each file in a directory holds, by name.
+fn filesOf(allocator: std.mem.Allocator, io: std.Io) !std.StringArrayHashMapUnmanaged([]const u8) {
+    var files: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    const directory = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer directory.close(io);
+    var iterator = directory.iterate();
+    while (try iterator.next(io)) |entry| {
+        const file = try directory.openFile(io, entry.name, .{});
+        defer file.close(io);
+        const bytes = try allocator.alloc(u8, @intCast((try file.stat(io)).size));
+        try testing.expectEqual(bytes.len, try file.readPositionalAll(io, bytes, 0));
+        try files.put(allocator, try allocator.dupe(u8, entry.name), bytes);
     }
+    return files;
 }
 
-test "worlds the version before wrote, before the roll was its own, open unchanged and go on" {
+test "worlds an older version wrote are refused, with every file as it was" {
     if (!mine(3)) return error.SkipZigTest;
-    var states: std.ArrayList(Model) = .empty;
-    defer states.deinit(testing.allocator);
-    {
-        var prng: std.Random.DefaultPrng = .init(61);
-        var model: Model = .{};
-        var count: u32 = 0;
-        try states.append(testing.allocator, model);
-        for (0..40) |_| {
-            writeFewModel(&model, prng.random(), &count);
-            try states.append(testing.allocator, model);
-        }
-    }
-    for (old_worlds, 0..) |old, index| {
-        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = index, .bounds = .{ .disks_max = 8 }, .faults = .{ .sync_ns = rolling_sync_ns } });
+    // Stopped or cut short, and with its first page torn, which its WAL would bring back.
+    for (old_worlds, 0..) |old, index| for ([_]bool{ false, true }) |torn| {
+        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = index });
         defer deterministic.deinit();
         const io = deterministic.io();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
         for (old.files) |file| {
-            var bytes: std.Io.Writer.Allocating = .init(testing.allocator);
-            defer bytes.deinit();
+            var bytes: std.Io.Writer.Allocating = .init(arena.allocator());
             var compressed: std.Io.Reader = .fixed(file.compressed);
             var decompress: std.compress.zstd.Decompress = .init(&compressed, &.{}, .{});
             _ = try decompress.reader.streamRemaining(&bytes.writer);
+            if (torn and std.mem.eql(u8, file.name, "world")) @memset(bytes.written()[512..4096], 0xa5);
             const written = try std.Io.Dir.cwd().createFile(io, file.name, .{});
             defer written.close(io);
             try written.writePositionalAll(io, bytes.written(), 0);
         }
-        _ = try expectRecovery(deterministic.disk, old.durable, old.committed, states.items, index, true);
-    }
+        const before = try filesOf(arena.allocator(), io);
+        try testing.expectEqual(old.files.len, before.count());
+        for (0..2) |_| {
+            if (storage.Store.init(testing.allocator, io, .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = rolling_options.wal_pages })) |opened| {
+                var store = opened;
+                store.deinit();
+                return error.OldWorldOpened;
+            } else |err| if (!torn) try testing.expectEqual(error.UnsupportedFormat, err);
+        }
+        const after = try filesOf(arena.allocator(), io);
+        try testing.expectEqual(before.count(), after.count());
+        for (before.keys(), before.values()) |name, bytes| try testing.expectEqualSlices(u8, bytes, after.get(name).?);
+    };
 }

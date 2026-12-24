@@ -15,7 +15,7 @@ const Endpoint = struct {
     };
 };
 
-test "an executable with another handoff version is refused" {
+test "an executable that reads worlds of another version is refused" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     reload.retainManifest(Endpoint);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -27,8 +27,8 @@ test "an executable with another handoff version is refused" {
     try std.Io.Dir.cwd().copyFile(path, temporary.dir, "incompatible", std.testing.io, .{});
     const file = try temporary.dir.openFile(std.testing.io, "incompatible", .{ .mode = .read_write });
     defer file.close(std.testing.io);
-    // The handoff version follows the eight bytes of the name.
-    const other_version: [4]u8 = .{ 2, 0, 0, 0 };
+    // The version follows the eight bytes of the name.
+    const other_version: [4]u8 = .{ 1, 0, 0, 0 };
     try file.writePositionalAll(std.testing.io, &other_version, image.protocols_offset - reload.manifest.len + 8);
     var relative: [256]u8 = undefined;
     const copy = try std.fmt.bufPrint(&relative, ".zig-cache/tmp/{s}/incompatible", .{temporary.sub_path});

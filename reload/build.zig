@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/reload.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "storage", .module = b.dependency("storage", .{ .target = target, .optimize = optimize }).module("storage") }},
     });
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/handoff_test.zig"),

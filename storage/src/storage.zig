@@ -13,6 +13,7 @@ pub const PageId = format.PageId;
 pub const SpaceId = format.SpaceId;
 pub const CommitId = format.CommitId;
 pub const page_size = format.page_size;
+pub const format_version = format.version;
 pub const batch_size = backend.maximum_batch;
 pub const Read = struct {
     pub const Cache = enum { retain, stream };
@@ -1183,7 +1184,9 @@ pub const Store = struct {
             format.validate(&block, 0, 0) catch {
                 valid_database = false;
             };
-            metadata = format.Metadata.decode(block[32..]) catch blk: {
+            metadata = format.Metadata.decode(block[32..]) catch |err| blk: {
+                // Whole, and of another version: nothing of it was written to yet, nor is.
+                if (valid_database and !disposable and err == error.UnsupportedFormat) return err;
                 valid_database = false;
                 break :blk .{ .identity = @splat(0) };
             };
