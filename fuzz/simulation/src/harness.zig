@@ -436,17 +436,17 @@ fn quietTerrain(terrain: *Terrain, quiet: usize) bool {
 /// A flood its next pass reads again is not waiting.
 fn floodWaitsOnWork(terrain: *Terrain) !void {
     const streaming = terrain.streaming;
-    if (!streaming.floodWaits()) return;
-    const stalled = streaming.flood_stalled.?;
-    const geometry = &streaming.geometry;
+    if (!streaming.floods.floodWaits()) return;
+    const stalled = streaming.floods.stalled.?;
+    const geometry = &streaming.floods.geometry;
     const batch = geometry.missing[0..geometry.missing_count];
     assert(batch.len > 0);
-    if ((try streaming.learnTopologies(batch, geometry.active.?)).any) {
+    if ((try streaming.floods.learnTopologies(batch, geometry.active.?)).any) {
         std.log.err("flood stalled with work: tile {d},{d}, batch of {d} from {d},{d}", .{ stalled.at.x, stalled.at.z, batch.len, batch[0].x, batch[0].z });
         return error.FloodStalledWithWork;
     }
     // Held only by light handed for it, which the next gap makes frames of.
-    const held = streaming.producing orelse streaming.flood_waiting orelse return;
+    const held = streaming.floods.producing orelse streaming.floods.named orelse return;
     if (!streaming.deps.lighting.handedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
         std.log.err("flood tile {d},{d} waits on nothing queued", .{ held.at.x, held.at.z });
         return error.FloodTileUnresolved;
@@ -507,7 +507,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             return false;
         }
         if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
-        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.asked_count });
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.asked_count });
         return false;
     }
     // A tile at a time, the columns of each read from one solve: the first column of a tile met

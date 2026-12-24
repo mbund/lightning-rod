@@ -24,8 +24,6 @@ pub const Terrain = struct {
     }
 
     pub fn poll(self: *Terrain) !void {
-        self.streaming.pass_began = std.Io.Clock.now(.awake, self.io);
-        defer self.streaming.pass_began = null;
         var progressed = false;
         for (std.enums.values(Step)) |which| {
             if (which == .count and progressed) continue;
@@ -35,6 +33,10 @@ pub const Terrain = struct {
 
     /// One step. Whether it did anything, as what makes the terrain thread run another pass.
     pub fn step(self: *Terrain, which: Step) !bool {
+        const began = std.Io.Clock.now(.awake, self.io);
+        defer if (which != .send) {
+            self.streaming.spent += began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds;
+        };
         return switch (which) {
             .generate => !self.chunks.generation.parallel.load(.acquire) and try self.chunks.generation.processBatch(self.io) != 0,
             .chunks => try self.chunks.pass(),

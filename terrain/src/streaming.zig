@@ -12,6 +12,8 @@ const Light = @import("lighting").patch.Light;
 const warm_tile = section_views.tile;
 const wire_1_21_5 = @import("wire_1_21_5");
 const lightning_rod = @import("lightning_rod");
+const Floods = floods.Floods;
+const floods = @import("floods.zig");
 const chunks = @import("chunks");
 const chunk_encoding = @import("chunk_encoding.zig");
 const delivery_cache = @import("delivery_cache.zig");
@@ -73,68 +75,8 @@ pub const Streaming = struct {
     /// A light update before its light: its packet id and the column's x and z, each a varint.
     const light_update_header = 15;
 
-    const GeometryChange = struct {
-        section: chunks.Section,
-        bounds: geometry_bounds.Box,
-        /// Whether an edit changed what a cell occludes, or whether it is air or stone, the only
-        /// things the visibility geometry holds. Other edits, as of a plant growing a stage,
-        /// still reach the players who hold the section, but nothing is learned again.
-        occlusion: bool,
-
-        const Extent = struct { bounds: geometry_bounds.Box, occlusion: bool };
-        /// Sections whose blocks changed, by section: world, then x, z and y. Hashed, since an edit
-        /// burst merges by section (measured 9 times faster than a sorted set).
-        const Set = lightning_rod.system.HashIndex(chunks.section_tables.Pages, u128, Extent);
-        const flip = 0x8000_0000;
-
-        fn key(section: chunks.Section) u128 {
-            return @as(u128, section.world) << 96 | @as(u128, @as(u32, @bitCast(section.x)) ^ flip) << 64 |
-                @as(u128, @as(u32, @bitCast(section.z)) ^ flip) << 32 | (@as(u32, @bitCast(section.y)) ^ flip);
-        }
-
-        fn of(entry_key: u128, extent: Extent) GeometryChange {
-            const section: chunks.Section = .{
-                .world = @truncate(entry_key >> 96),
-                .x = @bitCast(@as(u32, @truncate(entry_key >> 64)) ^ flip),
-                .z = @bitCast(@as(u32, @truncate(entry_key >> 32)) ^ flip),
-                .y = @bitCast(@as(u32, @truncate(entry_key)) ^ flip),
-            };
-            return .{ .section = section, .bounds = extent.bounds, .occlusion = extent.occlusion };
-        }
-
-        /// Every change of a set, in no order: what is done with them does not depend on it.
-        const Walk = struct {
-            each: Set.Iterator,
-
-            fn init(set: *Set) Walk {
-                return .{ .each = set.iterator() };
-            }
-
-            fn next(self: *Walk) ?GeometryChange {
-                const entry = self.each.next() orelse return null;
-                return of(entry.key, entry.value.*);
-            }
-        };
-
-        fn boundsFor(section: chunks.Section, edits: []const chunks.BlockEdit) ?geometry_bounds.Box {
-            assert(edits.len > 0 and edits.len <= 4096);
-            var bounds: geometry_bounds.Box = .{ .minimum = @splat(15), .maximum = @splat(0) };
-            for (edits) |edit| {
-                const point = [3]i32{ edit.index % 16, edit.index / 256, edit.index / 16 % 16 };
-                for (0..3) |axis| {
-                    bounds.minimum[axis] = @min(bounds.minimum[axis], point[axis]);
-                    bounds.maximum[axis] = @max(bounds.maximum[axis], point[axis] + 1);
-                }
-            }
-            for ([_]i32{ section.x, section.y, section.z }, 0..) |coordinate, axis| {
-                const origin = std.math.mul(i32, coordinate, 16) catch return null;
-                bounds.minimum[axis] = std.math.add(i32, bounds.minimum[axis], origin) catch return null;
-                bounds.maximum[axis] = std.math.add(i32, bounds.maximum[axis], origin) catch return null;
-            }
-            bounds.validate();
-            return bounds;
-        }
-    };
+    const GeometryChange = floods.Change;
+    const Producing = floods.Producing;
 
     pub const Position = chunk_horizon.Position;
     pub const Horizon = chunk_horizon;
@@ -731,19 +673,6 @@ pub const Streaming = struct {
         }
     };
 
-    const Source = struct {
-        biome: ?u16 = null,
-        origin: ?*const section_visibility_world.Source = null,
-        known: bool = false,
-        pace: section_visibility_world.Pace = .{},
-        /// When the player began waiting for a view, by the count of those who had.
-        since: u64 = 0,
-        /// Generation's completions as the sections around the head were last found not ready.
-        unready: ?u64 = null,
-        /// What the flood waited on as it made way for another's.
-        stalled: ?struct { kept: u64, generated: u64 } = null,
-    };
-
     const DisclosureMasks = struct { visibility: u32, disclosure: u32 };
     const DisclosureState = struct {
         column: section_visibility_world.Column,
@@ -879,13 +808,7 @@ pub const Streaming = struct {
         }
     };
 
-    geometry: section_visibility_world.World,
-    classifications: []chunks.encoding.Classification,
-    column_summaries: []chunks.classification.ColumnSummary,
-    column_prefixes: [chunks.classification.column_batch_max][chunks.Light.prefix_bytes + 32 + section_visibility_world.prepared_codec.column.?.maximum + 4 + 9 * 8]u8 = undefined,
-    turned_down: TurnedDown = .{},
-    classification_requests: []chunks.Chunks.ClassificationRequest,
-    prepared_classifications: []chunks.classification.Prepared,
+    floods: Floods,
     geometry_revision: u64 = 0,
     occluded: []u32,
     // Changes since the last bulk or reveal snapshot received by the client.
@@ -923,27 +846,10 @@ pub const Streaming = struct {
     refresh_bits: []u64,
     pending_scratch: []u64,
     acquired_chunks: metrics.Counter,
-    section_visits: metrics.Counter,
-    sweeps_started: metrics.Counter = .{},
-    sweeps_completed: metrics.Counter = .{},
-    sweeps_shared: metrics.Counter = .{},
-    sweeps_restored: metrics.Counter = .{},
-    section_builds: metrics.Counter,
     packet_summaries: metrics.Counter,
     concealed_sections: metrics.Counter,
     encoded_bytes: metrics.Counter,
     encoded_packets: metrics.Counter = .{},
-    topology: struct {
-        restored: metrics.Counter = .{},
-        acquired: metrics.Counter = .{},
-        lookups: metrics.Counter = .{},
-        cached_columns: metrics.Counter = .{},
-        column_lookups: metrics.Counter = .{},
-        rebuilt: metrics.Counter = .{},
-        reused: metrics.Counter = .{},
-        evicted: metrics.Counter = .{},
-        working_evicted: metrics.Counter = .{},
-    } = .{},
     /// How block edits turned into light updates.
     light_edit_counts: struct {
         patched: metrics.Counter = .{},
@@ -983,13 +889,10 @@ pub const Streaming = struct {
         planning: metrics.Timer = .{},
         recipients: metrics.Timer = .{},
         geometry: metrics.Timer = .{},
-        visibility: metrics.Timer = .{},
         encoding: metrics.Timer = .{},
         publication: metrics.Timer = .{},
         completion: metrics.Timer = .{},
         visibility_publication: metrics.Timer = .{},
-        sources: metrics.Timer = .{},
-        metadata: metrics.Timer = .{},
         light_updates: metrics.Timer = .{},
     } = .{},
     deps: Dependencies,
@@ -1015,21 +918,15 @@ pub const Streaming = struct {
     awaited_count: usize = 0,
     awaited_pass: u64 = 0,
     passes: u64 = 0,
-    /// When the terrain thread began the pass under way. Null where each step is run alone.
-    pass_began: ?std.Io.Timestamp = null,
+    /// How long the other steps took since the last send, in nanoseconds: its floods may take as long.
+    spent: i96 = 0,
     setup_players: lightning_rod.system.IndexSet,
     publication_players: lightning_rod.system.IndexSet,
-    /// Players waiting for a view, and of them those to look over: all but whose start waits for its flood.
-    source_players: lightning_rod.system.IndexSet,
-    due_players: lightning_rod.system.IndexSet,
-    /// Players that began waiting for a view so far, which orders them.
-    views_awaited: u64 = 0,
     observers_index: SpatialIndex,
     generation_updates: []chunks.Generation.Update,
     epoch: u64 = 0,
     pending: bool = true,
     config: Configuration,
-    classification: *const chunks.classification.Index,
     streams: []Stream,
     senders: []Sender,
     /// Each player's columns in the pass being published, and the packets around them.
@@ -1053,9 +950,8 @@ pub const Streaming = struct {
     sent: []u64,
     grid: chunk_horizon.Index,
     visibility: Visibility,
-    sources: []Source,
-    /// Where each waiting player's flood begins, until it does.
-    starts: []section_visibility_world.Source,
+    /// The biome each player was last shown for sections kept from them.
+    biomes: []?u16,
     dirty_words: std.DynamicBitSetUnmanaged,
     next_player: usize = 0,
     next_occupied_player: usize = 0,
@@ -1063,14 +959,6 @@ pub const Streaming = struct {
     misses: Misses = .{},
     /// Tiles reads have missed so far, so a pass knows its send missed one.
     misses_counted: u64 = 0,
-    /// The tile being prepared, kept in hand until it is.
-    producing: ?Producing = null,
-    /// The tile the visibility flood waits on: it is prepared before any player's next.
-    flood_waiting: ?Producing = null,
-    /// The flood that last learned nothing from what is stored of the columns it asked for, and the
-    /// tile it named: it reads them again once their blocks change, which makes it outdated, a frame
-    /// is kept anywhere, a section finishes generating, or the tile leaves the producer.
-    flood_stalled: ?Stall = null,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
     delivery_catalog: delivery_cache.Catalog,
@@ -1103,10 +991,8 @@ pub const Streaming = struct {
 
         const metadata = try prepareMetadata(allocator, deps.chunks);
         if (config.occlusion) deps.lighting.includeClassification(metadata);
-        const properties = metadata.properties;
         const group_side: usize = deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side;
         const group_window = try deps.chunks.createGroupWindow(allocator, (section_views.maximum_sections + 2 * (group_side - 1)) / group_side);
-        const prepared_classifications = try allocatePrepared(allocator);
         const self = try allocator.create(Streaming);
         const streams = try allocator.alloc(Stream, deps.players.records.len);
         const senders = try allocator.alloc(Sender, deps.players.records.len);
@@ -1121,7 +1007,6 @@ pub const Streaming = struct {
         for (streams) |*stream| stream.* = .{};
 
         const side: usize = @intCast((deps.players.config.render_distance + @as(i32, config.prefetch)) * 2 + 1);
-        const visibility_side = side + 2 * section_visibility_world.Source.horizon_padding;
         // Per-column state covers every column the client may still hold, not only those delivered.
         const grid = chunk_horizon.Index.init(@intCast(side));
         assert(grid.width >= side);
@@ -1173,18 +1058,7 @@ pub const Streaming = struct {
         for (deps.players.records, published.views) |player, *view| view.* = View.capture(player);
         for (deps.players.activeSlots()) |index| published.changed_views.insert(index);
         self.* = .{
-            .classification = metadata,
-            .column_summaries = try allocator.alloc(chunks.classification.ColumnSummary, chunks.classification.column_batch_max),
-            .classifications = try allocator.alloc(chunks.encoding.Classification, section_visibility_world.World.batch_max),
-            .classification_requests = try allocator.alloc(chunks.Chunks.ClassificationRequest, section_visibility_world.World.batch_max),
-            .prepared_classifications = prepared_classifications,
-            .geometry = try section_visibility_world.World.init(allocator, .{
-                .properties = properties,
-                .columns = if (config.occlusion) (visibility_side + 2) * (visibility_side + 2) else 1,
-                .summary_columns = if (config.occlusion) try std.math.mul(usize, streams.len, (visibility_side + 2) * (visibility_side + 2)) else 0,
-                .views = streams.len,
-                .radius = if (config.occlusion) @intCast((visibility_side - 1) / 2) else 0,
-            }),
+            .floods = try .init(allocator, .{ .metrics = deps.metrics, .chunks = deps.chunks, .worlds = deps.worlds, .lighting = deps.lighting, .client = chunk_client, .classification = metadata }, streams.len, config.occlusion, side),
             .occluded = occluded,
             .stale = stale,
             .disclosed = disclosed,
@@ -1209,24 +1083,7 @@ pub const Streaming = struct {
             .published = published,
             .tracked_views = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .views = try allocator.dupe(View, published.views),
-            .section_visits = try deps.metrics.counter(.{ .name = "streaming.visibility.visits", .description = "Sections traversed through neighboring openings" }),
-            .sweeps_started = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.started", .description = "Visibility snapshots started" }),
-            .sweeps_completed = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.completed", .description = "Visibility snapshots completed" }),
-            .sweeps_shared = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.shared", .description = "Completed visibility snapshots copied between equivalent observers" }),
-            .sweeps_restored = try deps.metrics.counter(.{ .name = "streaming.visibility.sweeps.restored", .description = "Views kept without a sweep when edits left their source flooding as before" }),
-            .section_builds = try deps.metrics.counter(.{ .name = "streaming.visibility.section_builds", .description = "Section face connectivity rebuilt" }),
             .packet_summaries = try deps.metrics.counter(.{ .name = "streaming.encoding.summaries", .description = "Section packet summaries prepared" }),
-            .topology = .{
-                .restored = try deps.metrics.counter(.{ .name = "streaming.occlusion.metadata_restored", .description = "Section topology restored from prepared world data" }),
-                .acquired = try deps.metrics.counter(.{ .name = "streaming.occlusion.column_acquisitions", .description = "Topology column acquisitions during batched geometry preparation" }),
-                .lookups = try deps.metrics.counter(.{ .name = "streaming.occlusion.section_resolutions", .description = "Topology sections resolved in traversal batches" }),
-                .cached_columns = try deps.metrics.counter(.{ .name = "streaming.occlusion.cached_columns", .description = "Topology columns resolved through retained slot references" }),
-                .column_lookups = try deps.metrics.counter(.{ .name = "streaming.occlusion.column_lookups", .description = "Topology columns requiring a shared cache lookup" }),
-                .rebuilt = try deps.metrics.counter(.{ .name = "streaming.visibility.metadata_rebuilt", .description = "Initialized section topology changed" }),
-                .reused = try deps.metrics.counter(.{ .name = "streaming.visibility.metadata_reused", .description = "Edits retained identical section topology" }),
-                .evicted = try deps.metrics.counter(.{ .name = "streaming.visibility.cache_evictions", .description = "Metadata columns evicted" }),
-                .working_evicted = try deps.metrics.counter(.{ .name = "streaming.visibility.working_evictions", .description = "Metadata evicted inside the active query horizon" }),
-            },
             .concealed_sections = try deps.metrics.counter(.{ .name = "streaming.concealed_sections", .description = "Sections encoded as uniform placeholders" }),
             .acquired_chunks = try deps.metrics.counter(.{ .name = "streaming.acquired_chunks", .description = "Chunks acquired for streaming" }),
             .encoded_bytes = try deps.metrics.counter(.{ .name = "streaming.encoded_bytes", .description = "Encoded chunk packet bytes", .unit = .bytes }),
@@ -1265,13 +1122,10 @@ pub const Streaming = struct {
                 .planning = try deps.metrics.timer(.{ .name = "streaming.planning.cpu", .description = "Plan chunk delivery and unloads", .clock = .thread_cpu, .detailed = true }),
                 .recipients = try deps.metrics.timer(.{ .name = "streaming.recipients.cpu", .description = "Group recipients for chunk delivery", .clock = .thread_cpu, .detailed = true }),
                 .geometry = try deps.metrics.timer(.{ .name = "streaming.geometry.cpu", .description = "Learn occlusion geometry from chunk snapshots", .clock = .thread_cpu, .detailed = true }),
-                .visibility = try deps.metrics.timer(.{ .name = "streaming.visibility.cpu", .description = "Compute section disclosure masks", .clock = .thread_cpu, .detailed = true }),
                 .encoding = try deps.metrics.timer(.{ .name = "streaming.encoding.cpu", .description = "Encode chunk packets", .clock = .thread_cpu, .detailed = true }),
                 .publication = try deps.metrics.timer(.{ .name = "streaming.publication.cpu", .description = "Publish chunk packet batches", .clock = .thread_cpu, .detailed = true }),
                 .completion = try deps.metrics.timer(.{ .name = "streaming.completion.cpu", .description = "Record delivery and advance streaming cursors", .clock = .thread_cpu, .detailed = true }),
                 .visibility_publication = try deps.metrics.timer(.{ .name = "streaming.visibility_publication.cpu", .description = "Publish visibility to the simulation", .clock = .thread_cpu, .detailed = true }),
-                .sources = try deps.metrics.timer(.{ .name = "streaming.sources.cpu", .description = "Prepare source sections and shared visibility queries", .clock = .thread_cpu, .detailed = true }),
-                .metadata = try deps.metrics.timer(.{ .name = "streaming.metadata.cpu", .description = "Install baked classification results into visibility caches", .clock = .thread_cpu, .detailed = true }),
                 .light_updates = try deps.metrics.timer(.{ .name = "streaming.light_updates.cpu", .description = "Deliver incremental light changes", .clock = .thread_cpu, .detailed = true }),
             },
             .encoding = try chunk_encoding.Workspace.init(allocator, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks),
@@ -1290,8 +1144,6 @@ pub const Streaming = struct {
             .awaited_frames = try allocator.alloc(memory_light.Key, deps.lighting.framesAwaitedCapacity()),
             .setup_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .publication_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .source_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
-            .due_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .observers_index = try SpatialIndex.init(allocator, streams.len),
             .generation_updates = try allocator.alloc(chunks.Generation.Update, streams.len),
             .config = config,
@@ -1303,8 +1155,7 @@ pub const Streaming = struct {
             .batch_framing = batch_framing,
             .batch_accepted = batch_accepted,
             .order = try chunk_horizon.Order.init(allocator, @intCast((side - 1) / 2), deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side),
-            .sources = try allocator.alloc(Source, streams.len),
-            .starts = try allocator.alloc(section_visibility_world.Source, streams.len),
+            .biomes = try allocator.alloc(?u16, streams.len),
             .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
             .tile_observers = try allocator.alloc(usize, streams.len),
             .group_window = group_window,
@@ -1326,7 +1177,7 @@ pub const Streaming = struct {
         };
         for (deps.players.activeSlots()) |index| self.updateAudience(index);
         @memset(self.visibility.streams, .{});
-        @memset(self.sources, .{});
+        @memset(self.biomes, null);
         @memset(self.visibility.sent, 0);
         // What each block entity type sends is fixed from here: the reads are sized by it.
         deps.blocks.seal();
@@ -1356,15 +1207,6 @@ pub const Streaming = struct {
         };
         if (registered.properties.ptr != properties.ptr) allocator.free(properties);
         return registered;
-    }
-
-    fn allocatePrepared(allocator: std.mem.Allocator) ![]chunks.classification.Prepared {
-        // Each is encoded into before it is read.
-        const buffers = try lightning_rod.system.Reserved([section_visibility_world.prepared_codec.maximum]u8).places(allocator, section_visibility_world.World.batch_max);
-        errdefer lightning_rod.system.Reserved([section_visibility_world.prepared_codec.maximum]u8).release(allocator, buffers);
-        const prepared = try allocator.alloc(chunks.classification.Prepared, buffers.len);
-        for (buffers, prepared) |*bytes, *value| value.* = .{ .bytes = bytes };
-        return prepared;
     }
 
     pub fn close(self: *Streaming, _: *lightning_rod.Closing) void {
@@ -1529,41 +1371,13 @@ pub const Streaming = struct {
 
     /// Sends what the producer made ready. Answers whether it did anything.
     pub fn send(self: *Streaming, io: std.Io) !bool {
+        const began = std.Io.Clock.now(.awake, io);
         const cpu = self.cpu.poll.start();
         defer cpu.end();
-        const builds = self.geometry.builds;
         const summaries = self.encoding.summary_builds;
-        const rebuilds = self.geometry.rebuilds;
-        const acquisitions = self.geometry.acquisitions;
-        const restored = self.geometry.restored;
-        const section_resolutions = self.geometry.section_resolutions;
-        const topology_reuses = self.geometry.topology_reuses;
-        const topology_lookups = self.geometry.topology_lookups;
-        const reused = self.geometry.unchanged;
-        const evictions = self.geometry.evictions;
-        const working_evictions = self.geometry.working_evictions;
-        const visits = self.geometry.visits;
-        const started = self.geometry.started;
-        const completed = self.geometry.completed;
-        const shared = self.geometry.shared;
-        const restored_sources = self.geometry.restored_sources;
         defer {
-            self.section_builds.add(self.geometry.builds - builds);
+            self.floods.report();
             self.packet_summaries.add(self.encoding.summary_builds - summaries);
-            self.topology.rebuilt.add(self.geometry.rebuilds - rebuilds);
-            self.topology.acquired.add(self.geometry.acquisitions - acquisitions);
-            self.topology.restored.add(self.geometry.restored - restored);
-            self.topology.lookups.add(self.geometry.section_resolutions - section_resolutions);
-            self.topology.cached_columns.add(self.geometry.topology_reuses - topology_reuses);
-            self.topology.column_lookups.add(self.geometry.topology_lookups - topology_lookups);
-            self.topology.reused.add(self.geometry.unchanged - reused);
-            self.topology.evicted.add(self.geometry.evictions - evictions);
-            self.topology.working_evicted.add(self.geometry.working_evictions - working_evictions);
-            self.section_visits.add(self.geometry.visits - visits);
-            self.sweeps_started.add(self.geometry.started - started);
-            self.sweeps_completed.add(self.geometry.completed - completed);
-            self.sweeps_shared.add(self.geometry.shared - shared);
-            self.sweeps_restored.add(self.geometry.restored_sources - restored_sources);
         }
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
@@ -1572,7 +1386,10 @@ pub const Streaming = struct {
         const mail = self.light_mail;
         const epoch = self.epoch;
         const sent = try self.sendBatch(io, turn.operations);
-        const flooded = try self.floods(turn.operations);
+        const flooded = try self.floods.run(io, turn.operations, self.spent + began.durationTo(std.Io.Clock.now(.awake, io)).nanoseconds);
+        self.spent = 0;
+        self.takeAnswers();
+        self.pending = self.pending or flooded or self.floods.waiting.count != 0;
         // Mail taken is light owed that the light step sends, as is light owed that a send under
         // the tick before voided, which the epoch taken now lets it send again.
         const progressed = sent or flooded or self.misses_counted != misses or self.light_mail != mail or (self.epoch != epoch and !self.lightSettled());
@@ -1604,19 +1421,19 @@ pub const Streaming = struct {
             } else return made,
         };
         if (made) return true;
-        if (self.producing == null) {
+        if (self.floods.producing == null) {
             if (try self.deps.lighting.waitingTile()) |column| {
-                self.producing = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied } };
-            } else if (self.flood_waiting != null and !try self.deps.lighting.windowGenerating(self.flood_waiting.?.world, self.flood_waiting.?.at.x * warm_tile, self.flood_waiting.?.at.z * warm_tile)) {
-                self.producing = self.flood_waiting;
-                self.flood_waiting = null;
+                self.floods.producing = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied } };
+            } else if (self.floods.named != null and !try self.deps.lighting.windowGenerating(self.floods.named.?.world, self.floods.named.?.at.x * warm_tile, self.floods.named.?.at.z * warm_tile)) {
+                self.floods.producing = self.floods.named;
+                self.floods.named = null;
             } else if (self.misses.count != 0) {
-                self.producing = self.misses.entries[0];
+                self.floods.producing = self.misses.entries[0];
                 self.misses.count -= 1;
                 std.mem.copyForwards(Producing, self.misses.entries[0..self.misses.count], self.misses.entries[1 .. self.misses.count + 1]);
             } else return false;
         }
-        const held = self.producing.?;
+        const held = self.floods.producing.?;
         const world = self.deps.worlds.get(held.world) orelse {
             self.letGoProducing();
             return true;
@@ -1641,7 +1458,7 @@ pub const Streaming = struct {
             // A stalled flood waits while its tile is held, so its tile is tried again once it is,
             // and what others missed is made meanwhile.
             .generating => {
-                if (held.flood and self.flood_waiting == null) self.flood_waiting = held;
+                if (held.flood and self.floods.named == null) self.floods.named = held;
                 self.letGoProducing();
                 return true;
             },
@@ -1665,60 +1482,6 @@ pub const Streaming = struct {
                 .pending, .generating => unreachable,
             },
         }
-    }
-
-    /// A tile someone read a column of and found no frame kept for its blocks as they are.
-    const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority, flood: bool = false };
-
-    /// A read of the flood that learned nothing: the flood by the count of those started, the tile
-    /// it named and the column it waits on, and the tiles kept and generation's completions before
-    /// it read.
-    const Stall = struct { started: u64, world: u32, at: Position, column: Position, kept: u64, generated: u64 };
-
-    /// The columns whose light prefix the flood's last read turned down: the flood by the count of
-    /// those started, and the tiles kept before it read. A prefix is turned down for want of a frame
-    /// kept for its blocks as they are, which only a frame kept ends, and every frame kept counts in
-    /// `tiles_kept`. So a read of the same flood with none kept since reads the others alone, and a
-    /// flood each generated section wakes does not read its whole batch's prefixes again each time.
-    const TurnedDown = struct {
-        started: u64 = 0,
-        kept: u64 = 0,
-        count: usize = 0,
-        columns: [chunks.classification.column_batch_max]chunks.classification.Column = undefined,
-
-        fn add(self: *TurnedDown, column: chunks.classification.Column) void {
-            assert(self.count < self.columns.len);
-            self.columns[self.count] = column;
-            self.count += 1;
-        }
-
-        /// Looked for first where the same batch read again has it.
-        fn contains(self: *const TurnedDown, column: chunks.classification.Column, index: usize) bool {
-            if (index < self.count and std.meta.eql(self.columns[index], column)) return true;
-            for (self.columns[0..self.count]) |turned| if (std.meta.eql(turned, column)) return true;
-            return false;
-        }
-    };
-
-    /// Whether the stalled flood still waits, skipping its reads. It reads again once its blocks
-    /// change, which outdates it, a frame is kept anywhere, a section it found not ready finishes
-    /// generating, or the producer lets its tile go, or memory its column: every way a column of
-    /// its batch becomes readable. A section of its batch can finish generating long before the
-    /// tile it named is kept, as that tile waits for its whole window and a solve, and forever
-    /// while edits keep it dirty.
-    pub fn floodWaits(self: *Streaming) bool {
-        const stalled = self.flood_stalled orelse return false;
-        return self.geometry.active != null and self.geometry.started == stalled.started and !self.geometry.outdated and
-            self.deps.lighting.tiles_kept.load(.acquire) == stalled.kept and self.chunk_client.chunks.generation.version() == stalled.generated and
-            (self.holdsTile(stalled.world, stalled.at) or self.deps.lighting.frameAwaited(stalled.world, stalled.column.x, stalled.column.z));
-    }
-
-    /// Whether the producer still holds a tile: waiting for the flood, in hand, or its frames to
-    /// come from light handed for it. One it lets go it kept, found current or lost with its world.
-    pub fn holdsTile(self: *Streaming, world: u32, at: Position) bool {
-        if (self.flood_waiting) |waiting| if (waiting.world == world and std.meta.eql(waiting.at, at)) return true;
-        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return true;
-        return self.deps.lighting.handedIn(world, at.x * warm_tile, at.z * warm_tile);
     }
 
     /// The tiles of the columns a pass found no current frame for, made one a pass in the order they
@@ -1747,7 +1510,7 @@ pub const Streaming = struct {
     fn missed(self: *Streaming, player: usize, world: u32, column: Position) Answer {
         if (self.deps.lighting.frameComing(world, column.x, column.z)) return .memory;
         const at: Position = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) };
-        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return .producer;
+        if (self.floods.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return .producer;
         for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, at)) return .producer;
         if (self.misses.count == self.misses.entries.len) return .none;
         self.misses.entries[self.misses.count] = .{ .world = world, .at = at, .priority = .{ .player = player } };
@@ -1786,8 +1549,8 @@ pub const Streaming = struct {
 
     /// The producer is done with its tile, whatever became of it.
     fn letGoProducing(self: *Streaming) void {
-        const held = self.producing.?;
-        self.producing = null;
+        const held = self.floods.producing.?;
+        self.floods.producing = null;
         self.framesAnswered(held.world, held.at.x * warm_tile, held.at.z * warm_tile, warm_tile);
     }
 
@@ -1816,13 +1579,6 @@ pub const Streaming = struct {
                 self.published.geometry_reading = .done;
                 self.published.mutex.unlock(self.native_io);
             };
-            const changes: ?*GeometryChange.Set = if (geometry_overflow) null else reading;
-            // Only changes in what sections occlude are learned again.
-            var occluding = false;
-            if (changes) |set| {
-                var walk: GeometryChange.Walk = .init(set);
-                while (walk.next()) |change| occluding = occluding or change.occlusion;
-            }
             self.pending = self.pending or self.published.updated;
             self.published.updated = false;
             const ticks = self.published.ticks - self.ticks_seen;
@@ -1856,14 +1612,12 @@ pub const Streaming = struct {
                 self.senders[index].pace(self.views[index], ticks, self.config.column_rate);
                 self.senders[index].planned = 0;
             }
-            if (geometry_overflow) self.geometry.invalidate();
-            var each: ?GeometryChange.Walk = if (changes) |set| .init(set) else null;
+            const taken: ?*GeometryChange.Set = if (geometry_overflow) null else reading;
+            if (geometry_overflow) try self.floods.blocksChanged(null);
+            var each: ?GeometryChange.Walk = if (taken) |set| .init(set) else null;
             while (if (each) |*walk| walk.next() else null) |change| {
                 const section = change.section;
                 const dimension = self.deps.worlds.get(section.world).?.dimension;
-                // With occlusion the section is learned again below, and only a change in what
-                // it occludes costs anyone a new sweep.
-                if (change.occlusion) self.geometry.changed(section.world, dimension.minimumSection(), change.bounds, self.config.occlusion);
                 const offset = section.y - dimension.minimumSection();
                 if (offset < 0 or offset >= dimension.sectionCount()) continue;
                 var nearby = self.observers_index.query(.{ .world = section.world, .x = section.x, .z = section.z }, self.deliveryRadius() + 1);
@@ -1894,60 +1648,8 @@ pub const Streaming = struct {
                     if (self.streams[index].setup == .streaming) self.refreshReady(index);
                 }
             }
-            if (self.config.occlusion and occluding) {
-                var window = chunks.ReadWindow(section_visibility_world.World.batch_max).init(self.chunk_client);
-                defer window.deinit();
-                var views: [192]chunks.View = undefined;
-                var walk: GeometryChange.Walk = .init(changes.?);
-                var walked = false;
-                while (!walked) {
-                    const count = @min(views.len, self.chunk_client.budget());
-                    var sections: [192]chunks.Section = undefined;
-                    // A column the geometry holds no tile for is learned when a view needs it,
-                    // from the blocks as they are then, so learning it now would be wasted.
-                    var held: usize = 0;
-                    while (held < count) {
-                        const change = walk.next() orelse {
-                            walked = true;
-                            break;
-                        };
-                        if (!change.occlusion) continue;
-                        const minimum = self.deps.worlds.get(change.section.world).?.dimension.minimumSection();
-                        if (!self.geometry.holds(.{ .world = change.section.world, .x = change.section.x, .z = change.section.z, .minimum = minimum })) continue;
-                        sections[held] = change.section;
-                        held += 1;
-                    }
-                    if (held == 0) continue;
-                    try window.readMany(sections[0..held], views[0..held]);
-                    for (sections[0..held], views[0..held]) |section, view| {
-                        const dimension = self.deps.worlds.get(section.world).?.dimension;
-                        const offset = section.y - dimension.minimumSection();
-                        if (offset < 0 or offset >= dimension.sectionCount()) continue;
-                        self.geometry.learnSection(.{ .world = section.world, .x = section.x, .z = section.z, .minimum = dimension.minimumSection() }, dimension.sectionCount(), @intCast(offset), .fromChunk(view));
-                    }
-                }
-            }
-            // What could not be compared on relearn invalidates the views that may see it.
-            self.geometry.settleChanges();
-            if (occluding or geometry_overflow) {
-                for (self.background_players.values()) |index| {
-                    const view = self.views[index];
-                    const source = &self.sources[index];
-                    var source_changed = geometry_overflow;
-                    if (source.origin) |origin| if (changes) |set| {
-                        const bounds = origin.bounds();
-                        var walk: GeometryChange.Walk = .init(set);
-                        while (walk.next()) |change| {
-                            if (!change.occlusion or change.section.world != view.world) continue;
-                            var touches = true;
-                            for (0..3) |axis| touches = touches and change.bounds.minimum[axis] < bounds.maximum[axis] and change.bounds.maximum[axis] > bounds.minimum[axis];
-                            source_changed = source_changed or touches;
-                        }
-                    };
-                    if (source_changed) self.refresh(index, true);
-                    if (self.needsSource(index)) self.awaitView(index);
-                }
-            }
+            // Last: who sees a changed section is told by the view they had as it changed.
+            if (taken) |set| try self.floods.blocksChanged(set);
             const updates = self.generation_updates;
             var update_count: usize = 0;
             for (changed.values()) |index| {
@@ -2017,7 +1719,7 @@ pub const Streaming = struct {
                 }
                 setup_cursor += 1;
                 self.publication_players.insert(index);
-                if (self.needsSource(index)) {
+                if (self.floods.waitsFor(index)) {
                     self.pending = true;
                 }
 
@@ -2027,6 +1729,8 @@ pub const Streaming = struct {
                 if (stream.generation != handle.generation or stream.life != player.life) {
                     const dimension = self.deps.worlds.get(player.world).?.dimension;
                     stream.* = .{ .generation = handle.generation, .life = player.life, .center = center, .target = center, .view_distance = view_distance, .target_view_distance = view_distance, .minimum_section = dimension.minimumSection(), .section_count = dimension.sectionCount(), .debug_history = player.frontier_debug };
+                    self.floods.eyes[index].radius = self.coverage(index);
+                    self.floods.unseen(index);
                     const columns = self.grid.columns;
                     @memset(self.occluded[index * columns ..][0..columns], std.math.maxInt(u32));
                     @memset(self.stale[index * columns ..][0..columns], 0);
@@ -2045,7 +1749,7 @@ pub const Streaming = struct {
                 // A player who moves, or asks to see more or less, is reframed the same way.
                 const reframed = !std.meta.eql(center, stream.center) or view_distance != self.viewDistance(stream.view_distance);
                 self.pending = self.pending or stream.setup != .streaming or stream.cursor < side * side or
-                    self.needsSource(index) or reframed or (!stream.announced and player.placed);
+                    self.floods.waitsFor(index) or reframed or (!stream.announced and player.placed);
                 if (!service.canSend(handle, 1) and (stream.setup != .streaming or reframed)) continue;
 
                 if (stream.setup == .streaming and reframed) {
@@ -2118,8 +1822,9 @@ pub const Streaming = struct {
                 self.setup_players.remove(index);
                 setup_cursor -= 1;
             }
-            if (self.config.occlusion) progressed = try self.takeViews(batch_limit) or progressed;
-            self.pending = self.pending or self.setup_players.count != 0 or self.source_players.count != 0;
+            progressed = try self.floods.takeViews(batch_limit) or progressed;
+            self.takeAnswers();
+            self.pending = self.pending or self.setup_players.count != 0 or self.floods.waiting.count != 0;
             var selected: ?Pending = null;
             var occupied_remaining = self.occupied_players.count;
             while (occupied_remaining != 0 and self.occupied_players.count != 0) : (occupied_remaining -= 1) {
@@ -2291,8 +1996,7 @@ pub const Streaming = struct {
             const handle = self.views[owner].handle.?;
             const dimension = self.deps.worlds.get(item.world).?.dimension;
             const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-            const query = if (self.hasSent(owner, item.at)) self.columnView(owner, item.at) else null;
-            if (query != null) {
+            if (self.hasSent(owner, item.at) and self.floods.decided(owner, item.at)) {
                 const masks = self.disclosureMasks(owner, column, dimension.sectionCount());
                 if (service.backgroundEpoch() != self.epoch) return progressed;
                 item.visibility = masks.visibility;
@@ -2405,12 +2109,7 @@ pub const Streaming = struct {
                 const cpu = self.cpu.geometry.start();
                 defer cpu.end();
                 if (self.config.occlusion) {
-                    var learned = false;
-                    if (frame.metadata) |metadata| {
-                        assert(std.mem.eql(u8, &metadata.identity, &self.classification.identity));
-                        learned = try self.geometry.learnPreparedColumn(column, dimension.sectionCount(), metadata.bytes);
-                    }
-                    if (!learned) self.geometry.learnConstants(column, self.deps.lighting.deliveryMetadata());
+                    try self.floods.learn(column, frame.metadata, self.deps.lighting.deliveryMetadata());
                 }
             }
             assert(recipients != 0 and targets[0].index == item.owner);
@@ -2463,7 +2162,7 @@ pub const Streaming = struct {
                     continue;
                 }
             }
-            const stone = self.geometry.stoneMask(column, dimension.sectionCount());
+            const stone = self.floods.geometry.stoneMask(column, dimension.sectionCount());
             // A frame holds the light of every section.
             assert(self.deps.lighting.deliveryCoverage() == (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
             self.acquired_chunks.add(1);
@@ -2598,10 +2297,10 @@ pub const Streaming = struct {
             }
             for (publication.recipients[0..admitted]) |handle| {
                 assert(self.streams[handle.index].delivered != 0 or std.meta.eql(item.at, self.streams[handle.index].center));
-                if (self.sources[handle.index].biome == null) self.sources[handle.index].biome = item.biome;
+                if (self.biomes[handle.index] == null) self.biomes[handle.index] = item.biome;
                 const was_sent = self.hasSent(handle.index, item.at);
                 const slot = self.columnIndex(handle.index, item.at);
-                if (self.config.occlusion and self.views[handle.index].occlusion and !self.geometry.ready(handle.index) and !self.provisional[slot]) {
+                if (self.config.occlusion and self.views[handle.index].occlusion and !self.floods.geometry.ready(handle.index) and !self.provisional[slot]) {
                     self.provisional[slot] = true;
                     self.streams[handle.index].provisional += 1;
                 }
@@ -2809,7 +2508,7 @@ pub const Streaming = struct {
                     continue;
                 if (!chunk_horizon.contains(self.streamRadius(index), stream.center, item.at) or (self.hasSent(index, item.at) and !self.needsRefresh(index, item.at))) continue;
                 if (stream.delivered == 0 and !std.meta.eql(item.at, stream.center)) continue;
-                if (self.needsSource(index) and self.columnView(index, item.at) == null) {
+                if (self.floods.waitsFor(index) and !self.floods.decided(index, item.at)) {
                     const location: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = stream.minimum_section };
                     if (self.nearMask(index, location, stream.section_count) == 0) continue;
                 }
@@ -2842,7 +2541,7 @@ pub const Streaming = struct {
         const bounds = GeometryChange.boundsFor(section, edits) orelse return;
         // The geometry's table of what each state occludes is fixed once it is built, so the
         // simulation thread reads it as terrain does.
-        const properties = self.geometry.properties;
+        const properties = self.floods.geometry.properties;
         const occlusion = for (edits, previous) |edit, old| {
             if (properties[edit.state] != properties[old]) break true;
         } else false;
@@ -3333,7 +3032,7 @@ pub const Streaming = struct {
                 self.background_players.remove(index);
                 self.occupied_players.remove(index);
                 self.setup_players.remove(index);
-                self.stopAwaitingView(index);
+                self.floods.gone(index);
             }
             const view = self.views[index];
             const current = &self.streams[index];
@@ -3364,7 +3063,7 @@ pub const Streaming = struct {
             const stream = self.streams[handle.index];
             if (!std.meta.eql(view.handle, handle) or view.world != slot.world or view.life != slot.life or
                 stream.generation != handle.generation or stream.life != view.life) continue;
-            const source = &self.sources[handle.index];
+            const origin = self.floods.sources[handle.index].origin;
             const snapshot = &slot.snapshot;
             snapshot.* = .{
                 .world = view.world,
@@ -3375,9 +3074,9 @@ pub const Streaming = struct {
                     const eye = view.eyeSection();
                     break :cell .{ eye.x, eye.y, eye.z };
                 },
-                .source = if (source.origin) |origin| origin.bounds() else null,
-                .component = if (source.origin) |origin| origin.component else 0,
-                .occlusion_active = self.canConceal(handle.index),
+                .source = if (origin) |from| from.bounds() else null,
+                .component = if (origin) |from| from.component else 0,
+                .occlusion_active = self.floods.knows(handle.index),
                 .queued_columns = stream.delivered,
                 .total_columns = chunk_horizon.count(self.streamRadius(handle.index)),
             };
@@ -3573,12 +3272,8 @@ pub const Streaming = struct {
         return self.deliveryFor(self.streams[index].view_distance);
     }
 
-    /// How far the player's visibility is solved: what its stream delivers, or is about to as
-    /// the player asks for more, and the horizon padding.
-    fn visibilityRadius(self: *const Streaming, index: usize) i32 {
-        return self.coverage(index) + section_visibility_world.Source.horizon_padding;
-    }
-
+    /// How far the player's view must reach: what its stream delivers, or is about to as
+    /// the player asks for more.
     fn coverage(self: *const Streaming, index: usize) i32 {
         return @max(self.streamRadius(index), self.deliveryFor(self.views[index].view_distance));
     }
@@ -3797,64 +3492,31 @@ pub const Streaming = struct {
         const same = previous.world == current.world and previous.life == current.life and std.meta.eql(previous.handle, current.handle);
         self.views[index] = current;
         if (current.frontier_debug) self.streams[index].debug_history = true;
-        if (self.config.occlusion) self.geometry.captureFrontier(index, current.frontier_debug);
-        if (same and previous.frontier_debug != current.frontier_debug) self.refreshReady(index);
         if (previous.teleport_id != current.teleport_id) self.streams[index].prepared_teleport = 0;
-        const source = &self.sources[index];
-        if (!same) source.biome = null;
-        if (!same) source.pace = .{};
-        source.pace.observe(current.eyePoint());
-        if (!self.config.occlusion) return;
-        if (same and !previous.frontier_debug and current.frontier_debug) {
-            self.refresh(index, true);
-            return;
-        }
-        if (!current.occlusion) {
-            self.stopAwaitingView(index);
-            if (previous.occlusion) self.refresh(index, false);
-            return;
-        }
-        const point = current.eyePoint();
-        const reusable = same and if (source.origin) |origin| origin.supports(current.world, point) and self.geometry.covers(index, current.world, current.center, self.coverage(index)) else false;
-        if (!reusable or previous.occlusion != current.occlusion) self.refresh(index, !reusable);
-        if (self.needsSource(index)) self.awaitView(index);
+        if (!same) self.biomes[index] = null;
+        if (same and previous.frontier_debug != current.frontier_debug) self.refreshReady(index);
+        self.floods.look(index, .{
+            .world = current.world,
+            .point = current.eyePoint(),
+            .center = current.center,
+            .radius = self.coverage(index),
+            .there = current.handle != null and current.ready,
+            .hides = current.occlusion,
+            .frontier = current.frontier_debug,
+        }, !same);
+        if (previous.occlusion != current.occlusion) self.refreshReady(index);
     }
 
     fn constantMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
         const slot = self.columnIndex(index, .{ .x = column.x, .z = column.z });
-        return self.geometry.skyAirForView(index, column, count) & ~self.stale[slot];
-    }
-
-    fn sectionMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize, view: usize) u32 {
-        assert(column.world == self.views[index].world);
-        const mask = self.geometry.decidedMask(view, column.x, column.z);
-        assert(mask & ~((@as(u32, 1) << @intCast(count)) - 1) == 0);
-        return mask;
+        return self.floods.geometry.skyAirForView(index, column, count) & ~self.stale[slot];
     }
 
     fn frontierMask(self: *const Streaming, index: usize, at: Position) u32 {
         if (!self.views[index].frontier_debug) return 0;
-        const query = self.columnView(index, at) orelse return 0;
-        // Frontiers are kept for finished sweeps.
-        if (!self.geometry.ready(query)) return 0;
         const stream = self.streams[index];
         const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
-        return self.geometry.stoppingMask(query, at.x, at.z) & ~self.nearMask(index, column, stream.section_count);
-    }
-
-    fn canConceal(self: *const Streaming, index: usize) bool {
-        if (!self.config.occlusion or !self.sources[index].known) return false;
-        return self.views[index].occlusion and self.geometry.ready(index);
-    }
-
-    /// The view that decides what of the column the player sees: its finished sweep, or the sweep
-    /// under way once the flood has passed the column, so the nearest columns go out while the
-    /// farthest are still being learned.
-    pub fn columnView(self: *const Streaming, index: usize, at: Position) ?usize {
-        if (!self.config.occlusion or !self.views[index].occlusion) return null;
-        if (self.sources[index].known and self.geometry.readyColumn(index, at.x, at.z)) return index;
-        if (self.geometry.passedColumn(index, at.x, at.z) != null) return index;
-        return null;
+        return self.floods.frontier(index, at) & ~self.nearMask(index, column, stream.section_count);
     }
 
     fn disclosureMasks(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) DisclosureMasks {
@@ -3863,8 +3525,10 @@ pub const Streaming = struct {
             const all = self.unrestrictedMask(index, count);
             return .{ .visibility = all, .disclosure = all };
         }
-        const query = self.columnView(index, .{ .x = column.x, .z = column.z }) orelse return .{ .visibility = occupied, .disclosure = occupied };
-        const visible = self.sectionMask(index, column, count, query) | occupied;
+        const at: Position = .{ .x = column.x, .z = column.z };
+        if (!self.floods.decided(index, at)) return .{ .visibility = occupied, .disclosure = occupied };
+        const visible = self.floods.visible(index, at) | occupied;
+        assert(visible >> 1 >> @intCast(count - 1) == 0);
         return .{ .visibility = visible, .disclosure = visible | self.constantMask(index, column, count) };
     }
 
@@ -3930,18 +3594,18 @@ pub const Streaming = struct {
         const stream = self.streams[index];
         if (!view.ready or view.world != column.world or stream.setup != .streaming or stream.generation != handle.generation) return false;
         if (!chunk_horizon.contains(self.streamRadius(index), stream.center, column.at)) return false;
-        const ready = self.columnView(index, column.at) != null;
+        const ready = self.floods.decided(index, column.at);
         // Vanilla sends a column once. Clients of 1.21.5 and later wait on their loading screen
         // for the column they stand in and do not move where they have none, so no column goes
         // ahead of the visibility that decides it, to be sent again whole once that is known.
-        if (self.needsSource(index) and !ready) return false;
+        if (self.floods.waitsFor(index) and !ready) return false;
         // A concealed first column has no permitted biome for padding its hidden sections.
         if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) return false;
         if (self.hasSent(index, column.at)) {
             if (!self.needsRefresh(index, column.at)) return false;
             // Decided as the pass decides it (`disclosureMasks`), or a column let through as
             // reused would be sent past the grant.
-            if (self.columnView(index, column.at) != null) {
+            if (self.floods.decided(index, column.at)) {
                 const location: section_visibility_world.Column = .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section };
                 const masks = self.disclosureMasks(index, location, stream.section_count);
                 if (self.canReuseColumn(index, column.at, masks.disclosure, masks.visibility)) return true;
@@ -3962,7 +3626,7 @@ pub const Streaming = struct {
     /// Whether a column's tile is queued for this thread to produce.
     fn tileAwaited(self: *const Streaming, world: u32, at: Position) bool {
         const tile: Position = .{ .x = @divFloor(at.x, warm_tile), .z = @divFloor(at.z, warm_tile) };
-        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, tile)) return true;
+        if (self.floods.producing) |held| if (held.world == world and std.meta.eql(held.at, tile)) return true;
         for (self.misses.entries[0..self.misses.count]) |entry| if (entry.world == world and std.meta.eql(entry.at, tile)) return true;
         return false;
     }
@@ -4078,12 +3742,8 @@ pub const Streaming = struct {
     }
 
     fn coverBiome(self: *Streaming, index: usize, disclosed: ?u16) i32 {
-        const source = &self.sources[index];
-        if (disclosed) |biome| {
-            source.biome = biome;
-            return biome;
-        }
-        return source.biome orelse self.config.fallback_biome;
+        if (disclosed) |biome| self.biomes[index] = biome;
+        return self.biomes[index] orelse self.config.fallback_biome;
     }
 
     /// Whether the view of what players hold the tick took as `ticks` was reached had this column for
@@ -4116,439 +3776,6 @@ pub const Streaming = struct {
         return true;
     }
 
-    fn needsSource(self: *const Streaming, index: usize) bool {
-        return self.config.occlusion and self.views[index].occlusion and !self.canConceal(index);
-    }
-
-    fn learnSources(self: *Streaming, positions: []const chunks.Section, player: usize) !bool {
-        assert(positions.len <= section_visibility_world.World.batch_max);
-        if (positions.len == 0) return false;
-        const capacity = self.chunk_client.budget();
-        assert(capacity > 0);
-        var batch: [section_visibility_world.World.batch_max]chunks.Section = undefined;
-        const reads = self.classification_requests;
-        var count: usize = 0;
-        var learned = false;
-        const world = positions[0].world;
-        const dimension = self.deps.worlds.get(world).?.dimension;
-        for (positions) |section| {
-            assert(section.world == world);
-            if (self.geometry.known(section, dimension.minimumSection(), dimension.sectionCount())) continue;
-            reads[count] = .{ .section = section, .result = &self.classifications[count], .prepared = &self.prepared_classifications[count] };
-            count += 1;
-        }
-        if (count != 0) learned = try self.learnClassifications(reads[0..count]) or learned;
-        count = 0;
-        for (positions) |section| {
-            if (self.geometry.known(section, dimension.minimumSection(), dimension.sectionCount())) continue;
-            batch[count] = section;
-            count += 1;
-        }
-        // The source's sections are read again until known: none waits on a tile.
-        var unready: ?chunks.Section = null;
-        var begin: usize = 0;
-        while (begin < count) {
-            const end = begin + @min(count - begin, capacity);
-            learned = try self.learnPrepared(batch[begin..end], player, &unready) or learned;
-            begin = end;
-        }
-        return learned;
-    }
-
-    /// What a batch of columns taught the geometry, and the first column it waits on the producer
-    /// for: one never prepared, or whose blocks changed since it was and that the geometry knows
-    /// nothing of, else one known in part whose other sections were not ready.
-    const Learned = struct { any: bool, waiting: ?chunks.classification.Column = null };
-
-    /// Learns columns from what is stored of them: the classification of the frame kept for their
-    /// neighbourhood, else the records of their sections. Nothing is classified here. Sections an
-    /// edit made unknown are learned from their blocks, as every edit is, and a column the
-    /// geometry knows nothing of waits for its tile to be prepared.
-    pub fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !Learned {
-        assert(columns.len > 0 and columns.len <= chunks.classification.column_batch_max);
-        const dimension = self.deps.worlds.get(columns[0].world).?.dimension;
-        const minimum = dimension.minimumSection();
-        const count = dimension.sectionCount();
-        const capacity = self.chunk_client.budget();
-        var unresolved: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
-        var unresolved_count: usize = 0;
-        var learned = false;
-        if (self.deps.lighting.classification != null) {
-            // Counted before the read, as a prefix turned down stays so until a frame is kept.
-            const kept = self.deps.lighting.tiles_kept.load(.acquire);
-            const memo = &self.turned_down;
-            const again = memo.started == self.geometry.started and memo.kept == kept;
-            var requests: [chunks.classification.column_batch_max]chunks.Light.PrefixRequest = undefined;
-            var snapshots: [chunks.classification.column_batch_max]chunks.Light.PrefixSnapshot = undefined;
-            var read: [chunks.classification.column_batch_max]bool = undefined;
-            var read_count: usize = 0;
-            for (columns, read[0..columns.len], 0..) |column, *reading, index| {
-                reading.* = !again or !memo.contains(column, index);
-                if (!reading.*) continue;
-                requests[read_count] = .{ .column = .{ .world = column.world, .x = column.x, .z = column.z }, .minimum = column.minimum, .count = column.count, .destination = &self.column_prefixes[read_count] };
-                read_count += 1;
-            }
-            if (read_count != 0) try self.deps.chunks.lightPrefixes(requests[0..read_count], snapshots[0..read_count]);
-            // The memo is read above only, so this read's columns take its place as they are judged.
-            memo.* = .{ .started = self.geometry.started, .kept = kept };
-            var next: usize = 0;
-            for (columns, read[0..columns.len]) |column, reading| {
-                const Outcome = enum { learned, declined, turned_down };
-                const outcome: Outcome = outcome: {
-                    if (!reading) break :outcome .turned_down;
-                    const snapshot = snapshots[next];
-                    const buffer = &self.column_prefixes[next];
-                    next += 1;
-                    if (!snapshot.clean) break :outcome .turned_down;
-                    const length = snapshot.length orelse break :outcome .turned_down;
-                    const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
-                    if (prefix.minimum != column.minimum or prefix.count != column.count or !std.mem.eql(u8, &prefix.rules, &self.deps.lighting.rules)) break :outcome .turned_down;
-                    const metadata = prefix.metadata orelse break :outcome .turned_down;
-                    if (!std.mem.eql(u8, &metadata.identity, &self.classification.identity)) break :outcome .turned_down;
-                    const accepted = try self.geometry.learnPreparedColumn(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count, metadata.bytes);
-                    break :outcome if (accepted) .learned else .declined;
-                };
-                if (outcome == .turned_down) memo.add(column);
-                learned = learned or outcome == .learned;
-                if (outcome != .learned) {
-                    unresolved[unresolved_count] = column;
-                    unresolved_count += 1;
-                }
-            }
-            assert(next == read_count);
-        } else {
-            @memcpy(unresolved[0..columns.len], columns);
-            unresolved_count = columns.len;
-        }
-        // An edit beside a column leaves its frame behind and its own records as they were.
-        const summaries = self.column_summaries[0..unresolved_count];
-        if (unresolved_count != 0) try self.deps.chunks.storedSummaries(unresolved[0..unresolved_count], summaries, self.geometry.properties, section_visibility_world.occluder_property);
-        learned = apply: {
-            const timing = self.cpu.metadata.start();
-            defer timing.end();
-            break :apply (try self.geometry.learnColumnTopology(unresolved[0..unresolved_count], summaries)) or learned;
-        };
-        var waiting: ?chunks.classification.Column = null;
-        var unready: ?chunks.Section = null;
-        var missing: [section_visibility_world.World.batch_max]chunks.Section = undefined;
-        var missing_count: usize = 0;
-        for (columns) |column| {
-            assert(column.world == columns[0].world and column.minimum == minimum and column.count == count);
-            const all: u32 = @truncate((@as(u64, 1) << @intCast(count)) - 1);
-            const known = self.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = minimum }, count);
-            if (known == 0) {
-                if (waiting == null) waiting = column;
-                continue;
-            }
-            var unavailable = all & ~known;
-            while (unavailable != 0) : (unavailable &= unavailable - 1) {
-                missing[missing_count] = .{ .world = column.world, .x = column.x, .z = column.z, .y = minimum + @as(i32, @intCast(@ctz(unavailable))) };
-                missing_count += 1;
-                if (missing_count == capacity) {
-                    learned = try self.learnPrepared(missing[0..missing_count], player, &unready) or learned;
-                    missing_count = 0;
-                }
-            }
-        }
-        if (missing_count != 0) learned = try self.learnPrepared(missing[0..missing_count], player, &unready) or learned;
-        // Sections generating for the player generate its tile's window, which the producer waits on.
-        if (waiting == null) if (unready) |section| {
-            waiting = .{ .world = section.world, .x = section.x, .z = section.z, .minimum = minimum, .count = columns[0].count };
-        };
-        return .{ .any = learned, .waiting = waiting };
-    }
-
-    fn learnClassifications(self: *Streaming, reads: []const chunks.Chunks.ClassificationRequest) !bool {
-        assert(reads.len <= section_visibility_world.World.batch_max);
-        try self.deps.chunks.classify(reads, self.geometry.properties, section_visibility_world.occluder_property);
-        const dimension = self.deps.worlds.get(reads[0].section.world).?.dimension;
-        const cpu = self.cpu.metadata.start();
-        defer cpu.end();
-        return self.geometry.learnClassifications(reads, dimension.minimumSection(), dimension.sectionCount(), .source);
-    }
-
-    /// Learns sections from their blocks, loading or generating them for the player. The first not
-    /// ready yet is kept in `unready` unless it holds one.
-    fn learnPrepared(self: *Streaming, positions: []const chunks.Section, player: usize, unready: *?chunks.Section) !bool {
-        assert(positions.len > 0 and positions.len <= self.chunk_client.budget());
-        var leases: [section_visibility_world.World.batch_max]chunks.Lease = undefined;
-        var requests: [section_visibility_world.World.batch_max]chunks.Chunks.Preparation = undefined;
-        var ready: [section_visibility_world.World.batch_max]bool = undefined;
-        for (positions, 0..) |_, index| requests[index] = .{ .sections = positions[index..][0..1], .leases = leases[index..][0..1], .priority = .{ .urgency = .occupied, .player = player } };
-        try self.chunk_client.prepareMany(requests[0..positions.len], ready[0..positions.len]);
-        defer for (leases[0..positions.len], ready[0..positions.len]) |lease, complete| if (complete) lease.release();
-        var learned = false;
-        for (positions, leases[0..positions.len], ready[0..positions.len]) |position, lease, complete| {
-            if (!complete) {
-                if (unready.* == null) unready.* = position;
-                continue;
-            }
-            const dimension = self.deps.worlds.get(position.world).?.dimension;
-            const view = lease.view();
-            self.geometry.learnSection(.{ .world = position.world, .x = position.x, .z = position.z, .minimum = dimension.minimumSection() }, dimension.sectionCount(), @intCast(position.y - dimension.minimumSection()), .fromChunk(view));
-            learned = true;
-        }
-        return learned;
-    }
-
-    /// Has the player's view looked over at the next pass. Who waits already keeps their place.
-    fn awaitView(self: *Streaming, index: usize) void {
-        if (!self.source_players.contains(index)) {
-            self.views_awaited += 1;
-            self.sources[index].since = self.views_awaited;
-            self.source_players.insert(index);
-        }
-        self.due_players.insert(index);
-    }
-
-    fn stopAwaitingView(self: *Streaming, index: usize) void {
-        self.source_players.remove(index);
-        self.due_players.remove(index);
-        self.sources[index].stalled = null;
-        self.sources[index].unready = null;
-    }
-
-    /// Everyone whose view changed is looked over in the pass, whoever's flood is under way: a view
-    /// that is ready, shared or kept is theirs at once, and the others' starts are found, for
-    /// `flood` to take. Only starts whose sections must be read take turns, `maximum_reads` a pass,
-    /// and one not ready is read again once a section finished generating. Answers whether anyone
-    /// got a view or more is left to read.
-    fn takeViews(self: *Streaming, maximum_reads: usize) !bool {
-        assert(maximum_reads > 0);
-        if (self.due_players.count == 0) return false;
-        const cpu = self.cpu.sources.start();
-        defer cpu.end();
-        const generated = self.chunk_client.chunks.generation.version();
-        var progressed = false;
-        var reads: usize = 0;
-        var cursor: usize = 0;
-        while (cursor < self.due_players.count) {
-            const index = self.due_players.indices[cursor];
-            const view = self.views[index];
-            const source = &self.sources[index];
-            if (view.handle == null or !view.ready or !view.occlusion or (source.known and self.geometry.ready(index))) {
-                self.stopAwaitingView(index);
-                continue;
-            }
-            // Its flood is under way, and decides what comes next as it ends.
-            if (self.geometry.active == index) {
-                self.due_players.remove(index);
-                continue;
-            }
-            if (self.shareView(index)) {
-                progressed = true;
-                continue;
-            }
-            const dimension = self.deps.worlds.get(view.world).?.dimension;
-            if (source.origin == null or self.geometry.sourceInvalidated(index)) {
-                const point = view.eyePoint();
-                var required: [27]chunks.Section = undefined;
-                const requirements = section_visibility_world.World.sourceRequirements(view.world, dimension.minimumSection(), dimension.sectionCount(), point, &required);
-                const known = for (requirements) |section| {
-                    if (!self.geometry.known(section, dimension.minimumSection(), dimension.sectionCount())) break false;
-                } else true;
-                if (!known) {
-                    if (source.unready == generated) {
-                        cursor += 1;
-                        continue;
-                    }
-                    if (reads == maximum_reads) {
-                        progressed = true;
-                        cursor += 1;
-                        continue;
-                    }
-                    reads += 1;
-                }
-                const turned_away = self.chunk_client.turnedAway();
-                _ = try self.learnSources(requirements, index);
-                // Slow heads get rays from their head cell. Fast heads keep section-wide reuse.
-                source.origin = self.geometry.narrowSource(view.world, dimension.minimumSection(), dimension.sectionCount(), point, source.pace.precision(), &self.starts[index]);
-                if (source.origin == null) {
-                    // A batch the cache had no room for is read again whatever finishes.
-                    source.unready = if (self.chunk_client.turnedAway() == turned_away) generated else null;
-                    cursor += 1;
-                    continue;
-                }
-                source.unready = null;
-                source.stalled = null;
-            }
-            // A view edits left flooding as before keeps its masks, as a flood would decide them again.
-            if (self.geometry.restoreSource(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index))) {
-                assert(self.giveView(index));
-                progressed = true;
-                continue;
-            }
-            self.due_players.remove(index);
-        }
-        if (progressed) {
-            self.pending = true;
-            self.changed.set(self.io);
-        }
-        return progressed;
-    }
-
-    /// Gives a waiting player a finished view from where their head is, their own or another's.
-    fn shareView(self: *Streaming, index: usize) bool {
-        const view = self.views[index];
-        const dimension = self.deps.worlds.get(view.world).?.dimension;
-        if (!self.geometry.reuse(index, view.world, view.eyePoint(), dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index), self.sources[index].pace.precision())) return false;
-        assert(self.giveView(index));
-        return true;
-    }
-
-    /// Hands a player their view as it now stands. False when their head has left where it is from,
-    /// and they wait on.
-    fn giveView(self: *Streaming, index: usize) bool {
-        const view = self.views[index];
-        const source = &self.sources[index];
-        source.known = self.geometry.ready(index) and self.geometry.sourceSnapshot(index).supports(view.world, view.eyePoint());
-        if (!source.known) {
-            source.origin = null;
-            self.awaitView(index);
-            return false;
-        }
-        source.origin = self.geometry.sourceSnapshot(index);
-        self.stopAwaitingView(index);
-        self.refreshVisibility(index);
-        return true;
-    }
-
-    /// Whose flood goes next: one that can go on before one still waiting on what it named, a player
-    /// without any view before one whose view is behind, then whoever waited longest.
-    fn nextFlood(self: *Streaming) ?struct { index: usize, waits: bool } {
-        const kept = self.deps.lighting.tiles_kept.load(.acquire);
-        const generated = self.chunk_client.chunks.generation.version();
-        const Turn = struct {
-            waits: bool,
-            seen: bool,
-            since: u64,
-
-            fn before(a: @This(), b: @This()) bool {
-                if (a.waits != b.waits) return b.waits;
-                if (a.seen != b.seen) return b.seen;
-                return a.since < b.since;
-            }
-        };
-        var best: ?usize = null;
-        var first: Turn = undefined;
-        for (self.source_players.values()) |index| {
-            const source = &self.sources[index];
-            if (index == self.geometry.active or self.due_players.contains(index)) continue;
-            assert(source.origin != null);
-            const turn: Turn = .{
-                .waits = if (source.stalled) |stalled| stalled.kept == kept and stalled.generated == generated else false,
-                .seen = self.streams[index].visibility_revision != 0,
-                .since = source.since,
-            };
-            if (best != null and !turn.before(first)) continue;
-            best = index;
-            first = turn;
-        }
-        return .{ .index = best orelse return null, .waits = first.waits };
-    }
-
-    /// The floods of a pass, after its sends. One goes on whatever else the pass did, then more for
-    /// as long as all before them took, so floods and the rest each have half the thread at least
-    /// while both have work. Answers whether any went on.
-    fn floods(self: *Streaming, maximum_batches: usize) !bool {
-        const began = std.Io.Clock.now(.awake, self.io);
-        const share = if (self.pass_began) |pass| pass.durationTo(began).nanoseconds else 0;
-        var progressed = false;
-        while (try self.flood(maximum_batches)) {
-            progressed = true;
-            if (began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds >= share) break;
-        }
-        return progressed;
-    }
-
-    /// Goes on with one flood, or begins the next. One that waits on what it named makes way for
-    /// one that does not, and starts again after: what it learned stays. Answers whether a flood went
-    /// on, so a pass that only did that is not idle.
-    fn flood(self: *Streaming, maximum_batches: usize) !bool {
-        assert(maximum_batches > 0 and maximum_batches <= batch_max);
-        if (!self.config.occlusion) return false;
-        const cpu = self.cpu.sources.start();
-        defer cpu.end();
-        // Nobody waits for it any more.
-        if (self.geometry.active) |index| if (!self.source_players.contains(index)) self.geometry.setAside();
-        if (self.floodWaits()) {
-            self.pending = true;
-            const next = self.nextFlood() orelse return false;
-            if (next.waits) return false;
-            const stalled = self.flood_stalled.?;
-            const index = self.geometry.active.?;
-            self.sources[index].stalled = .{ .kept = stalled.kept, .generated = stalled.generated };
-            self.geometry.setAside();
-            self.awaitView(index);
-        }
-        self.flood_stalled = null;
-        if (self.geometry.active == null) {
-            const index = (self.nextFlood() orelse return false).index;
-            const source = &self.sources[index];
-            const dimension = self.deps.worlds.get(self.views[index].world).?.dimension;
-            const timing = self.cpu.visibility.start();
-            defer timing.end();
-            self.geometry.begin(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.visibilityRadius(index));
-            source.origin = self.geometry.sourceSnapshot(index);
-            source.stalled = null;
-        }
-        const index = self.geometry.active.?;
-        // What the flood learns is read, so the advances of a call bound it.
-        for (0..maximum_batches) |batch| {
-            if (self.geometry.active == null) break;
-            const advanced = evaluate: {
-                const timing = self.cpu.visibility.start();
-                defer timing.end();
-                break :evaluate self.geometry.advance();
-            };
-            if (advanced.requests.len != 0) {
-                const taken = @min(advanced.requests.len, chunks.classification.column_batch_max);
-                // Counted before the read, so a frame kept or a section generated while it reads is
-                // not missed.
-                const kept = self.deps.lighting.tiles_kept.load(.acquire);
-                const generated = self.chunk_client.chunks.generation.version();
-                const turned_away = self.chunk_client.turnedAway();
-                const learned = try self.learnTopologies(advanced.requests[0..taken], index);
-                // Its tile is named, and memory asked for its frame too: an edit near it each tick
-                // leaves the tile dirty, and a column memory holds the light of gets its frame from that.
-                if (learned.waiting) |column| {
-                    self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
-                    _ = self.deps.lighting.frameComing(column.world, column.x, column.z);
-                }
-                if (!learned.any) {
-                    self.pending = true;
-                    if (learned.waiting) |column| {
-                        self.flood_stalled = .{ .started = self.geometry.started, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .column = .{ .x = column.x, .z = column.z }, .kept = kept, .generated = generated };
-                        // The producer has its tile to take: the pass that named it is not idle,
-                        // and the next takes it rather than wait for the tick's end.
-                        self.changed.set(self.io);
-                        return true;
-                    }
-                    // Named nothing: a batch the cache had no room for, read again next pass.
-                    assert(self.chunk_client.turnedAway() != turned_away);
-                    return batch != 0;
-                }
-            } else assert(advanced.progressed);
-        }
-        if (self.geometry.active != null) {
-            self.pending = true;
-            self.changed.set(self.io);
-            return true;
-        }
-        if (self.giveView(index)) {
-            // Everyone waiting from the same start has the same view.
-            var cursor: usize = 0;
-            while (cursor < self.source_players.count) {
-                const waiting = self.source_players.indices[cursor];
-                const view = self.views[waiting];
-                if (view.handle == null or !view.ready or !self.shareView(waiting)) cursor += 1;
-            }
-        }
-        self.pending = true;
-        self.changed.set(self.io);
-        return true;
-    }
-
     fn advanceCursor(self: *Streaming, index: usize) void {
         const stream = &self.streams[index];
         const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
@@ -4577,7 +3804,7 @@ pub const Streaming = struct {
         const radius = self.streamRadius(index);
         if (!chunk_horizon.contains(radius, stream.center, at)) return;
         const rank = self.order.positionRank(stream.center, at);
-        const ready = !self.config.occlusion or !self.views[index].occlusion or self.columnView(index, at) != null;
+        const ready = !self.config.occlusion or !self.views[index].occlusion or self.floods.decided(index, at);
         if (self.hasSent(index, at) and ready) {
             const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
             const masks = self.disclosureMasks(index, column, stream.section_count);
@@ -4599,17 +3826,6 @@ pub const Streaming = struct {
         const at = self.order.at(stream.center, cursor);
         if (!chunk_horizon.contains(self.streamRadius(index), stream.center, at)) return false;
         return !self.hasSent(index, at) or self.needsRefresh(index, at);
-    }
-
-    fn refresh(self: *Streaming, index: usize, source_changed: bool) void {
-        if (source_changed) {
-            if (self.config.occlusion) self.awaitView(index);
-            self.sources[index].known = false;
-            self.sources[index].origin = null;
-            self.pending = true;
-            return;
-        }
-        self.refreshReady(index);
     }
 
     /// Moves the stream to a new center and view distance: pending columns that stay within it
@@ -4636,6 +3852,7 @@ pub const Streaming = struct {
         @memcpy(bits, self.pending_scratch);
         stream.center = center;
         stream.view_distance = view_distance;
+        self.floods.eyes[index].radius = self.coverage(index);
         self.touch(index);
         stream.cursor = 0;
         var arrivals = chunk_horizon.Difference.resized(center, radius, previous, previous_radius);
@@ -4643,13 +3860,19 @@ pub const Streaming = struct {
         self.advanceCursor(index);
     }
 
+    /// Has the columns looked at again whose masks a new view decides otherwise.
+    fn takeAnswers(self: *Streaming) void {
+        for (self.floods.answered.values()) |index| self.refreshVisibility(index);
+        self.floods.answered.clear();
+    }
+
     fn refreshVisibility(self: *Streaming, index: usize) void {
-        assert(self.geometry.ready(index));
-        const revision = self.geometry.revision(index);
+        assert(self.floods.geometry.ready(index));
+        const revision = self.floods.geometry.revision(index);
         if (self.streams[index].visibility_revision == revision) return;
         const previous = self.streams[index].visibility_revision;
         const previous_origin = self.streams[index].visibility_origin;
-        const source = self.geometry.sourceSnapshot(index).section;
+        const source = self.floods.geometry.sourceSnapshot(index).section;
         const origin: Position = .{ .x = source.x, .z = source.z };
         self.streams[index].visibility_revision = revision;
         self.streams[index].visibility_origin = origin;
@@ -4659,7 +3882,7 @@ pub const Streaming = struct {
             return;
         }
         self.recheckProvisional(index);
-        var changed = self.geometry.changes(index);
+        var changed = self.floods.geometry.changes(index);
         while (changed.next()) |at| self.scheduleColumn(index, at);
         // Collision disclosure also depends on the observer, even when world masks agree.
         for ([_]Position{ previous_origin, origin }, 0..) |center, i| {
@@ -4700,10 +3923,7 @@ pub const Streaming = struct {
     }
 
     fn refreshReady(self: *Streaming, index: usize) void {
-        if (self.config.occlusion and self.views[index].occlusion) {
-            if (!self.sources[index].known) return;
-            if (!self.geometry.ready(index)) return;
-        }
+        if (self.floods.waitsFor(index)) return;
         const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
         @memset(self.refresh_bits[index * self.grid.words ..][0..self.grid.words], 0);
         self.streams[index].cursor = side * side;
@@ -4810,37 +4030,27 @@ test "visibility metadata batches respect background capacity and release leases
             .storage = try store.openSpace(chunks.Chunks.id),
             .record_workspaces = try persistent_records.Workspaces.init(allocator, io, .{}),
         });
+        const metadata = try Streaming.prepareMetadata(allocator, terrain);
         terrain.attach();
         defer terrain.stop();
         const catalog = try worlds.Worlds.allocate(allocator, .{ .maximum = 1 });
         const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 24 } });
-        var streaming: Streaming = undefined;
-        var near_revisions: [64]u64 = @splat(0);
-        streaming.near_revisions = &near_revisions;
-        streaming.cpu = .{};
-        streaming.deps.chunks = terrain;
-        streaming.chunk_client = try terrain.client(.{ .name = "streaming", .sections = capacity });
-        streaming.deps.worlds = catalog;
-        var player_records = [_]players.Players.Player{.{ .world = world }};
-        var player_plugin: players.Players = .{ .deps = undefined, .config = .{ .render_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
-        streaming.deps.players = &player_plugin;
-        var views = [_]Streaming.View{.{ .handle = null, .world = world, .protocol = 0, .life = 0, .ready = false, .center = .{ .x = 0, .z = 0 } }};
-        streaming.views = &views;
-        streaming.config = .{ .prefetch = 0 };
-        streaming.grid = .init(streaming.deliveryRadius() * 2 + 1);
-        streaming.column_summaries = try allocator.alloc(chunks.classification.ColumnSummary, chunks.classification.column_batch_max);
-        streaming.classifications = try allocator.alloc(chunks.encoding.Classification, section_visibility_world.World.batch_max);
-        streaming.classification_requests = try allocator.alloc(chunks.Chunks.ClassificationRequest, section_visibility_world.World.batch_max);
-        streaming.prepared_classifications = try Streaming.allocatePrepared(allocator);
-        streaming.geometry = try .init(allocator, .{ .columns = 9, .views = 1, .radius = 1 });
+        var visible = try Floods.init(allocator, .{
+            .metrics = &registry,
+            .chunks = terrain,
+            .worlds = catalog,
+            .lighting = undefined,
+            .client = try terrain.client(.{ .name = "streaming", .sections = capacity }),
+            .classification = metadata,
+        }, 1, true, 3);
         var positions: [section_visibility_world.World.batch_max]chunks.Section = undefined;
         for (&positions, 0..) |*position, index| position.* = .{ .world = world, .x = @as(i32, @intCast(index / 24 % 3)) - 1, .y = @intCast(index % 24), .z = @as(i32, @intCast(index / 72)) - 1 };
-        try std.testing.expect(try streaming.learnSources(&positions, 0));
+        try std.testing.expect(try visible.learnSources(&positions, 0));
         try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
         try std.testing.expectEqual(@as(usize, 0), terrain.cache.pinned_entries);
-        for (positions) |position| try std.testing.expect(streaming.geometry.known(position, 0, 24));
+        for (positions) |position| try std.testing.expect(visible.geometry.known(position, 0, 24));
 
-        streaming.geometry.invalidate();
+        visible.geometry.invalidate();
         var generator: Generator = .{};
         terrain.stop();
         terrain.setSource(chunks.Source.init(&generator, Generator.read));
@@ -4851,19 +4061,19 @@ test "visibility metadata batches respect background capacity and release leases
             var missing: [positions.len]chunks.Section = undefined;
             var count: usize = 0;
             for (positions) |position| {
-                if (streaming.geometry.known(position, 0, 24)) continue;
+                if (visible.geometry.known(position, 0, 24)) continue;
                 missing[count] = position;
                 count += 1;
             }
             if (count == 0) break;
-            _ = try streaming.learnSources(missing[0..count], 0);
+            _ = try visible.learnSources(missing[0..count], 0);
             try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
             try std.testing.expect(terrain.cache.pinned_entries <= capacity);
             while (try terrain.generation.processOne(io)) {}
         }
         try std.testing.expectEqual(positions.len, generator.generated);
         try std.testing.expectEqual(@as(usize, 0), terrain.cache.pinned_entries);
-        for (positions) |position| try std.testing.expect(streaming.geometry.stoneMask(.{ .world = world, .x = position.x, .z = position.z, .minimum = 0 }, 24) & (@as(u32, 1) << @intCast(position.y)) != 0);
+        for (positions) |position| try std.testing.expect(visible.geometry.stoneMask(.{ .world = world, .x = position.x, .z = position.z, .minimum = 0 }, 24) & (@as(u32, 1) << @intCast(position.y)) != 0);
     }
 }
 

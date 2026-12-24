@@ -711,10 +711,10 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
         }
 
         /// The flood stalled and the columns it read, at most one batch.
-        fn stalled(streams: *Streaming, server: *sessions.Service, store_: *chunks.Chunks, batch: []chunks.classification.Column) !struct { @TypeOf(streams.flood_stalled.?), usize } {
+        fn stalled(streams: *Streaming, server: *sessions.Service, store_: *chunks.Chunks, batch: []chunks.classification.Column) !struct { @TypeOf(streams.floods.stalled.?), usize } {
             for (0..256) |_| {
-                if (streams.flood_stalled) |stall| {
-                    const read = streams.geometry.missing[0..streams.geometry.missing_count];
+                if (streams.floods.stalled) |stall| {
+                    const read = streams.floods.geometry.missing[0..streams.floods.geometry.missing_count];
                     @memcpy(batch[0..read.len], read);
                     return .{ stall, read.len };
                 }
@@ -725,7 +725,7 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
 
         /// What the flood knows of each column.
         fn known(streams: *const Streaming, columns: []const chunks.classification.Column, output: []u32) void {
-            for (columns, output[0..columns.len]) |column, *mask| mask.* = streams.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count);
+            for (columns, output[0..columns.len]) |column, *mask| mask.* = streams.floods.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count);
         }
     };
     var batch: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
@@ -735,21 +735,21 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     // With no tile made, the flood names one and waits on it. Generation it asked for wakes it to
     // read again, and once none is queued, it reads nothing meanwhile.
     for (0..256) |_| {
-        if (streaming.flood_stalled) |stall| if (terrain.generation.queued_count == 0 and stall.generated == terrain.generation.version()) break;
+        if (streaming.floods.stalled) |stall| if (terrain.generation.queued_count == 0 and stall.generated == terrain.generation.version()) break;
         try Pass.run(service, streaming, terrain, false);
     } else return error.GenerationNeverDone;
     const named, const count = try Pass.stalled(streaming, service, terrain, &batch);
-    try std.testing.expect(streaming.holdsTile(named.world, named.at));
+    try std.testing.expect(streaming.floods.holdsTile(named.world, named.at));
     Pass.known(streaming, batch[0..count], &before);
     for (0..4) |_| try Pass.run(service, streaming, terrain, false);
-    try std.testing.expectEqual(named, streaming.flood_stalled.?);
+    try std.testing.expectEqual(named, streaming.floods.stalled.?);
     // Producer steps keep its tile, and the read after learns its columns.
     for (0..256) |_| {
-        if (!streaming.holdsTile(named.world, named.at)) break;
+        if (!streaming.floods.holdsTile(named.world, named.at)) break;
         try Pass.run(service, streaming, terrain, true);
     } else return error.TileNeverKept;
     try Pass.run(service, streaming, terrain, false);
-    if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != named.kept);
+    if (streaming.floods.stalled) |stall| try std.testing.expect(stall.kept != named.kept);
     Pass.known(streaming, batch[0..count], &after);
     try std.testing.expect(!std.mem.eql(u32, before[0..count], after[0..count]));
 
@@ -765,29 +765,29 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
     } else return error.TileNeverKept;
-    try std.testing.expect(streaming.holdsTile(waiting.world, waiting.at));
+    try std.testing.expect(streaming.floods.holdsTile(waiting.world, waiting.at));
     try Pass.run(service, streaming, terrain, false);
-    if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
+    if (streaming.floods.stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
     Pass.known(streaming, &.{beside}, &after);
     try std.testing.expect(before[0] != after[0]);
 
     // While the window of a flood's tile generates, the tile another read missed is made.
     for (0..256) |_| {
-        if (streaming.producing == null and streaming.flood_waiting == null and streaming.misses.count == 0) break;
+        if (streaming.floods.producing == null and streaming.floods.named == null and streaming.misses.count == 0) break;
         try Pass.run(service, streaming, terrain, true);
     } else return error.TileNeverKept;
     const far = 64;
     for (0..8) |_| {
         if (try lighting.prepareTile(world, far * section_views.tile, 0, dimension, .{}) == .generating) break;
     } else return error.NotGenerating;
-    streaming.flood_waiting = .{ .world = world, .at = .{ .x = far, .z = 0 }, .priority = .{}, .flood = true };
+    streaming.floods.named = .{ .world = world, .at = .{ .x = far, .z = 0 }, .priority = .{}, .flood = true };
     streaming.misses.entries[0] = .{ .world = named.world, .at = named.at, .priority = .{} };
     streaming.misses.count = 1;
     for (0..8) |_| {
         for (std.enums.values(Streaming.Produce)) |stage| _ = try streaming.produce(stage);
     }
     try std.testing.expectEqual(@as(usize, 0), streaming.misses.count);
-    try std.testing.expect(streaming.flood_waiting != null);
+    try std.testing.expect(streaming.floods.named != null);
 }
 
 /// Players whose views are floods of one server, each terrain step of a pass run by the test.
@@ -887,7 +887,7 @@ fn Viewers(comptime count: usize) type {
         }
 
         fn sees(self: *const Self, index: usize) bool {
-            return self.streaming.sources[index].known and self.streaming.geometry.ready(index);
+            return self.streaming.floods.knows(index);
         }
 
         fn seeing(self: *const Self) usize {
@@ -898,10 +898,10 @@ fn Viewers(comptime count: usize) type {
 
         /// The passes after a tick until everyone sees.
         fn passes(self: *Self) !ViewWait {
-            const before = self.streaming.geometry.completed;
+            const before = self.streaming.floods.geometry.completed;
             self.tick();
             for (0..count + 256) |sent| {
-                if (sent != 0 and self.seeing() == count) return .{ .passes = sent, .floods = self.streaming.geometry.completed - before };
+                if (sent != 0 and self.seeing() == count) return .{ .passes = sent, .floods = self.streaming.floods.geometry.completed - before };
                 _ = try self.pass();
             }
             return error.NeverSeen;
@@ -965,7 +965,7 @@ test "a flood goes on in every pass while players cross column borders and are s
     }
     // Every pass a player in four crosses, and every player crosses each four passes.
     const passes = 4 * count;
-    const before = viewers.streaming.geometry.completed;
+    const before = viewers.streaming.floods.geometry.completed;
     var unseeing: [count]usize = @splat(0);
     var longest: usize = 0;
     var sent: usize = 0;
@@ -981,7 +981,7 @@ test "a flood goes on in every pass while players cross column borders and are s
             longest = @max(longest, waited.*);
         }
     }
-    const floods = viewers.streaming.geometry.completed - before;
+    const floods = viewers.streaming.floods.geometry.completed - before;
     try std.testing.expect(floods >= passes - 1);
     try std.testing.expect(longest <= count);
     try std.testing.expectEqual(passes, sent);
@@ -1002,12 +1002,11 @@ test "a long pass has many floods, for as long as the rest of it took and no lon
     viewers.tick();
     // The clock moves by a nanosecond when read, which is once a flood at least.
     const long = 16;
-    const before = viewers.streaming.geometry.completed;
+    const before = viewers.streaming.floods.geometry.completed;
     const began = viewers.deterministic.elapsed;
-    viewers.streaming.pass_began = .{ .nanoseconds = began - long };
+    viewers.streaming.spent = long;
     _ = try viewers.pass();
-    viewers.streaming.pass_began = null;
-    const floods = viewers.streaming.geometry.completed - before;
+    const floods = viewers.streaming.floods.geometry.completed - before;
     const took: u64 = @intCast(viewers.deterministic.elapsed - began);
     try std.testing.expect(floods > 1);
     try std.testing.expect(floods < count);

@@ -540,12 +540,12 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
     }
     try output.writeAll("\nReservation breakdown                         bytes       MiB\n");
     const rows = .{
-        .{ "Visibility topology tiles", std.mem.sliceAsBytes(streaming.geometry.tiles).len },
-        .{ "Visibility mixed section cache", std.mem.sliceAsBytes(streaming.geometry.mixed).len },
-        .{ "Visibility metadata values", streaming.geometry.prepared_records.len + std.mem.sliceAsBytes(streaming.geometry.prepared_pool.nodes).len + std.mem.sliceAsBytes(streaming.geometry.prepared_pool.blocks).len + std.mem.sliceAsBytes(streaming.geometry.prepared_pool.available_roots).len },
-        .{ "Visibility flood query", std.mem.sliceAsBytes(streaming.geometry.query.topology).len + std.mem.sliceAsBytes(streaming.geometry.query.masks).len + std.mem.sliceAsBytes(streaming.geometry.query.known).len + std.mem.sliceAsBytes(streaming.geometry.query.incoming_cones).len },
-        .{ "Visibility snapshot metadata", std.mem.sliceAsBytes(streaming.geometry.views).len },
-        .{ "Visibility snapshot masks", streaming.geometry.views.len * std.mem.sliceAsBytes(streaming.geometry.views[0].masks).len * 2 },
+        .{ "Visibility topology tiles", std.mem.sliceAsBytes(streaming.floods.geometry.tiles).len },
+        .{ "Visibility mixed section cache", std.mem.sliceAsBytes(streaming.floods.geometry.mixed).len },
+        .{ "Visibility metadata values", streaming.floods.geometry.prepared_records.len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.nodes).len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.blocks).len + std.mem.sliceAsBytes(streaming.floods.geometry.prepared_pool.available_roots).len },
+        .{ "Visibility flood query", std.mem.sliceAsBytes(streaming.floods.geometry.query.topology).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.masks).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.known).len + std.mem.sliceAsBytes(streaming.floods.geometry.query.incoming_cones).len },
+        .{ "Visibility snapshot metadata", std.mem.sliceAsBytes(streaming.floods.geometry.views).len },
+        .{ "Visibility snapshot masks", streaming.floods.geometry.views.len * std.mem.sliceAsBytes(streaming.floods.geometry.views[0].masks).len * 2 },
         .{ "Player lighting receipts", std.mem.sliceAsBytes(streaming.light_receipts.entries).len },
         .{ "Player section masks", 6 * std.mem.sliceAsBytes(streaming.occluded).len },
         .{ "Section cache values", chunks.cache.values.len },
@@ -598,12 +598,12 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     }
     var classified: usize = 0;
     var mixed: usize = 0;
-    for (streaming.geometry.tiles) |tile| {
+    for (streaming.floods.geometry.tiles) |tile| {
         classified += @popCount(tile.known);
         mixed += @popCount(tile.known & ~(tile.open | tile.closed));
     }
-    try output.print("\nVisibility: columns={d}/{d} classified_sections={d} mixed_sections={d} section_capacity={d} views={d} completed={d}\n", .{ streaming.geometry.lookup.count(), streaming.geometry.tiles.len, classified, mixed, streaming.geometry.tiles.len * streaming.geometry.tiles[0].sections.len, streaming.geometry.views.len, streaming.geometry.completed });
-    try output.print("Mixed topology: used={d} peak={d} capacity={d} evictions={d}\n", .{ streaming.geometry.mixed_used, streaming.geometry.mixed_peak, streaming.geometry.mixed.len, streaming.geometry.mixed_evictions });
+    try output.print("\nVisibility: columns={d}/{d} classified_sections={d} mixed_sections={d} section_capacity={d} views={d} completed={d}\n", .{ streaming.floods.geometry.lookup.count(), streaming.floods.geometry.tiles.len, classified, mixed, streaming.floods.geometry.tiles.len * streaming.floods.geometry.tiles[0].sections.len, streaming.floods.geometry.views.len, streaming.floods.geometry.completed });
+    try output.print("Mixed topology: used={d} peak={d} capacity={d} evictions={d}\n", .{ streaming.floods.geometry.mixed_used, streaming.floods.geometry.mixed_peak, streaming.floods.geometry.mixed.len, streaming.floods.geometry.mixed_evictions });
     const lighting = simulation.get(Lighting);
     if (lighting.memory) |memory| {
         const did = memory.counters;
