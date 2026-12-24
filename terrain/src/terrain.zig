@@ -66,6 +66,8 @@ pub const Terrain = struct {
 
     pub fn stop(self: *Terrain) void {
         self.streaming.releaseTile();
+        // A reload that failed goes on in a thread of its own again.
+        self.streaming.deps.sessions.staging.leave(.background);
         self.chunks.stop();
         self.next = 0;
     }

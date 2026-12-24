@@ -181,7 +181,8 @@ test "a stop ends whatever is under way" {
             try running.process.parts.rest(null);
             try network.resumeReload();
             try running.process.parts.start();
-            try running.tick(random.uintLessThan(usize, 10));
+            // Long enough that players are sent land by the threads they rested in and by those after.
+            try running.tick(random.uintLessThan(usize, 60));
         }
         // Some leave no time to make frames of the light in memory, and some leave the rest of the
         // stop to the teardown, as a server does that failed.

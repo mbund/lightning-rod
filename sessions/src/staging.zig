@@ -85,6 +85,15 @@ pub const Staging = struct {
         @panic("staging: a thread sends with no lane left for it");
     }
 
+    /// The calling thread sends no more in `role`: its lane is for whichever thread goes on with it.
+    pub fn leave(self: *Staging, role: Role) void {
+        const id: u64 = std.Thread.getCurrentId();
+        for (self.lanes) |*each| if (each.role == role and each.thread.load(.acquire) == id) {
+            assert(each.count == 0);
+            each.thread.store(0, .release);
+        };
+    }
+
     /// `length` bytes on top of the calling thread's lane.
     pub fn take(self: *Staging, role: Role, length: usize) []u8 {
         const own = self.lane(role);

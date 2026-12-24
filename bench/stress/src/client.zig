@@ -122,6 +122,10 @@ pub const Client = struct {
                         try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).pong()).id(id)).finish(), codec.compressed);
                     } else if (header.id == Protocol.play.toClient.packetId(.forget_level_chunk)) {
                         self.unloads += 1;
+                    } else if (header.id == Protocol.play.toClient.packetId(.start_configuration)) {
+                        // As a server that reloads takes its players back.
+                        try send(&writer.interface, (try Protocol.play.toServer.write(&packet).configuration_acknowledged()).finish(), codec.compressed);
+                        phase = .configuration;
                     } else if (header.id == Protocol.play.toClient.packetId(.disconnect)) return;
                 },
             }
