@@ -744,8 +744,15 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
 
         /// Part of a frame, the last of it if `ends`: until then, no control output goes.
         pub fn writePlayPart(self: *Self, io: std.Io, handle: network.Handle, bytes: []const u8, ends: bool) void {
-            assert(bytes.len <= self.playRoom(handle).?);
             const connection = &self.connections[handle.index];
+            // The caller asked `playRoom` just now. Asking again for every recipient of every
+            // packet was a quarter of the network thread at 1,024 players: only what the copy
+            // relies on is checked here.
+            assert(connection.handle != null and std.meta.eql(connection.handle.?, handle));
+            if (connection.spooling)
+                assert(bytes.len <= self.config.settings.max_pending_wire_bytes - connection.saved_output.length)
+            else
+                assert(connection.output_write -% connection.output_read + bytes.len <= self.config.settings.output_bytes);
             connection.output_split = !ends;
             if (bytes.len == 0) return;
             if (connection.spooling) {
