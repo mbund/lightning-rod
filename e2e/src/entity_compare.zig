@@ -17,7 +17,8 @@
 //! with a tolerance, a relative move's rounding puts it on no tick of the server's, and it anchors to
 //! the tick its clock says. A teleport that catches a client up puts it where its class's model has
 //! it, within the tolerance of the server's and on none of its ticks, and it anchors to the tick
-//! nearest it. From there each of the client's ticks must equal the server's next. A
+//! nearest it from the entity's last anchor on, as a catch-up never goes back. From there each of
+//! the client's ticks must equal the server's next. A
 //! motion packet changes how it moves, not when, so its stretch goes on; any other packet for it ends
 //! the stretch.
 const std = @import("std");
@@ -173,11 +174,12 @@ pub const Server = struct {
         return best;
     }
 
-    /// The tick whose place was nearest a state's, on the axis furthest apart.
-    fn nearest(self: *const Server, id: i32, state: State) ?Timed {
+    /// The tick from `from` on whose place was nearest a state's, on the axis furthest apart.
+    fn nearest(self: *const Server, id: i32, state: State, from: u64) ?Timed {
         const list = self.by_id.get(id) orelse return null;
         var best: ?Timed = null;
         for (list.items) |item| {
+            if (item.tick < from) continue;
             if (best == null or item.state.distance(state) < best.?.state.distance(state)) best = item;
         }
         return best;
@@ -257,6 +259,8 @@ pub fn compare(allocator: std.mem.Allocator, server: *const Server, client: []co
     var stretches: std.AutoHashMapUnmanaged(i32, Stretch) = .empty;
     defer stretches.deinit(allocator);
     var offset: ?i64 = null;
+    var last_anchored: std.AutoHashMapUnmanaged(i32, u64) = .empty;
+    defer last_anchored.deinit(allocator);
     var lines = std.mem.tokenizeScalar(u8, finished(client), '\n');
     while (lines.next()) |line| switch (try parseClient(line)) {
         .packet => |packet| {
@@ -284,20 +288,22 @@ pub fn compare(allocator: std.mem.Allocator, server: *const Server, client: []co
             // Moved by a rounded delta, it is near the server's and on none of its ticks. Caught up
             // exactly, as after its client drifted, it is where its class's model has it, which is
             // within the tolerance of the entity but on none of its ticks either: it anchors to the
-            // tick nearest it, as the clock it drifted from no longer says which.
+            // tick nearest it, as the clock it drifted from no longer says which, and never one before
+            // the entity's last anchor: a catch-up puts it where it is now, not where it was.
             const server_tick: ?u64 = held orelse if (tolerance) |allowed| switch (packet.kind) {
                 .moved => if (near) |at| server.holdingWithin(packet.id, packet.state, at) else null,
-                .exact => if (server.nearest(packet.id, packet.state)) |closest| if (closest.state.within(packet.state, allowed)) closest.tick else null else null,
+                .exact => if (last_anchored.get(packet.id)) |from| if (server.nearest(packet.id, packet.state, from)) |closest| if (closest.state.within(packet.state, allowed)) closest.tick else null else null else null,
                 else => null,
             } else null;
             if (previous) |entry| try settle(allocator, &report, server, entry.value, .{ .state = packet.state, .moved = packet.kind == .moved }, limit);
             const anchored = server_tick orelse {
                 report.unmatched += 1;
-                if (report.misses.items.len < limit) try report.misses.append(allocator, .{ .id = packet.id, .client_tick = packet.tick, .kind = packet.kind, .client = packet.state, .near = near, .nearest = server.nearest(packet.id, packet.state) });
+                if (report.misses.items.len < limit) try report.misses.append(allocator, .{ .id = packet.id, .client_tick = packet.tick, .kind = packet.kind, .client = packet.state, .near = near, .nearest = server.nearest(packet.id, packet.state, 0) });
                 continue;
             };
             if (offset == null) offset = @as(i64, @intCast(anchored)) - @as(i64, @intCast(packet.tick));
             try stretches.put(allocator, packet.id, .{ .client_tick = packet.tick, .server_tick = anchored });
+            try last_anchored.put(allocator, packet.id, anchored);
         },
         .removed => |removed| if (stretches.fetchRemove(removed.id)) |entry| try settle(allocator, &report, server, entry.value, null, limit),
         .tick => |seen| {
@@ -423,14 +429,16 @@ test "a client that steps as the server does matches from its anchor on, and one
     try std.testing.expectEqual(@as(u64, 3), report.divergences.items[0].after);
 }
 
-test "a teleport where a model has it anchors within the tolerance to the tick nearest it, and held exactly matches none" {
+test "a teleport where a model has it anchors within the tolerance to the tick nearest it from the entity's last anchor on" {
     const allocator = std.testing.allocator;
     var server = try serverFalling(allocator);
     defer server.deinit(allocator);
     var client: std.ArrayList(u8) = .empty;
     defer client.deinit(allocator);
     var buffer: [256]u8 = undefined;
-    // Caught up a thousandth of a block off tick 11, then stepping on as the server did.
+    // Sent exactly at tick 10, then caught up a thousandth of a block off tick 11, then stepping on
+    // as the server did.
+    try anchor(allocator, &client, 99, falling[0]);
     try anchor(allocator, &client, 100, .{ 0, 69.961, 0, 0, -0.0792, 0, 0 });
     try client.appendSlice(allocator, traced(&buffer, "t ", 101, 5, .{ 0, 69.881, 0, 0, -0.1176, 0, 0 }));
     try client.appendSlice(allocator, traced(&buffer, "t ", 102, 5, falling[3]));
@@ -439,15 +447,32 @@ test "a teleport where a model has it anchors within the tolerance to the tick n
     try std.testing.expectEqual(@as(u64, 0), within.unmatched);
     try std.testing.expectEqual(@as(u64, 2), within.compared);
     try std.testing.expectEqual(@as(u64, 0), within.strayed);
+    // Held exactly, it matches no tick.
     var exact = try compare(allocator, &server, client.items, 8, null);
     defer exact.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 1), exact.unmatched);
     try std.testing.expectEqual(@as(usize, 1), exact.misses.items.len);
     try std.testing.expectEqual(@as(u64, 11), exact.misses.items[0].nearest.?.tick);
-    // Further off than the tolerance, it matches nothing there either.
+    // Further off than the tolerance, it matches nothing either.
     client.clearRetainingCapacity();
+    try anchor(allocator, &client, 99, falling[0]);
     try anchor(allocator, &client, 100, .{ 0, 69.5, 0, 0, -0.0792, 0, 0 });
     var far = try compare(allocator, &server, client.items, 8, 1.0 / 16.0);
     defer far.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 1), far.unmatched);
+    // Where the entity stood before its last anchor, it matches nothing: at rest from tick 13 on,
+    // it was never put back to tick 11.
+    client.clearRetainingCapacity();
+    try anchor(allocator, &client, 99, falling[3]);
+    try anchor(allocator, &client, 100, .{ 0, 69.961, 0, 0, -0.0792, 0, 0 });
+    var old = try compare(allocator, &server, client.items, 8, 1.0 / 16.0);
+    defer old.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), old.unmatched);
+    try std.testing.expectEqual(@as(u64, 11), old.misses.items[0].nearest.?.tick);
+    // Nor does one with no anchor before it.
+    client.clearRetainingCapacity();
+    try anchor(allocator, &client, 100, .{ 0, 69.961, 0, 0, -0.0792, 0, 0 });
+    var first = try compare(allocator, &server, client.items, 8, 1.0 / 16.0);
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), first.unmatched);
 }
