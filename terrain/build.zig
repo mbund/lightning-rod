@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const lighting_load_module = b.createModule(.{ .root_source_file = b.path("src/lighting_load.zig"), .target = target, .optimize = optimize });
     for (lighting_bench_module.import_table.keys(), lighting_bench_module.import_table.values()) |name, dependency| lighting_load_module.addImport(name, dependency);
     // The streaming tests over a client model, apart from the tests of the files they import.
-    const streaming_tests = b.addTest(.{ .root_module = lighting_load_module, .filters = if (filter) |value| &.{value} else &.{ "cold lighting streams", "edited light", "a column larger than a page", "a stalled flood", "players due a view", "a player joining where", "a player joining beside", "a player sent light that trails", "a section shown a player", "a block changed on a column border", "columns that leave memory", "a player who joins while a block changes" } });
+    const streaming_tests = b.addTest(.{ .root_module = lighting_load_module, .filters = if (filter) |value| &.{value} else &.{ "cold lighting streams", "edited light", "a column larger than a page", "a stalled flood", "players due a view", "a flood goes on", "a long pass has many floods", "a player joining where", "a player joining beside", "a player sent light that trails", "a section shown a player", "a block changed on a column border", "columns that leave memory", "a player who joins while a block changes" } });
     test_step.dependOn(&b.addRunArtifact(streaming_tests).step);
     const benchmark_lighting = b.step("bench-lighting", "Measure deterministic lighting pipeline operation counts");
     benchmark_lighting.dependOn(&lighting_bench_run.step);

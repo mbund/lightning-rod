@@ -1015,6 +1015,8 @@ pub const Streaming = struct {
     awaited_count: usize = 0,
     awaited_pass: u64 = 0,
     passes: u64 = 0,
+    /// When the terrain thread began the pass under way. Null where each step is run alone.
+    pass_began: ?std.Io.Timestamp = null,
     setup_players: lightning_rod.system.IndexSet,
     publication_players: lightning_rod.system.IndexSet,
     /// Players waiting for a view, and of them those to look over: all but whose start waits for its flood.
@@ -1570,9 +1572,10 @@ pub const Streaming = struct {
         const mail = self.light_mail;
         const epoch = self.epoch;
         const sent = try self.sendBatch(io, turn.operations);
+        const flooded = try self.floods(turn.operations);
         // Mail taken is light owed that the light step sends, as is light owed that a send under
         // the tick before voided, which the epoch taken now lets it send again.
-        const progressed = sent or self.misses_counted != misses or self.light_mail != mail or (self.epoch != epoch and !self.lightSettled());
+        const progressed = sent or flooded or self.misses_counted != misses or self.light_mail != mail or (self.epoch != epoch and !self.lightSettled());
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
@@ -2137,7 +2140,6 @@ pub const Streaming = struct {
                 break;
             }
             if (self.tile != null and !self.tile_watch.unchanged()) self.releaseTile();
-            if (selected == null and !setup_progress) progressed = try self.flood(batch_limit) or progressed;
             if (selected == null) selected = self.nextTileColumn();
             if (self.tile == null and !setup_progress) {
                 for (0..self.background_players.count) |offset| {
@@ -4445,9 +4447,23 @@ pub const Streaming = struct {
         return .{ .index = best orelse return null, .waits = first.waits };
     }
 
-    /// Goes on with one flood, or begins the next, so sends take their turn between floods. One that
-    /// waits on what it named makes way for one that does not, and starts again after: what it
-    /// learned stays. Answers whether a flood went on, so a pass that only did that is not idle.
+    /// The floods of a pass, after its sends. One goes on whatever else the pass did, then more for
+    /// as long as all before them took, so floods and the rest each have half the thread at least
+    /// while both have work. Answers whether any went on.
+    fn floods(self: *Streaming, maximum_batches: usize) !bool {
+        const began = std.Io.Clock.now(.awake, self.io);
+        const share = if (self.pass_began) |pass| pass.durationTo(began).nanoseconds else 0;
+        var progressed = false;
+        while (try self.flood(maximum_batches)) {
+            progressed = true;
+            if (began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds >= share) break;
+        }
+        return progressed;
+    }
+
+    /// Goes on with one flood, or begins the next. One that waits on what it named makes way for
+    /// one that does not, and starts again after: what it learned stays. Answers whether a flood went
+    /// on, so a pass that only did that is not idle.
     fn flood(self: *Streaming, maximum_batches: usize) !bool {
         assert(maximum_batches > 0 and maximum_batches <= batch_max);
         if (!self.config.occlusion) return false;

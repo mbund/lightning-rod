@@ -24,6 +24,8 @@ pub const Terrain = struct {
     }
 
     pub fn poll(self: *Terrain) !void {
+        self.streaming.pass_began = std.Io.Clock.now(.awake, self.io);
+        defer self.streaming.pass_began = null;
         var progressed = false;
         for (std.enums.values(Step)) |which| {
             if (which == .count and progressed) continue;

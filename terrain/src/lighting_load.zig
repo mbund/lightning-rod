@@ -790,130 +790,229 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     try std.testing.expect(streaming.flood_waiting != null);
 }
 
-/// The terrain passes until every player has the view from where their head is, each time once every
-/// one is due at the same tick: arriving, then together in one place, then each in a place of their
-/// own, then with a block changed that no view goes through.
-const ViewWait = struct { passes: usize, floods: u64 };
-const ViewWaits = struct { arriving: ViewWait, together: ViewWait, apart: ViewWait, kept: ViewWait };
+/// Players whose views are floods of one server, each terrain step of a pass run by the test.
+fn Viewers(comptime count: usize) type {
+    return struct {
+        const Self = @This();
 
-fn viewWaits(comptime count: usize) !ViewWaits {
-    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
-    defer deterministic.deinit();
-    const io = deterministic.io();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
-    defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "view-waits", .io_mode = .standard });
-    defer store.deinit();
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
-    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true };
-    const world = try dimensions.create(.{ .name = "test:views", .dimension = dimension });
-    var catalog = try protocols.Default.init(allocator);
-    defer catalog.deinit(allocator);
-    var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &catalog.values });
-    defer {
-        if (service.tick_active) service.endTick(false);
-        var remaining = service.outputBatch();
-        while (remaining.next()) |_| {}
-        service.deinit();
-    }
-    var player_records: [count]Players.Player = undefined;
-    for (&player_records, 0..) |*player, index| {
-        player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 71, .z = 8.5 }, .protocol = catalog.values[0].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-    }
-    var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
-    try players.initIndexes(allocator);
-    try players.rebuildIndexes();
-    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
-    var source: Scene = .{};
-    terrain.setSource(chunks.Source.init(&source, Scene.read));
-    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
-    const block_properties = try test_blocks.vanilla(allocator);
-    const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions });
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = lighting });
-    defer service.unsubscribeOutput(streaming.changed);
-    defer terrain.unsubscribeReady(streaming.changed);
-    terrain.attach();
-    defer terrain.stop();
-    const Run = struct {
-        server: *sessions.Service,
-        streams: *Streaming,
-        store: *chunks.Chunks,
+        deterministic: DeterministicIo,
+        arena: std.heap.ArenaAllocator,
+        registry: metrics.Registry,
+        store: storage.Store,
+        catalog: protocols.Default,
+        sink: Sink,
+        service: *sessions.Service,
+        records: [count]Players.Player,
+        players: Players,
+        source: Scene,
+        world: u32,
+        terrain: *chunks.Chunks,
+        streaming: *Streaming,
 
-        /// Every terrain step once.
-        fn pass(self: @This()) !void {
-            while (try self.store.generation.processOne(std.testing.io)) {}
-            try self.store.poll();
-            for (std.enums.values(Streaming.Produce)) |stage| _ = try self.streams.produce(stage);
-            _ = try self.streams.send(std.testing.io);
-            self.take();
+        fn init(self: *Self) !void {
+            self.deterministic = try .init(std.testing.allocator, .{});
+            errdefer self.deterministic.deinit();
+            const io = self.deterministic.io();
+            self.arena = .init(std.testing.allocator);
+            errdefer self.arena.deinit();
+            const allocator = self.arena.allocator();
+            self.registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+            errdefer self.registry.deinit();
+            self.store = try storage.Store.init(std.testing.allocator, io, .{ .path = "viewers", .io_mode = .standard });
+            errdefer self.store.deinit();
+            const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try self.store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+            self.world = try dimensions.create(.{ .name = "test:views", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true } });
+            self.catalog = try protocols.Default.init(allocator);
+            self.sink = .{};
+            self.service = try sessions.Service.init(allocator, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &self.catalog.values });
+            errdefer self.service.deinit();
+            for (&self.records, 0..) |*player, index| {
+                player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = self.world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 71, .z = 8.5 }, .protocol = self.catalog.values[0].number };
+                self.service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+            }
+            self.players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = self.world, .records = &self.records, .dig_handlers = &.{} };
+            try self.players.initIndexes(allocator);
+            try self.players.rebuildIndexes();
+            self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = try self.store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+            self.source = .{};
+            self.terrain.setSource(chunks.Source.init(&self.source, Scene.read));
+            const encoding = try packets.Packets.init(allocator, .{ .sessions = self.service });
+            const properties = try test_blocks.vanilla(allocator);
+            const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = dimensions });
+            self.streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &self.registry, .players = &self.players, .chunks = self.terrain, .sessions = self.service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = properties, .lighting = lighting });
+            self.terrain.attach();
+        }
+
+        fn deinit(self: *Self) void {
+            self.terrain.stop();
+            self.terrain.unsubscribeReady(self.streaming.changed);
+            self.service.unsubscribeOutput(self.streaming.changed);
+            if (self.service.tick_active) self.service.endTick(false);
+            var remaining = self.service.outputBatch();
+            while (remaining.next()) |_| {}
+            self.service.deinit();
+            self.catalog.deinit(self.arena.allocator());
+            self.store.deinit();
+            self.registry.deinit();
+            self.arena.deinit();
+            self.deterministic.deinit();
+        }
+
+        /// Every terrain step once. The packets it sent.
+        fn pass(self: *Self) !usize {
+            while (try self.terrain.generation.processOne(std.testing.io)) {}
+            try self.terrain.poll();
+            for (std.enums.values(Streaming.Produce)) |stage| _ = try self.streaming.produce(stage);
+            _ = try self.streaming.send(std.testing.io);
+            var taken = self.service.outputBatch();
+            var sent: usize = 0;
+            while (taken.next()) |packet| : (sent += 1) self.streaming.clientsTook(packet);
+            return sent;
+        }
+
+        fn tick(self: *Self) void {
+            self.service.beginTick();
+            self.streaming.endTick(true);
+            self.service.endTick(true);
         }
 
         /// Ticks, with a pass in each gap, until each player's stream sent its whole view.
-        fn settle(self: @This()) !void {
+        fn settle(self: *Self) !void {
             for (0..4096) |_| {
                 self.tick();
-                try self.pass();
-                if (!self.streams.pending and self.seeing()) return;
+                _ = try self.pass();
+                if (!self.streaming.pending and self.seeing() == count) return;
             }
             return error.NeverSettled;
         }
 
-        fn tick(self: @This()) void {
-            self.server.beginTick();
-            self.streams.endTick(true);
-            self.server.endTick(true);
+        fn sees(self: *const Self, index: usize) bool {
+            return self.streaming.sources[index].known and self.streaming.geometry.ready(index);
         }
 
-        fn take(self: @This()) void {
-            var taken = self.server.outputBatch();
-            while (taken.next()) |packet| self.streams.clientsTook(packet);
-        }
-
-        fn seeing(self: @This()) bool {
-            for (self.streams.sources[0..count], 0..) |source_, index| if (!source_.known or !self.streams.geometry.ready(index)) return false;
-            return true;
+        fn seeing(self: *const Self) usize {
+            var result: usize = 0;
+            for (0..count) |index| result += @intFromBool(self.sees(index));
+            return result;
         }
 
         /// The passes after a tick until everyone sees.
-        fn passes(self: @This()) !ViewWait {
-            const before = self.streams.geometry.completed;
+        fn passes(self: *Self) !ViewWait {
+            const before = self.streaming.geometry.completed;
             self.tick();
             for (0..count + 256) |sent| {
-                if (sent != 0 and self.seeing()) return .{ .passes = sent, .floods = self.streams.geometry.completed - before };
-                try self.pass();
+                if (sent != 0 and self.seeing() == count) return .{ .passes = sent, .floods = self.streaming.geometry.completed - before };
+                _ = try self.pass();
             }
             return error.NeverSeen;
         }
     };
-    const run: Run = .{ .server = service, .streams = streaming, .store = terrain };
+}
+
+/// Puts a player in one of three sections in a row that are only theirs, so none shares a flood.
+fn putViewer(player: *Players.Player, index: usize, at: usize) void {
+    player.position = .{ .x = @floatFromInt(16 * (3 * (index % 4) + at) + 8), .y = @floatFromInt(16 * (index / 4 % 8) + 8), .z = @floatFromInt(16 * (index / 32) + 8) };
+}
+
+const ViewWait = struct { passes: usize, floods: u64 };
+const ViewWaits = struct { arriving: ViewWait, together: ViewWait, apart: ViewWait, kept: ViewWait };
+
+/// The terrain passes until every player has the view from where their head is, each time once every
+/// one is due at the same tick: arriving, then together in one place, then each in a place of their
+/// own, then with a block changed that no view goes through.
+fn viewWaits(comptime count: usize) !ViewWaits {
+    const viewers = try std.testing.allocator.create(Viewers(count));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init();
+    defer viewers.deinit();
     var waits: ViewWaits = undefined;
-    try run.settle();
+    try viewers.settle();
     // Beside a block a flood begins where the head is, and not from the whole section.
-    try terrain.setBlock(world, .{ .x = 8, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
-    try run.settle();
+    try viewers.terrain.setBlock(viewers.world, .{ .x = 8, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
+    try viewers.settle();
     // The frames around it are made again first, so nothing below waits for one.
-    for (&player_records) |*player| player.position.y = 67;
-    _ = try run.passes();
-    try run.settle();
+    for (&viewers.records) |*player| player.position.y = 67;
+    _ = try viewers.passes();
+    try viewers.settle();
     // Everyone's client comes anew where the terrain is known.
-    for (&player_records) |*player| player.life += 1;
-    waits.arriving = try run.passes();
-    try run.settle();
-    for (&player_records) |*player| player.position.y = 75;
-    waits.together = try run.passes();
-    try run.settle();
+    for (&viewers.records) |*player| player.life += 1;
+    waits.arriving = try viewers.passes();
+    try viewers.settle();
+    for (&viewers.records) |*player| player.position.y = 75;
+    waits.together = try viewers.passes();
+    try viewers.settle();
     // Each head in a cell of its own, 4 blocks from the next, in the one section so none is fast.
-    for (&player_records, 0..) |*player, index| player.position = .{ .x = 2.5 + 4 * @as(f64, @floatFromInt(index % 4)), .y = 64 + 4 * @as(f64, @floatFromInt(index / 16)), .z = 2.5 + 4 * @as(f64, @floatFromInt(index / 4 % 4)) };
-    waits.apart = try run.passes();
-    try run.settle();
-    try terrain.setBlock(world, .{ .x = 9, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
-    waits.kept = try run.passes();
+    for (&viewers.records, 0..) |*player, index| player.position = .{ .x = 2.5 + 4 * @as(f64, @floatFromInt(index % 4)), .y = 64 + 4 * @as(f64, @floatFromInt(index / 16)), .z = 2.5 + 4 * @as(f64, @floatFromInt(index / 4 % 4)) };
+    waits.apart = try viewers.passes();
+    try viewers.settle();
+    try viewers.terrain.setBlock(viewers.world, .{ .x = 9, .y = 79, .z = 8 }, game_data.registry.block_stone_default_state);
+    waits.kept = try viewers.passes();
     return waits;
+}
+
+test "a flood goes on in every pass while players cross column borders and are sent columns" {
+    const count = 64;
+    const viewers = try std.testing.allocator.create(Viewers(count));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init();
+    defer viewers.deinit();
+    // Each in a section of their own of three in a row, which they go round, so none shares a flood.
+    var place: [count]usize = @splat(0);
+    // Once round, so the terrain is known in every place.
+    for (0..3) |round| {
+        for (&viewers.records, 0..) |*player, index| putViewer(player, index, (round + 1) % 3);
+        try viewers.settle();
+    }
+    // Every pass a player in four crosses, and every player crosses each four passes.
+    const passes = 4 * count;
+    const before = viewers.streaming.geometry.completed;
+    var unseeing: [count]usize = @splat(0);
+    var longest: usize = 0;
+    var sent: usize = 0;
+    for (0..passes) |turn| {
+        for (&viewers.records, &place, 0..) |*player, *at, index| if (index % 4 == turn % 4) {
+            at.* = (at.* + 1) % 3;
+            putViewer(player, index, at.*);
+        };
+        viewers.tick();
+        sent += @intFromBool(try viewers.pass() != 0);
+        for (&unseeing, 0..) |*waited, index| {
+            waited.* = if (viewers.sees(index)) 0 else waited.* + 1;
+            longest = @max(longest, waited.*);
+        }
+    }
+    const floods = viewers.streaming.geometry.completed - before;
+    try std.testing.expect(floods >= passes - 1);
+    try std.testing.expect(longest <= count);
+    try std.testing.expectEqual(passes, sent);
+}
+
+test "a long pass has many floods, for as long as the rest of it took and no longer" {
+    const count = 64;
+    const viewers = try std.testing.allocator.create(Viewers(count));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init();
+    defer viewers.deinit();
+    // Once in each place, so the terrain is known in both, then everyone is due where none shares.
+    for ([_]usize{ 1, 0 }) |at| {
+        for (&viewers.records, 0..) |*player, index| putViewer(player, index, at);
+        try viewers.settle();
+    }
+    for (&viewers.records, 0..) |*player, index| putViewer(player, index, 1);
+    viewers.tick();
+    // The clock moves by a nanosecond when read, which is once a flood at least.
+    const long = 16;
+    const before = viewers.streaming.geometry.completed;
+    const began = viewers.deterministic.elapsed;
+    viewers.streaming.pass_began = .{ .nanoseconds = began - long };
+    _ = try viewers.pass();
+    viewers.streaming.pass_began = null;
+    const floods = viewers.streaming.geometry.completed - before;
+    const took: u64 = @intCast(viewers.deterministic.elapsed - began);
+    try std.testing.expect(floods > 1);
+    try std.testing.expect(floods < count);
+    // They took what the pass took before them, and one flood more at most.
+    try std.testing.expect(floods <= long + took);
 }
 
 test "players due a view at once each have it in a pass where it can be shared or kept, and in the passes of their own floods where not" {
