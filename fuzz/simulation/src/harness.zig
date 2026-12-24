@@ -507,7 +507,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             return false;
         }
         if (onItsWay(server, streamsAt(streaming) != streams, handles[0..count], taken[0..count], unanswered[0..unanswered_count], settled)) continue;
-        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.wanted_count });
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.asked_count });
         return false;
     }
     // A tile at a time, the columns of each read from one solve: the first column of a tile met
@@ -546,7 +546,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
 fn idleBesideWork(server: *Server) ?[]const u8 {
     if (server.terrain.chunks.column_loader) |loader| for (loader.slots) |slot| if (slot.state == .asked) return "blocks asked for";
     const memory = server.terrain.streaming.deps.lighting.memory.?;
-    if (memory.op_count != 0 or memory.working_count != 0) return "light asked for";
+    if (memory.readable() != 0 or memory.working_count != 0) return "light asked for";
     return null;
 }
 
@@ -555,7 +555,6 @@ fn idleBesideWork(server: *Server) ?[]const u8 {
 /// waits on nothing, and that is the stall this check is for. What counts, and what answers it:
 /// - columns the blocks asked for: the terrain thread's next steps;
 /// - answers memory made: the next tick takes them;
-/// - light a tile kept since: the next tick lights it;
 /// - a tile held for light: the next tick hands it;
 /// - light handed and ready: the terrain thread makes its frames in its next steps;
 /// - frames answered for the terrain thread: its next steps read them;
@@ -572,8 +571,6 @@ fn onItsWay(server: *Server, streams_moved: bool, handles: []const sessions.Hand
     const memory = lighting.memory.?;
     if (server.simulation.get(vanilla.WorldBlocks).asked_count != 0) return true;
     if (memory.results.count != 0 or lighting.held != null) return true;
-    const kept = lighting.tiles_kept.load(.acquire);
-    for (memory.asked[0..memory.asked_count]) |asked| if (!asked.waiting or asked.kept != kept) return true;
     for (memory.handover.entries[0..memory.handover.count]) |entry| if (entry.ready) return true;
     for (memory.requests[0..memory.request_count]) |request| if (request.answer != .asked) return true;
     for (unanswered) |entry| if (entry.since == tick) return true;

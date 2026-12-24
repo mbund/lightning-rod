@@ -193,6 +193,9 @@ pub const WorldBlocks = struct {
     nearest: Nearest = .{},
     asked: []Asked,
     asked_count: usize = 0,
+    /// The rows whose blocks came this tick, in order.
+    came: []u32,
+    came_count: usize = 0,
     /// Rows to ask for, a list for each distance from whoever wants them, oldest first in each: the
     /// nearest are asked for first, so each player's nearest columns come before anyone's further
     /// ones, those that went since among them.
@@ -247,6 +250,8 @@ pub const WorldBlocks = struct {
     /// blocks can be read there.
     pub const StoringHook = struct {
         context: *anyopaque,
+        /// The tick began, the blocks that came taken and nothing set yet.
+        began: *const fn (*anyopaque) void,
         /// The changes listed since are about to be written.
         changes: *const fn (*anyopaque) void,
         /// A block set where nothing is in memory, in no list of changes, is about to be written.
@@ -280,6 +285,7 @@ pub const WorldBlocks = struct {
             .rows = try allocator.alloc(Row, capacity),
             .loader = try .init(allocator, deps.chunks, configuration.loads),
             .asked = try allocator.alloc(Asked, configuration.loads),
+            .came = try allocator.alloc(u32, configuration.loads),
             .client = try deps.chunks.simulation(1),
             .wanted_next = try allocator.alloc(u32, capacity),
             .wanted_first = try allocator.alloc(u32, distances),
@@ -390,6 +396,11 @@ pub const WorldBlocks = struct {
     /// Whether the blocks of a row's column are in memory.
     pub fn thereRow(self: *const WorldBlocks, row: u32) bool {
         return self.rows[row].state == .there;
+    }
+
+    /// How far a row's column was from the nearest who wants it, as it began to be wanted.
+    pub fn distanceOf(self: *const WorldBlocks, row: u32) u16 {
+        return self.rows[row].distance;
     }
 
     /// Whether a column's blocks are in memory.
@@ -788,6 +799,7 @@ pub const WorldBlocks = struct {
             self.want(change.row);
         }
         try self.arrive();
+        if (self.storing_hook) |hook| hook.began(hook.context);
         self.ask();
     }
 
@@ -841,6 +853,7 @@ pub const WorldBlocks = struct {
     /// Takes the columns that arrived, and records which. A replayed tick takes those its record
     /// names, as they come.
     fn arrive(self: *WorldBlocks) !void {
+        self.came_count = 0;
         const inputs = self.deps.inputs;
         if (inputs.replaying()) {
             while (inputs.take(.blocks)) |named| {
@@ -885,6 +898,8 @@ pub const WorldBlocks = struct {
         if (version != loaded.version) return error.ReplayDiverged;
         try self.keep(asked.row, loaded);
         row.state = .there;
+        self.came[self.came_count] = asked.row;
+        self.came_count += 1;
         self.deps.domains.blocksCame(asked.row);
     }
 

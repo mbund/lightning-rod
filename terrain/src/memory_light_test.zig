@@ -684,7 +684,7 @@ test "light that comes beside an edit whose patch was put off waits for the patc
     try testing.expect(put_off >= 3 and !lit_before_patched);
 }
 
-test "light read before an edit near its column is not loaded in the edit's tick" {
+test "light read before an edit near its column is loaded in the edit's tick, the edit patched over it" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
@@ -693,15 +693,45 @@ test "light read before an edit near its column is not loaded in the edit's tick
     // The tiles column 4 reads are prepared before it comes, so its light is read at once.
     for ([_]i32{ -4, 0, 4 }) |z| try testing.expect(try fixture.bake(4, z));
     fixture.place(1, 0);
-    try fixture.tick();
-    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    // Ticks until its light is read, and waits for the next tick to take it.
+    const beside = for (0..8) |_| {
+        try fixture.tick();
+        const row = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+        const results = fixture.memory().results;
+        if (for (results.entries[0..results.count]) |entry| {
+            if (entry.op.row == row) break true;
+        } else false) break row;
+    } else return error.TestLightNeverRead;
     try testing.expect(beside != none and !fixture.memory().light.isLit(beside));
-    // Its light is read, of the blocks before this edit beside it.
+    // Its light is read, of the blocks before this edit beside it, set as a tick sets blocks.
+    fixture.domains.update();
+    try fixture.blocks.tick();
     try fixture.blocks.set(0, &.{.{ .position = .{ .x = 63, .y = 30, .z = 8 }, .state = state("minecraft:glowstone") }}, .{});
-    try fixture.tick();
-    try testing.expect(!fixture.memory().light.isLit(beside));
+    fixture.service.finishTick();
+    try testing.expect(fixture.memory().light.isLit(beside));
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a tile the tick waits on is passed over while its window generates" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 20);
+    defer fixture.deinit();
+    fixture.producing = false;
+    fixture.place(0, 0);
+    fixture.placePlayer(1, 40, 0);
+    for (0..16) |_| try fixture.tick();
+    // Its blocks are here, those around its tile not: solving it asks for them.
+    const first = (try fixture.service.waitingTile()) orelse return error.TestNothingWaits;
+    for (0..8) |_| {
+        if (try fixture.service.prepareTile(0, first.x, first.z, fixture.dimension, .{}) == .generating) break;
+    } else return error.TestNotGenerating;
+    const next = (try fixture.service.waitingTile()) orelse return error.TestNothingWaits;
+    try testing.expect(!std.meta.eql(first, next));
+    // Its turn comes back once they are.
+    while (try fixture.terrain.generation.processOne(fixture.database.io)) {}
+    try fixture.terrain.poll();
+    try testing.expectEqual(first, (try fixture.service.waitingTile()).?);
 }
 
 /// Walls of stone, but for a corridor at y = 20: from a lamp's cell in column 3, 0 east into
@@ -839,7 +869,7 @@ test "a read that finds no frame for a column edited every tick is handed its li
     // The blocks hold every page but those they keep to ask for a column and those light keeps for
     // columns on their way: none is left that light handed for frames could take.
     const pool = &fixture.blocks.pool;
-    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.in_flight + 1) * memory_light.column_pages + 1) _ = try pool.take();
+    while (pool.freeCount() > fixture.blocks.keptPages() + (memory_light.arrivals + 1) * memory_light.column_pages + 1) _ = try pool.take();
     fixture.handed_count = 0;
     var answered: ?usize = null;
     for (0..8) |tick| {

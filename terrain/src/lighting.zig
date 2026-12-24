@@ -984,7 +984,7 @@ pub const Lighting = struct {
                     self.tiles_wasted += 1;
                     return .{ .tile = .dirty };
                 }
-                _ = self.tiles_kept.fetchAdd(1, .release);
+                self.tellKept(copied.world, copied.x, copied.z);
                 return .{ .tile = .kept };
             },
             .spliced => |done| {
@@ -1012,7 +1012,7 @@ pub const Lighting = struct {
                 if (kept) {
                     self.handedKept(handed.handed.reason);
                     if (released == .trailing) self.trailing_frames.add(1);
-                    _ = self.tiles_kept.fetchAdd(1, .release);
+                    self.tellKept(key.world, key.x, key.z);
                 }
                 return .{ .handed = .{ .column = column, .kept = kept } };
             },
@@ -1373,9 +1373,15 @@ pub const Lighting = struct {
             self.handedKept(handed.reason);
             self.frames_spliced += 1;
             if (released == .trailing) self.trailing_frames.add(1);
-            _ = self.tiles_kept.fetchAdd(1, .release);
+            self.tellKept(column.world, column.x, column.z);
         }
         return kept;
+    }
+
+    /// Frames of the tile a column is in were kept.
+    fn tellKept(self: *Lighting, world: u32, x: i32, z: i32) void {
+        _ = self.tiles_kept.fetchAdd(1, .release);
+        if (self.memory) |memory| memory.framed(world, x, z);
     }
 
     /// Simulation thread. Skylight is raw propagation light. Time and weather belong to the caller.
@@ -1506,16 +1512,26 @@ pub const Lighting = struct {
     }
 
     /// Terrain thread. A tile not prepared for its blocks as they are, of a column the tick waits on
-    /// for its light, by its first column.
+    /// for its light, the nearest first, by its first column. Those prepared since are read again.
     pub fn waitingTile(self: *Lighting) !?chunks.Light.Column {
         const memory = self.memory orelse return null;
-        var keys: [memory_light.in_flight]memory_light.Key = undefined;
-        for (memory.waitingColumns(&keys)) |key| {
+        var last: ?chunks.Light.Column = null;
+        var at: usize = 0;
+        while (memory.unframedAt(at)) |key| {
+            at += 1;
             const dimension = (self.deps.worlds.get(key.world) orelse continue).dimension;
             const origin: chunks.Light.Column = .{ .world = key.world, .x = key.x - @mod(key.x, tile), .z = key.z - @mod(key.z, tile) };
+            if (last != null and std.meta.eql(last.?, origin)) continue;
+            last = origin;
             // Its frame comes from light handed for it.
             if (memory.handedIn(origin.world, origin.x, origin.z, tile)) continue;
-            if (try self.windowGenerating(origin.world, origin.x, origin.z) or !try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
+            // Those behind one being generated go on without it.
+            if (try self.windowGenerating(origin.world, origin.x, origin.z)) continue;
+            if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
+            // Prepared since. Its columns leave the list, which is walked again.
+            memory.framed(origin.world, origin.x, origin.z);
+            last = null;
+            at = 0;
         }
         return null;
     }

@@ -233,6 +233,8 @@ pub const Setup = struct {
     turns: Turns = .both,
     /// The entities' memory besides what players take, in place of the default.
     entity_memory: ?usize = null,
+    /// The memory of the blocks and light the tick reads, in place of what every player apart takes.
+    block_memory: ?usize = null,
 };
 
 /// Which of the threads beside the tick take turns between ticks. One left out still runs whenever
@@ -330,7 +332,7 @@ pub const Server = struct {
             lightning_rod.plugin.replace(vanilla.plugins(), .{
                 lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
                 lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
-                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = block_memory, .blocks_of = game_data.registry.block_state_to_block }),
+                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = options.block_memory orelse block_memory, .blocks_of = game_data.registry.block_state_to_block }),
                 lightning_rod.plugin.configured(vanilla.Entities, entityConfiguration(maximum, options.entity_memory)),
                 lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
                 lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
