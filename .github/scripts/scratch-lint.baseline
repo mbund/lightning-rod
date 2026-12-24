@@ -25,7 +25,6 @@ chunks/src/store.zig	var keys: [192][16]u8 = undefined;
 chunks/src/store.zig	var keys: [192][classification.key_bytes]u8 = undefined;
 chunks/src/store.zig	var lengths: [192]?usize = undefined;
 chunks/src/store.zig	var locations: [192]struct { column: usize, section: u5 } = undefined;
-chunks/src/store.zig	var mapping: [192]usize = undefined;
 chunks/src/store.zig	var missing: [192]ClassificationRead = undefined;
 chunks/src/store.zig	var outputs: [192]usize = undefined;
 chunks/src/store.zig	var reads: [192]ClassificationRead = undefined;

@@ -1077,10 +1077,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             return error.FrameBehind;
         };
         try std.testing.expect(!frame.header.trailing);
-        var levels: [2048]u8 = undefined;
+        const levels = try allocator.create([2048]u8);
         for (0..2) |layer| for (0..client.sections) |section| {
-            try frame.layer(layer, section).write(&levels);
-            if (std.mem.eql(u8, &truth.layers[layer][section], &levels)) continue;
+            try frame.layer(layer, section).write(levels);
+            if (std.mem.eql(u8, &truth.layers[layer][section], levels)) continue;
             std.debug.print("stale frame period={d} place={t} column={d},{d} layer={d} section={d}\n", .{ options.period, options.place, x, z, layer, section });
             return error.StaleFrame;
         };
