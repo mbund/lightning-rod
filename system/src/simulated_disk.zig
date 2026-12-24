@@ -352,6 +352,8 @@ pub const SimulatedDisk = struct {
     last: Kind = .writes,
     /// The operation from which on every one fails, as a kernel that died there.
     cut: u64 = std.math.maxInt(u64),
+    /// The operation from which on the disk is full, as `fill` leaves it there.
+    fill_from: u64 = std.math.maxInt(u64),
     failed: bool = false,
     /// Each write takes at most 1021 bytes of its first piece, for tests of the callers' loops.
     short_writes: bool = false,
@@ -361,6 +363,14 @@ pub const SimulatedDisk = struct {
     /// `latency_random`. None at all at 0.
     latency: u8 = 0,
     latency_random: std.Random.DefaultPrng = .init(0),
+    /// How long a sync takes in the virtual time of the Io it is on: one that waits lets it pass,
+    /// one submitted to a FileBatch completes once it has. None at 0.
+    sync_ns: u64 = 0,
+    /// What a sync takes besides, for each block it has to make durable: a disk flushes what is
+    /// dirty, so one behind much data waits longer. None at 0.
+    sync_block_ns: u64 = 0,
+    /// The virtual time callers spent waiting on its syncs, which the Io's clocks count.
+    slept_ns: i96 = 0,
     read_gate: ?*Gate = null,
     write_gate: ?*Gate = null,
     hook: ?Hook = null,
@@ -472,6 +482,9 @@ pub const SimulatedDisk = struct {
         survived.short_writes = self.short_writes;
         survived.latency = self.latency;
         survived.latency_random = self.latency_random;
+        survived.sync_ns = self.sync_ns;
+        survived.sync_block_ns = self.sync_block_ns;
+        survived.slept_ns = self.slept_ns;
         std.mem.swap(SimulatedDisk, self, survived);
         survived.release();
     }
@@ -644,6 +657,7 @@ pub const SimulatedDisk = struct {
         // Blocks keep the operation that wrote them in a table of u32.
         assert(self.operations < std.math.maxInt(u32));
         self.operations += 1;
+        if (self.operations == self.fill_from) self.limit = self.footprint();
         if (self.operations >= self.cut) {
             self.failed = true;
             return false;
@@ -828,6 +842,29 @@ pub const SimulatedDisk = struct {
         assert(self.latency <= latency_max);
         if (self.latency == 0) return 0;
         return self.latency_random.random().uintAtMost(u8, self.latency);
+    }
+
+    /// Whether its syncs take virtual time at all.
+    pub fn timed(self: *const SimulatedDisk) bool {
+        return self.sync_ns != 0 or self.sync_block_ns != 0;
+    }
+
+    /// How long a sync of a file takes, submitted now.
+    pub fn syncTime(self: *SimulatedDisk, handle: File.Handle) u64 {
+        self.lock();
+        defer self.unlock();
+        return self.syncTimeOf(self.nodeOf(handle));
+    }
+
+    fn syncTimeOf(self: *const SimulatedDisk, node: u32) u64 {
+        return self.sync_ns + self.sync_block_ns * self.nodes[node].dirty_count;
+    }
+
+    /// A caller waited `ns` of virtual time on a sync.
+    pub fn sleep(self: *SimulatedDisk, ns: i96) void {
+        assert(ns >= 0);
+        if (ns == 0) return;
+        self.slept_ns += ns;
     }
 
     /// Operations completing together, in the order the disk gives them.
@@ -1296,8 +1333,10 @@ pub const SimulatedDisk = struct {
                 defer self.unlock();
                 const node = self.nodeOf(file.handle);
                 if (!self.countOperation(if (self.nodes[node].kind == .directory) .directory_syncs else .syncs)) return error.InputOutput;
-                // A sync that waits covers everything written before it returns.
+                const took = self.syncTimeOf(node);
+                // A sync that waits covers everything written before it returns, and takes its time.
                 self.syncNode(.{ .node = node, .operation = self.operations, .length = self.nodes[node].working_len });
+                self.sleep(took);
                 self.counted();
             }
 

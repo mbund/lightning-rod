@@ -16,6 +16,12 @@ pub const DiskFaults = struct {
 
     /// Polls an operation submitted to a FileBatch on the disk waits at most.
     latency: u8 = 0,
+    /// How long each sync takes in virtual time, for tests of what waits on one. Not drawn: the
+    /// fuzzers do not move time between ticks, so a sync that takes time would complete only
+    /// when waited on.
+    sync_ns: u64 = 0,
+    /// What each sync takes besides for each block it makes durable, as `sync_ns`.
+    sync_block_ns: u64 = 0,
     /// Each write the disk takes stops short, as a kernel may: callers loop for the rest.
     short_writes: bool = false,
     /// What a power cut may keep of what was not durable.
@@ -73,6 +79,8 @@ pub const DiskFaults = struct {
     /// The draw, as a seed's line ends with it.
     pub fn print(self: *const DiskFaults, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print(" disk latency={d}{s}", .{ self.latency, if (self.short_writes) " short_writes" else "" });
+        if (self.sync_ns != 0) try writer.print(" sync_ms={d}", .{self.sync_ns / std.time.ns_per_ms});
+        if (self.sync_block_ns != 0) try writer.print(" sync_block_us={d}", .{self.sync_block_ns / std.time.ns_per_us});
         try list(SimulatedDisk.Mode, writer, " modes=", self.modes);
         try list(SimulatedDisk.Kind, writer, " cuts=", self.cuts);
         if (self.disk_full) |at| try writer.print(" disk_full@{d}", .{at}) else try writer.writeAll(" disk_full=none");

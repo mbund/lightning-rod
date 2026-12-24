@@ -1,8 +1,9 @@
 //! A std.Io for tests whose time, randomness and disk belong to the test. Time is virtual: every
 //! clock reads it, and it moves only when the code under test reads it, sleeps, waits with a
-//! timeout, or the test advances it, so nothing ever waits in real time. Randomness, even what
-//! asks to be secure, comes from a seed, so a run replays exactly. Files and directories are a
-//! SimulatedDisk in memory: nothing touches a real disk, and power can be cut at any operation.
+//! timeout, waits on a sync its disk takes time over, or the test advances it, so nothing ever
+//! waits in real time. Randomness, even what asks to be secure, comes from a seed, so a run replays
+//! exactly. Files and directories are a SimulatedDisk in memory: nothing touches a real disk, and
+//! power can be cut at any operation.
 //! The rest is std.Io.Threaded's, run on the calling thread alone: with nothing else running, a
 //! wait nothing can end is a deadlock, and panics rather than hangs.
 const std = @import("std");
@@ -59,6 +60,10 @@ pub const DeterministicIo = struct {
         const disk = options.disk orelse owned.?.disk();
         assert(options.faults.latency <= SimulatedDisk.latency_max);
         disk.latency = options.faults.latency;
+        // With real clocks a sync could not take virtual time.
+        assert(!options.threads or (options.faults.sync_ns == 0 and options.faults.sync_block_ns == 0));
+        disk.sync_ns = options.faults.sync_ns;
+        disk.sync_block_ns = options.faults.sync_block_ns;
         if (options.faults.short_writes) disk.short_writes = true;
         disk.latency_random = .init(options.seed ^ 0x1a7e_c0de);
         return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .owned = owned, .start = options.start.nanoseconds };
@@ -109,7 +114,8 @@ pub const DeterministicIo = struct {
         @disableInstrumentation();
         const self = owner(raw);
         self.elapsed += 1;
-        return .{ .nanoseconds = if (clock == .real) self.start + self.elapsed else self.elapsed };
+        const elapsed = self.elapsed + self.disk.slept_ns;
+        return .{ .nanoseconds = if (clock == .real) self.start + elapsed else elapsed };
     }
 
     fn clockResolution(_: ?*anyopaque, _: std.Io.Clock) std.Io.Clock.ResolutionError!std.Io.Duration {

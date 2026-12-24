@@ -34,10 +34,12 @@ pub const FileBatch = struct {
     operations: [maximum_batch]Operation = undefined,
     positions: [maximum_batch]usize = undefined,
     /// On the simulated disk, of each operation: polls left until it completes, none once it did,
-    /// the node its handle named when submitted, and what a sync covers.
+    /// the node its handle named when submitted, what a sync covers, and the virtual time it
+    /// completes at once its polls ran out, as the disk takes time over syncs.
     left: [maximum_batch]u8 = undefined,
     nodes: [maximum_batch]u32 = undefined,
     stamps: [maximum_batch]SimulatedDisk.Stamp = undefined,
+    due: [maximum_batch]i96 = undefined,
     completed: std.bit_set.Integer(maximum_batch) = .empty,
     count: usize = 0,
     remaining: usize = 0,
@@ -73,8 +75,12 @@ pub const FileBatch = struct {
             for (self.operations[0..self.count], 0..) |operation, index| {
                 self.left[index] = disk.delay();
                 self.nodes[index] = disk.stamp(handleOf(operation)).node;
+                self.due[index] = 0;
                 switch (operation) {
-                    .sync, .sync_data => |file| self.stamps[index] = disk.stamp(file.handle),
+                    .sync, .sync_data => |file| {
+                        self.stamps[index] = disk.stamp(file.handle);
+                        self.due[index] = self.now() + disk.syncTime(file.handle);
+                    },
                     else => {},
                 }
             }
@@ -174,7 +180,7 @@ pub const FileBatch = struct {
             if (ring.sq_ready() != 0) self.flush();
         } else if (self.simulated != null and self.remaining != 0) {
             for (self.left[0..self.count], 0..) |*left, index| if (!self.completed.isSet(index)) {
-                left.* -= 1;
+                left.* -|= 1;
             };
             self.completeDue();
         }
@@ -214,7 +220,8 @@ pub const FileBatch = struct {
         const disk = self.simulated.?;
         var due: [maximum_batch]u8 = undefined;
         var count: usize = 0;
-        for (self.left[0..self.count], 0..) |left, index| if (left == 0 and !self.completed.isSet(index)) {
+        const moment = self.now();
+        for (self.left[0..self.count], self.due[0..self.count], 0..) |left, at, index| if (left == 0 and at <= moment and !self.completed.isSet(index)) {
             due[count] = @intCast(index);
             count += 1;
         };
@@ -232,6 +239,12 @@ pub const FileBatch = struct {
             self.completed.set(index);
             self.remaining -= 1;
         }
+    }
+
+    /// The virtual time, read only on a disk whose syncs take some: reading it moves it.
+    fn now(self: *const FileBatch) i96 {
+        if (!self.simulated.?.timed()) return 0;
+        return std.Io.Clock.now(.awake, self.io).nanoseconds;
     }
 
     /// What a failed operation through std.Io tells its caller: a full disk, or a failure.
@@ -267,8 +280,14 @@ pub const FileBatch = struct {
         while (self.active) {
             if (try self.poll()) break;
             if (self.ring == null) {
-                // A waiter lets time pass: everything in flight completes, in a drawn order.
+                // A waiter lets time pass, as long as the last sync in flight takes: everything in
+                // flight completes, in a drawn order.
                 @memset(self.left[0..self.count], 0);
+                var last: i96 = 0;
+                for (self.due[0..self.count], 0..) |at, index| {
+                    if (!self.completed.isSet(index)) last = @max(last, at);
+                }
+                self.simulated.?.sleep(@max(0, last - self.now()));
                 self.completeDue();
                 continue;
             }
@@ -357,6 +376,32 @@ test "on a simulated disk an operation completes within its latency, a read as t
     }
     // Every wait is drawn, none at all among them.
     for (waits) |count| try std.testing.expect(count > 0);
+}
+
+test "a sync on a simulated disk that takes time completes once the Io's time passes it, and a wait moves time" {
+    const sync_ns = 100 * std.time.ns_per_ms;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 5, .faults = .{ .sync_ns = sync_ns } });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const file = try std.Io.Dir.cwd().createFile(io, "f", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "synced", 0);
+    var batch = try FileBatch.init(io, .standard, deterministic.disk);
+    defer batch.deinit();
+    // Polled, it is out until the time passes, however often it is polled.
+    try batch.submit(&.{.{ .sync_data = file }});
+    for (0..8) |_| try std.testing.expect(!try batch.poll());
+    try io.sleep(.fromNanoseconds(sync_ns), .awake);
+    try std.testing.expect(try batch.poll());
+    // Waited for, the time passes.
+    const before = std.Io.Clock.now(.awake, io).nanoseconds;
+    try batch.submit(&.{.{ .sync = file }});
+    try batch.drain();
+    try std.testing.expect(std.Io.Clock.now(.awake, io).nanoseconds - before >= sync_ns);
+    // As it does for a sync that blocks.
+    const blocked = std.Io.Clock.now(.awake, io).nanoseconds;
+    try file.sync(io);
+    try std.testing.expect(std.Io.Clock.now(.awake, io).nanoseconds - blocked >= sync_ns);
 }
 
 test "an operation in flight on a simulated disk is told when its handle no longer names its file" {
