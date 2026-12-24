@@ -44,20 +44,25 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build check
 
   examples:
-    name: Example (${{ matrix.example }})
+    name: Build (${{ matrix.directory }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        example: [vanilla, embedded, vanilla-plus]
+        directory: [examples/vanilla, examples/embedded, examples/vanilla-plus]
+        mode: [--release=safe]
+        include:
+          # Nothing runs it here: built in Debug alone, so that it goes on compiling.
+          - directory: bench/stress
+            mode: ''
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/dependencies
         with:
           registries: 'true'
-      - working-directory: examples/${{ matrix.example }}
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe
+      - working-directory: ${{ matrix.directory }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build ${{ matrix.mode }}
 
   distribution:
     name: Package distribution

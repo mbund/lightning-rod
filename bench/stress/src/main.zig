@@ -586,7 +586,7 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     const lighting = simulation.get(Lighting);
     if (lighting.memory) |memory| {
         const did = memory.counters;
-        try output.print("Lighting: patched={d} steps={d} relit={d} deferred={d} frames={d} sample_hits={d} sample_misses={d} dense_sections={d} tiles_kept={d}\n", .{ did.patched, did.steps, did.relit, did.deferred, did.frames, did.hits, did.misses, memory.light.dense.len, lighting.tiles_kept.load(.monotonic) });
+        try output.print("Lighting: patched={d} steps={d} relit={d} deferred={d} frames={d} sample_hits={d} sample_misses={d} dense_sections={d} tiles_kept={d}\n", .{ did.patched, did.steps, did.relit, did.deferred, did.frames, did.hits, did.misses, memory.light.dense.values.len, lighting.tiles_kept.load(.monotonic) });
     }
     try output.writeAll("\nPlugin                             reserved MiB\n");
     for (simulation.plugin_metrics) |instrument| {
