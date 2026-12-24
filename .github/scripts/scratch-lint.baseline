@@ -68,6 +68,7 @@ reload/src/fields.zig	var buffer: [128]u8 = undefined;
 replication/src/region_debug.zig	var nbt: [243]u8 = undefined;
 replication/src/region_debug.zig	var text: [240]u8 = undefined;
 sessions/src/buffers.zig	var bytes: [1024]u8 = undefined;
+system/src/machine.zig	var buffer: [512]u8 = undefined;
 terrain/src/chunk_encoding.zig	var buffer: [256]u8 = undefined;
 terrain/src/chunk_encoding.zig	var edits: [257]chunks.BlockEdit = undefined;
 terrain/src/chunk_encoding.zig	var scratch: [256]u8 = undefined;
