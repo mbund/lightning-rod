@@ -26,6 +26,31 @@ const Source = struct {
     }
 };
 
+/// Sections that differ by world and place: some all air, the rest tickable and marker cells
+/// scattered, so what acts depends on the sections around.
+const Varied = struct {
+    fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+        for (batch.requests) |*request| {
+            const at = request.section;
+            const seed = std.hash.Wyhash.hash(at.world, std.mem.asBytes(&[3]i32{ at.x, at.y, at.z }));
+            if (seed % 4 == 0) {
+                request.result = chunks.uniform(0, request.output);
+                continue;
+            }
+            request.output[0] = 1;
+            for (0..4096) |index| {
+                const state: u16 = switch (std.hash.Wyhash.hash(seed, std.mem.asBytes(&index)) % 64) {
+                    0 => 2,
+                    1...15 => 1,
+                    else => 0,
+                };
+                std.mem.writeInt(u16, request.output[1 + index * 2 ..][0..2], state, .little);
+            }
+            request.result = chunks.encoding.dense_block_bytes;
+        }
+    }
+};
+
 const Counter = struct {
     hits: usize = 0,
     misplaced: usize = 0,
@@ -248,7 +273,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     try std.testing.expect(values[0] != null);
 }
 
-test "every column the store holds is counted once in the background, its record a fresh count's" {
+test "every column the store holds is counted once in the background, its record a lone column's count" {
     const allocator = std.testing.allocator;
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
@@ -265,10 +290,14 @@ test "every column the store holds is counted once in the background, its record
         .storage = space,
         .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
     });
-    var source: Source = .{};
-    terrain.setSource(chunks.Source.init(&source, Source.read));
-    const catalog = try Worlds.allocate(arena.allocator(), .{ .maximum = 1 });
-    const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
+    var source: Varied = .{};
+    terrain.setSource(chunks.Source.init(&source, Varied.read));
+    // Dimensions of different heights, each counted in its own runs.
+    const catalog = try Worlds.allocate(arena.allocator(), .{ .maximum = 3 });
+    const shapes = [_]struct { name: []const u8, minimum: i32, count: u8 }{ .{ .name = "test:low", .minimum = 0, .count = 2 }, .{ .name = "test:tall", .minimum = -1, .count = 3 }, .{ .name = "test:high", .minimum = 4, .count = 1 } };
+    var worlds: [shapes.len]u32 = undefined;
+    for (&worlds, shapes) |*id, shape| id.* = try catalog.create(.{ .name = shape.name, .dimension = .{ .name = shape.name, .minimum_section = shape.minimum, .section_count = shape.count } });
+    const world = worlds[0];
     // Far from every column saved: none is asked for.
     var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 1608, .y = 4, .z = 1608 } }};
     var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
@@ -281,9 +310,13 @@ test "every column the store holds is counted once in the background, its record
     const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests, .inputs = &inputs });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
+    const marker = try handlers.addSet();
     handlers.include(tickable, 1);
+    handlers.include(marker, 2);
     var quiet: Quiet = .{};
-    try handlers.register(.{ .selected = tickable }, .init(Quiet, &quiet, Quiet.run));
+    // A tickable cell acts beside a marker in any of the 26 cells around, in this section or the
+    // one above, below or beside.
+    try handlers.register(.{ .selected = tickable, .nodes = &.{ .{ .set = marker }, .{ .any = .{ .of = 0, .low = .{ -1, -1, -1 }, .high = .{ 1, 1, 1 } } } } }, .init(Quiet, &quiet, Quiet.run));
     const requests = 16;
     const random = try RandomTicks.init(arena.allocator(), .{ .requests = requests }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators, .inputs = &inputs });
     // Counts the same rules under another name, so no record of the server's holds for it.
@@ -291,12 +324,19 @@ test "every column the store holds is counted once in the background, its record
     try std.testing.expect(!std.mem.eql(u8, &fresh.fingerprint, &random.topology.fingerprint));
     terrain.attach();
     defer terrain.stop();
-    // Saved as an import saves them: written, with no records.
+    // Saved as an import saves them: written, with no records. Columns either side of zero, as
+    // the walk takes them out of order there, and some left out, so runs break and columns
+    // beside them hold air.
     const reader = try terrain.client(.{ .name = "test", .sections = 2 });
     const side = 9;
-    for (0..side) |x| for (0..side) |z| for (0..2) |y| {
-        const lease = try reader.acquire(.{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .y = @intCast(y) });
-        lease.release();
+    var saved: usize = 0;
+    for (worlds, shapes) |id, shape| for (0..side) |x| for (0..side) |z| {
+        if ((x * 7 + z * 3 + id) % 5 == 0) continue;
+        saved += 1;
+        for (0..shape.count) |y| {
+            const lease = try reader.acquire(.{ .world = id, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .y = shape.minimum + @as(i32, @intCast(y)) });
+            lease.release();
+        }
     };
     try terrain.checkpoint(space);
 
@@ -314,19 +354,23 @@ test "every column the store holds is counted once in the background, its record
             _ = try terrain.countSaved();
         }
     }
-    try std.testing.expect(ticks > side * side / requests);
+    try std.testing.expect(ticks > saved / requests);
 
+    // Each record equals the count of its column asked for alone, which reads every section
+    // around it for itself.
     var bytes: [chunks.topology.record_max]u8 = undefined;
     var values: [1]?[]const u8 = undefined;
     var complete: [1]bool = undefined;
     var counts: [chunks.topology.sections_max]u16 = undefined;
     var masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
     var fresh_masks: [chunks.topology.sections_max]chunks.topology.Mask = undefined;
-    for (0..side) |x| for (0..side) |z| {
-        const column: chunks.topology.Column = .{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .minimum = 0, .count = 2 };
-        const place: chunks.Light.Column = .{ .world = world, .x = column.x, .z = column.z };
+    var acted: usize = 0;
+    for (worlds, shapes) |id, shape| for (0..side) |x| for (0..side) |z| {
+        if ((x * 7 + z * 3 + id) % 5 == 0) continue;
+        const column: chunks.topology.Column = .{ .world = id, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .minimum = shape.minimum, .count = shape.count };
+        const place: chunks.Light.Column = .{ .world = id, .x = column.x, .z = column.z };
         var dependencies: [1]chunks.Light.Dependencies = undefined;
-        try terrain.lightDependencies(&.{.{ .column = place, .minimum = 0, .count = 2 }}, &dependencies);
+        try terrain.lightDependencies(&.{.{ .column = place, .minimum = shape.minimum, .count = shape.count }}, &dependencies);
         var read: records.PackedRead = .{ .bytes = &bytes, .values = &values, .complete = &complete };
         terrain.cache.backend.store.columnRecords(.layer, &.{place}, &read);
         // Saved under the server's own rules, for the blocks as they are.
@@ -337,11 +381,12 @@ test "every column the store holds is counted once in the background, its record
             if (fresh.take(&fresh_masks)) |found| break found;
         } else return error.TestFreshCountDidNotCome;
         try std.testing.expectEqual(.counted, answer.result);
-        try std.testing.expectEqualSlices(u16, answer.counts[0..2], counts[0..2]);
+        try std.testing.expectEqualSlices(u16, answer.counts[0..shape.count], counts[0..shape.count]);
         try std.testing.expectEqual(answer.masks, acting);
-        for (fresh_masks[0..acting], masks[0..acting]) |expected, saved| try std.testing.expectEqualSlices(u64, &expected, &saved);
-        try std.testing.expectEqual(@as(u16, 2048), counts[0]);
+        for (fresh_masks[0..acting], masks[0..acting]) |expected, kept| try std.testing.expectEqualSlices(u64, &expected, &kept);
+        acted += acting;
     };
+    try std.testing.expect(acted > saved);
 }
 
 const Across = struct {

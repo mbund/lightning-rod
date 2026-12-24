@@ -1241,6 +1241,7 @@ pub const Chunks = struct {
         self.cache.backend.store.columnRecords(.layer, places[0..columns.len], &read);
         var counted: [topology.batch_max]bool = @splat(false);
         for (columns, answers, before[0..columns.len], values[0..columns.len], queue.found_masks[0..columns.len], 0..) |column, *result, dependencies, value, *masks, index| {
+            queue.follow(if (index == 0) null else columns[index - 1], column);
             result.* = .{ .column = column, .result = .counted };
             if (dependencies.clean) if (value) |bytes| {
                 if (topology.decodeRecord(bytes, queue.fingerprint, dependencies.revisions, column, &result.counts, masks)) |acting| {
@@ -1274,14 +1275,13 @@ pub const Chunks = struct {
     }
 
     /// Terrain thread. Finds what acts in each section of a column. Each section around is read
-    /// once, from memory where it is there and from the store elsewhere, and classified once for
-    /// every section it borders. Absent sections hold air. False when a section it needs is
-    /// still being generated.
+    /// once for the run of the batch the column is in, from memory where it is there and from
+    /// the store elsewhere, and classified once for every section it borders. Absent sections
+    /// hold air. False when a section it needs is still being generated.
     fn countColumn(self: *Chunks, queue: *topology.Topology, column: topology.Column, result: *topology.Answer, masks: *[topology.sections_max]topology.Mask) !bool {
         const all: u32 = @truncate((@as(u64, 1) << @intCast(column.count)) - 1);
         // The nine columns are numbered as `layer.neighbour` numbers them in its lowest level.
         const center = layer.neighbour(0, -1, 0);
-        queue.present = @splat(0);
         // The palettes of the column's own sections say which act, and which of those read the
         // sections around.
         if (!try self.classifyAround(queue, column, &.{center}, all, .held)) return false;
@@ -1319,11 +1319,20 @@ pub const Chunks = struct {
     /// classifies them whole or finds the sets their palettes hold. False when one is still
     /// being generated.
     fn classifyAround(self: *Chunks, queue: *topology.Topology, column: topology.Column, places: []const usize, levels: u32, comptime found_as: enum { held, sets }) !bool {
+        // An absent section holds air.
+        const air = queue.layer.properties[0] & queue.layer.used;
+        // What the run read already is not read again.
+        const known = switch (found_as) {
+            .held => &queue.paletted,
+            .sets => &queue.classified,
+        };
         if (found_as == .held) {
-            // An absent section holds air.
-            const air = queue.layer.properties[0] & queue.layer.used;
+            const strip = queue.strip + places[0];
             var each = levels;
-            while (each != 0) : (each &= each - 1) queue.held[@ctz(each)] = air;
+            while (each != 0) : (each &= each - 1) {
+                const offset = @ctz(each);
+                queue.held[offset] = if (known[strip] & @as(u32, 1) << @intCast(offset) != 0) queue.palettes[strip][offset] else air;
+            }
         }
         const buffers = queue.read_bytes.len;
         var keys: [buffers][16]u8 = undefined;
@@ -1333,7 +1342,7 @@ pub const Chunks = struct {
         var wanted: [buffers]struct { place: usize, offset: usize } = undefined;
         var lengths: [buffers]?usize = undefined;
         var next_place: usize = 0;
-        var remaining = levels;
+        var remaining = levels & ~known[queue.strip + places[0]];
         while (next_place < places.len) {
             var held: usize = 0;
             var stored: usize = 0;
@@ -1344,7 +1353,7 @@ pub const Chunks = struct {
                 while (held < buffers and next_place < places.len) {
                     if (remaining == 0) {
                         next_place += 1;
-                        remaining = levels;
+                        if (next_place < places.len) remaining = levels & ~known[queue.strip + places[next_place]];
                         continue;
                     }
                     const offset = @ctz(remaining);
@@ -1381,12 +1390,21 @@ pub const Chunks = struct {
                 for (asked[0..stored], found[0..stored]) |buffer, length| lengths[buffer] = length;
             }
             for (wanted[0..held], lengths[0..held], queue.read_bytes[0..held]) |section, length, *bytes| {
-                const size = length orelse continue;
+                const strip = queue.strip + section.place;
+                const bit = @as(u32, 1) << @intCast(section.offset);
+                known[strip] |= bit;
+                queue.paletted[strip] |= bit;
+                const size = length orelse {
+                    queue.palettes[strip][section.offset] = air;
+                    continue;
+                };
+                // Kept for when the column is counted itself.
+                queue.palettes[strip][section.offset] = try queue.layer.palette(bytes[0..size]);
                 switch (found_as) {
-                    .held => queue.held[section.offset] = try queue.layer.palette(bytes[0..size]),
+                    .held => queue.held[section.offset] = queue.palettes[strip][section.offset],
                     .sets => {
-                        try queue.layer.classify(bytes[0..size], &queue.sets[section.place][section.offset]);
-                        queue.present[section.place] |= @as(u32, 1) << @intCast(section.offset);
+                        try queue.layer.classify(bytes[0..size], &queue.sets[strip][section.offset]);
+                        queue.present[strip] |= bit;
                     },
                 }
             }

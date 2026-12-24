@@ -20,6 +20,8 @@ pub const Column = classification.Column;
 pub const sections_max = 32;
 /// Columns the terrain thread answers in one batch.
 pub const batch_max = 16;
+/// Columns of a batch's strip: three wide, the batch and one more at each end.
+pub const strip_max = 3 * (batch_max + 2);
 pub const Mask = [64]u64;
 
 pub const Answer = struct {
@@ -139,10 +141,19 @@ pub const Topology = struct {
     workspace: *layer.Workspace,
     /// Sections read at once, before they are classified.
     read_bytes: *[27][encoding.maximum_decoded_bytes]u8,
-    /// The column counted and the eight beside it, classified, by `layer.neighbour` within a
-    /// level and by section. A section not present holds air.
-    sets: *[9][sections_max]layer.Sets,
-    present: [9]u32 = @splat(0),
+    /// A run of a batch's columns, each the next along z from the one before, and the columns
+    /// beside them: three wide, from the one before the first to the one after the last, each
+    /// section read and classified once for the run. Column `j` of the run and place `p` of
+    /// `layer.neighbour` within a level are strip column `p + 3 * j`. A section not present
+    /// holds air.
+    sets: *[strip_max][sections_max]layer.Sets,
+    present: [strip_max]u32 = @splat(0),
+    /// By strip column, the sections classified and those whose palette is in `palettes`.
+    classified: [strip_max]u32 = @splat(0),
+    paletted: [strip_max]u32 = @splat(0),
+    palettes: [strip_max][sections_max]u8 = undefined,
+    /// The strip column of place 0 for the column counted.
+    strip: usize = 0,
     /// The sets the palette of each section of the column counted holds.
     held: [sections_max]u8 = @splat(0),
     record_bytes: *[batch_max * record_max]u8,
@@ -162,7 +173,7 @@ pub const Topology = struct {
             .found_masks = try allocator.create([batch_max][sections_max]Mask),
             .workspace = try allocator.create(layer.Workspace),
             .read_bytes = try allocator.create([27][encoding.maximum_decoded_bytes]u8),
-            .sets = try allocator.create([9][sections_max]layer.Sets),
+            .sets = try allocator.create([strip_max][sections_max]layer.Sets),
             .record_bytes = try allocator.create([batch_max * record_max]u8),
         };
         return self;
@@ -241,8 +252,25 @@ pub const Topology = struct {
 
     /// Terrain thread. A section of the column counted, as `sets` holds it.
     pub fn source(self: *const Topology, place: usize, offset: usize) ?layer.Source {
-        if (self.present[place] & (@as(u32, 1) << @intCast(offset)) == 0) return null;
-        return .{ .sets = &self.sets[place][offset] };
+        if (self.present[self.strip + place] & (@as(u32, 1) << @intCast(offset)) == 0) return null;
+        return .{ .sets = &self.sets[self.strip + place][offset] };
+    }
+
+    /// Terrain thread. Moves the strip to `column`, counted in a batch after `previous`: the
+    /// next along z from it continues the run, sharing what was classified, any other begins one.
+    pub fn follow(self: *Topology, previous: ?Column, column: Column) void {
+        const before = previous orelse return self.beginRun();
+        const next = std.math.add(i32, before.z, 1) catch return self.beginRun();
+        if (before.world != column.world or before.x != column.x or next != column.z or before.minimum != column.minimum or before.count != column.count) return self.beginRun();
+        self.strip += 3;
+        assert(self.strip + 9 <= strip_max);
+    }
+
+    fn beginRun(self: *Topology) void {
+        self.strip = 0;
+        @memset(&self.present, 0);
+        @memset(&self.classified, 0);
+        @memset(&self.paletted, 0);
     }
 
     pub fn pending(self: *Topology) bool {
