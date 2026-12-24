@@ -588,7 +588,7 @@ pub const Floods = struct {
             self.wait(index);
         }
         self.stalled = null;
-        if (self.geometry.active == null) {
+        const index = self.geometry.active orelse begin: {
             const index = (self.nextFlood() orelse return false).index;
             const source = &self.sources[index];
             const dimension = self.deps.worlds.get(self.eyes[index].world).?.dimension;
@@ -597,8 +597,9 @@ pub const Floods = struct {
             self.geometry.begin(index, source.origin.?, dimension.minimumSection(), dimension.sectionCount(), self.radius(index));
             source.origin = self.geometry.sourceSnapshot(index);
             source.stalled = null;
-        }
-        const index = self.geometry.active.?;
+            // One from a head walled in within its section has ended already.
+            break :begin index;
+        };
         // What the flood learns is read, so the advances of a call bound it.
         for (0..maximum_batches) |batch| {
             if (self.geometry.active == null) break;

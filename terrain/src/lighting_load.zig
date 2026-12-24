@@ -19,6 +19,7 @@ const Streaming = @import("streaming.zig").Streaming;
 const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
 const Terrain = @import("terrain.zig").Terrain;
 const section_views = @import("lighting").section_views;
+const chunk_horizon = @import("occlusion").chunk_horizon;
 
 /// Sections streaming and the lighting solver each read at once in these pipelines.
 const load_budget = 24;
@@ -806,8 +807,12 @@ fn Viewers(comptime count: usize) type {
         world: u32,
         terrain: *chunks.Chunks,
         streaming: *Streaming,
+        /// The columns each player was sent.
+        columns: [count]usize,
+        column_id: i32,
 
         fn init(self: *Self) !void {
+            self.columns = @splat(0);
             self.deterministic = try .init(std.testing.allocator, .{});
             errdefer self.deterministic.deinit();
             const io = self.deterministic.io();
@@ -821,6 +826,9 @@ fn Viewers(comptime count: usize) type {
             const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try self.store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
             self.world = try dimensions.create(.{ .name = "test:views", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true } });
             self.catalog = try protocols.Default.init(allocator);
+            inline for (protocols.implementations) |Version| if (Version.protocol_number == self.catalog.values[0].number) {
+                self.column_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
+            };
             self.sink = .{};
             self.service = try sessions.Service.init(allocator, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &self.catalog.values });
             errdefer self.service.deinit();
@@ -864,7 +872,13 @@ fn Viewers(comptime count: usize) type {
             _ = try self.streaming.send(std.testing.io);
             var taken = self.service.outputBatch();
             var sent: usize = 0;
-            while (taken.next()) |packet| : (sent += 1) self.streaming.clientsTook(packet);
+            while (taken.next()) |packet| : (sent += 1) {
+                self.streaming.clientsTook(packet);
+                const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
+                if (header.id != self.column_id) continue;
+                var recipients = packet.recipients.iterator();
+                while (recipients.next()) |handle| self.columns[handle.index] += 1;
+            }
             return sent;
         }
 
@@ -983,6 +997,94 @@ test "a flood goes on in every pass while players cross column borders and are s
     try std.testing.expect(floods >= passes - 1);
     try std.testing.expect(longest <= count);
     try std.testing.expectEqual(passes, sent);
+}
+
+/// The first player walls themselves in with their feet at a height, in a hole one block wide of so
+/// many blocks from `bottom` up. Every column is theirs all the same, as in vanilla: those they had
+/// stay, and a client that comes anew is sent each. Only what nobody in the hole can see is left
+/// out, and with the wall open they see the land again. A hole that meets a section's face or the
+/// world's shows more than it must, never less. The others stand in the open near them.
+fn walledIn(comptime count: usize, feet: f64, bottom: i32, blocks: i32) !void {
+    const viewers = try std.testing.allocator.create(Viewers(count));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init();
+    defer viewers.deinit();
+    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
+    const floods = &viewers.streaming.floods;
+    const own: chunk_horizon.Position = .{ .x = 0, .z = 0 };
+    const beside = [_]chunk_horizon.Position{ .{ .x = 1, .z = 0 }, .{ .x = -1, .z = 0 }, .{ .x = 0, .z = 1 }, .{ .x = 0, .z = -1 } };
+    for (viewers.records[1..], 1..) |*player, index| player.position = .{ .x = 8.5, .y = 71, .z = 8.5 + 3 * @as(f64, @floatFromInt(index)) };
+    viewers.records[0].position.y = feet;
+    try viewers.settle();
+    var open: [count]u32 = undefined;
+    for (&open, 0..) |*seen, index| seen.* = floods.visible(index, beside[0]);
+    for (open) |seen| try std.testing.expect(seen != 0);
+
+    var y = bottom - 1;
+    while (y <= bottom + blocks) : (y += 1) {
+        // Past the world's height there is nothing to wall off.
+        if (y < 0 or y >= 128) continue;
+        if (y < bottom or y == bottom + blocks) {
+            try viewers.terrain.setBlock(viewers.world, .{ .x = 8, .y = y, .z = 8 }, stone);
+            continue;
+        }
+        for ([_][2]i32{ .{ 7, 8 }, .{ 9, 8 }, .{ 8, 7 }, .{ 8, 9 } }) |at| try viewers.terrain.setBlock(viewers.world, .{ .x = at[0], .y = y, .z = at[1] }, stone);
+    }
+    try viewers.settle();
+    const eye: i32 = @intFromFloat(@floor(feet + 1.62));
+    const shut = @divFloor(bottom - 1, 16) == @divFloor(bottom + blocks, 16);
+    const section = @as(u32, 1) << @intCast(@divFloor(eye, 16));
+    for (0..2) |round| {
+        try std.testing.expect(floods.visible(0, own) & section != 0);
+        for (beside) |at| {
+            try std.testing.expect(floods.decided(0, at));
+            if (shut) try std.testing.expectEqual(@as(u32, 0), floods.visible(0, at));
+        }
+        for (open[1..], 1..) |seen, index| try std.testing.expectEqual(seen, floods.visible(index, beside[0]));
+        if (round == 1) break;
+        // Their client comes anew inside the wall, and nobody else's does.
+        viewers.columns = @splat(0);
+        viewers.records[0].life += 1;
+        try viewers.settle();
+        try std.testing.expectEqual(Streaming.Horizon.count(viewers.players.config.render_distance), viewers.columns[0]);
+        for (viewers.columns[1..]) |sent| try std.testing.expectEqual(@as(usize, 0), sent);
+    }
+    try viewers.terrain.setBlock(viewers.world, .{ .x = 9, .y = eye, .z = 8 }, 0);
+    try viewers.settle();
+    try std.testing.expect(floods.visible(0, beside[0]) != 0);
+}
+
+test "a player walled in within one section is sent every column and sees the land once out" {
+    try walledIn(1, 67, 67, 2);
+}
+
+test "a player walled in across a section border is sent every column and sees the land once out" {
+    try walledIn(1, 78, 78, 3);
+    try walledIn(1, 79, 79, 2);
+}
+
+test "a player walled in at the bottom or the top of the world is sent every column and sees the land once out" {
+    try walledIn(1, 0, 0, 2);
+    try walledIn(1, 1, 1, 2);
+    try walledIn(1, 126, 126, 2);
+    try walledIn(1, 125, 125, 2);
+}
+
+test "a player walled in beside others leaves what they see as it was" {
+    try walledIn(4, 67, 67, 2);
+}
+
+test "a player walled in with a block about their head is sent every column" {
+    const viewers = try std.testing.allocator.create(Viewers(1));
+    defer std.testing.allocator.destroy(viewers);
+    try viewers.init();
+    defer viewers.deinit();
+    try viewers.settle();
+    try viewers.terrain.setBlock(viewers.world, .{ .x = 8, .y = 72, .z = 8 }, game_data.registry.block_stone_default_state);
+    viewers.columns = @splat(0);
+    viewers.records[0].life += 1;
+    try viewers.settle();
+    try std.testing.expectEqual(Streaming.Horizon.count(viewers.players.config.render_distance), viewers.columns[0]);
 }
 
 test "a long pass has many floods, for as long as the rest of it took and no longer" {
