@@ -1,4 +1,5 @@
 const std = @import("std");
+const machine = @import("machine.zig");
 
 pub const Memory = struct {
     const maximum_owners = 128;
@@ -43,12 +44,19 @@ pub const Memory = struct {
     count: usize = 0,
     sealed: bool = false,
     mutex: std.Io.Mutex = .init,
+    /// The pages the pools of the process share, made as the first asks, and how many if not what
+    /// the machine has left: tests set it, so runs are alike on any machine.
+    shared: ?Shared.Pool = null,
+    budget: ?usize = null,
+
+    pub const Shared = @import("pages.zig").Pages(64 * 1024);
 
     pub fn init(backing: std.mem.Allocator, io: std.Io) Memory {
         return .{ .backing = backing, .io = io };
     }
 
     pub fn deinit(self: *Memory) void {
+        if (self.shared) |*pool| pool.deinit(self.backing);
         var next = self.blocks;
         while (next) |block| {
             next = block.next;
@@ -77,6 +85,26 @@ pub const Memory = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.reserved_bytes;
+    }
+
+    /// The pages every pool of the process draws on, each with what it is guaranteed: as many as
+    /// the machine has left as the first asks, the memory the kernel counts available or what the
+    /// control group of the process has left if less, beside what was reserved and not touched yet,
+    /// which takes from that as it is used. Only pages taken are ever touched.
+    pub fn pages(self: *Memory) !*Shared.Pool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.shared) |*pool| return pool;
+        if (self.budget) |bytes| {
+            self.shared = try .init(self.backing, bytes);
+            return &self.shared.?;
+        }
+        const untouched = self.reserved_bytes -| (machine.resident(self.io) orelse 0);
+        const left = machine.memoryLeft(self.io) orelse return error.MemoryUnknown;
+        const bytes = std.mem.alignBackward(usize, @intCast(@min(left.bytes -| untouched, std.math.maxInt(u32) * Shared.page_bytes - 1)), Shared.page_bytes);
+        std.log.info("event=page_budget bytes={d} bound={t} left_bytes={d} untouched_bytes={d}", .{ bytes, left.bound, left.bytes, untouched });
+        self.shared = try .init(self.backing, bytes);
+        return &self.shared.?;
     }
 
     pub fn seal(self: *Memory) void {

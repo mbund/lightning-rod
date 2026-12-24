@@ -26,12 +26,17 @@ pub const Ticks = struct {
     pub const id = "lightning_rod:ticks";
 
     pub const Configuration = struct {
-        /// Memory scheduled ticks live in.
-        memory: usize = 16 * 1024 * 1024,
+        /// Memory scheduled ticks live in. Null for a share of the pages of the process, as many as
+        /// the machine has, with `guaranteed` always kept for ticks whatever else takes: a test or
+        /// embedder gives its own, so runs are alike on any machine.
+        memory: ?usize = null,
         /// Ticks run in one game tick. Vanilla runs at most 65536.
         per_tick: u32 = 1 << 16,
         /// Kinds of tick that may be registered.
         kinds: u16 = 64,
+
+        /// What a share keeps for ticks: what servers had to themselves when that was all they had.
+        pub const guaranteed = 16 * 1024 * 1024;
     };
 
     pub const Dependencies = struct {
@@ -39,6 +44,8 @@ pub const Ticks = struct {
         record_workspaces: *records.Workspaces,
         storage: storage.Space,
         inputs: *lightning_rod.Inputs,
+        /// The pages of the process, shared with whatever else draws on them.
+        memory: ?*lightning_rod.Memory = null,
     };
 
     pub const Handler = struct {
@@ -106,7 +113,7 @@ pub const Ticks = struct {
             .deps = deps,
             .config = config,
             .queue = undefined,
-            .pool = try .init(allocator, config.memory),
+            .pool = undefined,
             .away = undefined,
             .kinds = try allocator.alloc(KindEntry, config.kinds),
             .saved_kinds = try allocator.alloc(?Kind, config.kinds),
@@ -115,6 +122,7 @@ pub const Ticks = struct {
             .pending = undefined,
             .begun = deps.inputs.tick,
         };
+        try self.pool.begin(allocator, .{ .name = "ticks", .fixed = config.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
         // A column saves or reads at most what the memory holds, all of it its own. Each is written
         // before it is read, below the length read or the count taken, so its room is reserved.
         const most = queue.Queue.most(&self.pool);
@@ -489,7 +497,7 @@ pub const Ticks = struct {
     /// together.
     pub const Import = struct {
         table: records.Table,
-        /// The most ticks a column of a server with the default memory reads back.
+        /// The most ticks a column of any server reads back, what the memory kept for ticks holds.
         most: usize,
         record: []u8,
         names: [names_max]u8 = undefined,
@@ -507,7 +515,7 @@ pub const Ticks = struct {
         };
 
         pub fn init(allocator: std.mem.Allocator, table_: records.Table) !Import {
-            const most = queue.Queue.mostIn((Configuration{}).memory);
+            const most = queue.Queue.mostIn(Configuration.guaranteed);
             return .{ .table = table_, .most = most, .record = try allocator.alloc(u8, header_bytes + most * entry_bytes) };
         }
 

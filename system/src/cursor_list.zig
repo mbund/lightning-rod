@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const pages = @import("pages.zig");
+const Reserved = @import("reserved.zig").Reserved;
 
 const assert = std.debug.assert;
 
@@ -24,7 +25,7 @@ pub fn CursorList(comptime P: type, comptime T: type) type {
 
         pub fn init(allocator: std.mem.Allocator, pool: *P.Pool) !Self {
             comptime assert(per_page > 0);
-            return .{ .pool = pool, .held = try allocator.alloc(u32, pool.pageCount()) };
+            return .{ .pool = pool, .held = try Reserved(u32).places(allocator, pool.pageCount()) };
         }
 
         fn pageAt(self: *const Self, place: u64) *[per_page]T {

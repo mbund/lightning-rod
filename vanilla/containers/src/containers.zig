@@ -80,10 +80,16 @@ pub const Containers = struct {
     /// Block entities ticked together, their slots read and written at once.
     const batch_size = 32;
     pub const Configuration = struct {
-        /// Memory ticking block entities live in, an owner's budget (about 600 a page of 64 KB):
-        /// past it one that would begin ticking waits, its menu refusing the move, until another
-        /// stops.
-        ticking_memory: usize = 4 * 1024 * 1024,
+        /// Memory ticking block entities live in (about 600 a page of 64 KB): past it one that
+        /// would begin ticking waits, its menu refusing the move, until another stops. Null for a
+        /// share of the pages of the process, as many as the machine has, with `guaranteed` always
+        /// kept for them whatever else takes: a test or embedder gives its own, so runs are alike
+        /// on any machine.
+        ticking_memory: ?usize = null,
+
+        /// What a share keeps for ticking block entities: what servers had to themselves when that
+        /// was all they had.
+        pub const guaranteed = 4 * 1024 * 1024;
     };
     pub const Pages = lightning_rod.system.Pages(64 * 1024);
     pub const Dependencies = struct {
@@ -98,6 +104,8 @@ pub const Containers = struct {
         sessions: *sessions.Service,
         packets: *packets.Packets,
         digests: *lightning_rod.Digests,
+        /// The pages of the process, shared with whatever else draws on them.
+        memory: ?*lightning_rod.Memory = null,
     };
 
     /// A registered kind, by the order kinds registered.
@@ -277,7 +285,6 @@ pub const Containers = struct {
     observer: *inventories.Inventories.Observer,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Containers {
-        if (config.ticking_memory < 2 * Pages.page_bytes) return error.InvalidConfiguration;
         assert(deps.inventories.cache.entries.len >= minimum_inventory_cache_slots);
         if (deps.inventories.cache.entries.len < minimum_inventory_cache_slots) return error.InventoryCacheTooSmall;
         const self = try allocator.create(Containers);
@@ -294,7 +301,8 @@ pub const Containers = struct {
         };
         @memset(self.views, .{});
         @memset(self.watches, .{});
-        self.ticking_pool = try .init(allocator, config.ticking_memory);
+        try self.ticking_pool.begin(allocator, .{ .name = "containers", .fixed = config.ticking_memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
+        if (self.ticking_pool.pageCount() < 2) return error.InvalidConfiguration;
         self.active = try .init(allocator, &self.ticking_pool);
         self.active_index = try .init(allocator, &self.ticking_pool);
         self.rows = try self.register(.{ .name = "lightning-rod:entity_container", .context = self, .menu = .{ .rules = menu_click.container_rules } });
@@ -934,3 +942,20 @@ pub const BlockEntityTicks = struct {
         try self.containers.tickBlockEntities();
     }
 };
+
+test "ticking block entities share the pages of the process past what they once had, and at the end of them wait" {
+    for ([_]usize{ 32 * 1024 * 1024, Containers.Configuration.guaranteed }) |budget| {
+        var memory: lightning_rod.Memory = .init(std.heap.page_allocator, std.testing.io);
+        defer memory.deinit();
+        memory.budget = budget;
+        var containers: Containers = undefined;
+        try containers.ticking_pool.begin(std.testing.allocator, .{ .name = "containers", .fixed = null, .shared = try memory.pages(), .guaranteed = Containers.Configuration.guaranteed });
+        var taken: usize = 0;
+        while (containers.room()) : (taken += 1) _ = try containers.ticking_pool.take();
+        // Room for one more is two pages: what is left past the last is less.
+        try std.testing.expectEqual(budget / Containers.Pages.page_bytes - 1, taken);
+        _ = try containers.ticking_pool.take();
+        try std.testing.expectError(error.MemoryExhausted, containers.ticking_pool.take());
+        try std.testing.expect(containers.ticking_pool.exhausted);
+    }
+}

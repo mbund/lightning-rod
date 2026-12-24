@@ -7,8 +7,9 @@ const metrics = @import("metrics");
 const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
-const Inputs = @import("lightning_rod").Inputs;
-const Checkpoint = @import("lightning_rod").Checkpoint;
+const lightning_rod = @import("lightning_rod");
+const Inputs = lightning_rod.Inputs;
+const Checkpoint = lightning_rod.Checkpoint;
 
 const assert = std.debug.assert;
 
@@ -100,7 +101,10 @@ pub const Entities = struct {
     pub const Configuration = struct {
         /// Memory entity state lives in: every table, of every kind, draws whole pages from it.
         /// The one bound: memory used up, the server stops cleanly, as vanilla runs out of heap.
-        memory: usize = 64 * 1024 * 1024,
+        /// Null for a share of the pages of the process, as many as the machine has, with what
+        /// `guaranteed` says always kept for entities whatever else takes: a test or embedder gives
+        /// its own, so runs are alike on any machine.
+        memory: ?usize = null,
         /// Of that memory, what rows kept for players take. It holds no entities, so how many there
         /// may be, which every kind sizes its tables by, goes by the rest.
         player_memory: usize = 0,
@@ -108,19 +112,25 @@ pub const Entities = struct {
         /// Memory for tracking's tiles at most, whatever the slots.
         const tiles_memory_max = 256 * 1024 * 1024;
 
-        /// The policy for a server with this many player slots, on top of the default for the
-        /// entities themselves. Tracking keeps a bit for every slot in each tile it has masks for, in
-        /// two rows per range for 64 columns, vanilla having five ranges. Players apart each have a
-        /// tile of their own at least, so there is one for each slot while that fits the most tiles
-        /// may take. Past it, more players apart than tiles fit exhausts the memory.
+        /// What a share of the pages of the process keeps for entities: what the players' rows
+        /// take, and as much again for entities as servers had to themselves when that was all
+        /// they had.
+        pub fn guaranteed(self: Configuration) usize {
+            return 64 * 1024 * 1024 + self.player_memory;
+        }
+
+        /// The policy for a server with this many player slots. Tracking keeps a bit for every slot
+        /// in each tile it has masks for, in two rows per range for 64 columns, vanilla having five
+        /// ranges. Players apart each have a tile of their own at least, so there is one for each
+        /// slot while that fits the most tiles may take. Past it, more players apart than tiles fit
+        /// exhausts the memory.
         pub fn forPlayers(slots: usize) Configuration {
             assert(slots != 0);
             const words = std.math.ceilPowerOfTwo(usize, std.math.divCeil(usize, slots, 64) catch unreachable) catch unreachable;
             const tile_bytes = 64 * 5 * 2 * words * 8;
             const tiles_bytes: usize = @min(slots * tile_bytes, tiles_memory_max);
             const player_bytes = slots * 6 * words * 8;
-            const player_memory = std.mem.alignForward(usize, tiles_bytes + player_bytes, pool.page_bytes);
-            return .{ .memory = 64 * 1024 * 1024 + player_memory, .player_memory = player_memory };
+            return .{ .player_memory = std.mem.alignForward(usize, tiles_bytes + player_bytes, pool.page_bytes) };
         }
     };
 
@@ -224,6 +234,8 @@ pub const Entities = struct {
         /// When every client was told an entity is gone comes from the connections: a slot frees as a
         /// tick begins, as the tick before recorded it released.
         inputs: *Inputs,
+        /// The pages of the process, shared with whatever else draws on them.
+        memory: ?*lightning_rod.Memory = null,
     };
 
     deps: Dependencies,
@@ -419,7 +431,6 @@ pub const Entities = struct {
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Entities {
-        if (configuration.player_memory >= configuration.memory) return error.InvalidConfiguration;
         const self = try allocator.create(Entities);
         self.* = .{
             .deps = deps,
@@ -427,13 +438,16 @@ pub const Entities = struct {
             .next_id = 1,
             .checkpointed_id = 1,
             .store_runs = .none(deps.inputs.tick),
-            .pool = try .init(allocator, configuration.memory),
+            .pool = undefined,
             .directory = undefined,
             .places = undefined,
         };
+        try self.pool.begin(allocator, .{ .name = "entities", .fixed = configuration.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = configuration.guaranteed() });
+        const memory = self.pool.pageCount() * pool.page_bytes;
+        if (configuration.player_memory >= memory) return error.InvalidConfiguration;
         // The most entities memory could hold, each at least its directory entry, its row and its
         // place: memory is the bound, and this only sizes what is kept by slot.
-        self.directory = try .init(allocator, &self.pool, @min((configuration.memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
+        self.directory = try .init(allocator, &self.pool, @min((memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
         self.places = try .init(allocator, &self.pool, &self.directory);
         // Reserved here, so a reservation holds the room a record of releases takes.
         self.inputs = deps.inputs;
@@ -448,6 +462,7 @@ pub const Entities = struct {
         inputs.* = .{};
         var deps: Dependencies = undefined;
         deps.inputs = inputs;
+        deps.memory = null;
         return allocate(allocator, io, .{ .memory = memory }, deps);
     }
 
@@ -764,6 +779,32 @@ test "an entity placed that finds no room in the order is neither placed nor in 
     try std.testing.expectEqual(directory.none, entry.space_column);
     try std.testing.expectEqual(@as(u64, 0), entry.sequence);
     held.leave(last);
+}
+
+test "entities share the pages of the process past what they once had, and at the end of them fail naming themselves" {
+    for ([_]usize{ 128 * 1024 * 1024, (Entities.Configuration{}).guaranteed() }) |budget| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var memory: lightning_rod.Memory = .init(std.heap.page_allocator, std.testing.io);
+        defer memory.deinit();
+        memory.budget = budget;
+        const inputs = try arena.allocator().create(Inputs);
+        inputs.* = .{};
+        var deps: Entities.Dependencies = undefined;
+        deps.inputs = inputs;
+        deps.memory = &memory;
+        const held = try Entities.allocate(arena.allocator(), std.testing.io, .{}, deps);
+        try std.testing.expectEqualStrings("entities", held.pool.name);
+        _ = try held.enter(1, 1);
+        while (held.pool.take()) |_| {} else |_| {}
+        // Every page of the process is theirs, past the 64 MiB they once had to themselves.
+        try std.testing.expect(held.pool.exhausted);
+        try std.testing.expectEqual(budget, held.pool.held * pool.page_bytes);
+        const failed = for (2..1 << 20) |id| {
+            _ = held.enter(id, 1) catch |err| break err;
+        } else unreachable;
+        try std.testing.expectEqual(error.MemoryExhausted, failed);
+    }
 }
 
 test "network ids of players and entities never meet, and entities keep the phases their slots have" {

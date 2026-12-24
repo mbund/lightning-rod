@@ -124,11 +124,13 @@ pub const WorldBlocks = struct {
     pub const id = "lightning_rod:world_blocks";
 
     pub const Configuration = struct {
-        /// Memory blocks in memory live in, an owner's budget. The light of them lives in it too, in
-        /// what the blocks leave. With none left columns wait for some, and where nothing ticks then
-        /// is where they wait, which is told. Null for what every column the simulation has rows for
-        /// takes at its widest (`formatMemory`), or what the machine has left if less: only what
-        /// columns use is ever touched. A test passes its own, so runs are alike on any machine.
+        /// Memory blocks in memory live in. The light of them lives in it too, in what the blocks
+        /// leave. With none left columns wait for some, and where nothing ticks then is where they
+        /// wait, which is told. Null for a share of the pages of the process, as many as the machine
+        /// has, with `guaranteedMemory` always kept for the blocks whatever else takes, and with
+        /// none to share for what every column the simulation has rows for takes at its widest
+        /// (`formatMemory`). Only what columns use is ever touched. A test passes its own, so runs
+        /// are alike on any machine.
         memory: ?usize = null,
         /// Columns on their way from the terrain thread at once, each with room for its widest sections.
         loads: usize = 64,
@@ -148,7 +150,7 @@ pub const WorldBlocks = struct {
         digests: *lightning_rod.Digests,
         /// Columns come from the terrain thread when they come: each tick records which it took.
         inputs: *lightning_rod.Inputs,
-        /// What the server reserved before, which a pool sized by the machine leaves it.
+        /// The pages of the process, shared with whatever else draws on them.
         memory: ?*lightning_rod.Memory = null,
     };
 
@@ -264,14 +266,13 @@ pub const WorldBlocks = struct {
         const capacity = deps.domains.simulation.capacity();
         // Rows are read as far as two beyond the furthest a player simulates.
         const distances: usize = @intCast(deps.domains.simulation.maximum_radius + 3);
-        const memory = configuration.memory orelse derivedMemory(deps, capacity, configuration.loads);
-        if (memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
+        if (configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
         const self = try allocator.create(WorldBlocks);
         var blocks: usize = 0;
         for (configuration.blocks_of) |block| blocks = @max(blocks, block + 1);
         self.* = .{
             .deps = deps,
-            .pool = try .init(allocator, memory),
+            .pool = undefined,
             .sections = undefined,
             .biome_refs = try .init(allocator, capacity * sections_max),
             .biomes = undefined,
@@ -294,6 +295,9 @@ pub const WorldBlocks = struct {
             .write_edits = try allocator.alloc(chunks.BlockEdit, write_max),
             .event_handlers = try allocator.alloc(?block_events.Handler, blocks),
         };
+        try self.pool.begin(allocator, .{ .name = "world_blocks", .fixed = configuration.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = guaranteedMemory(configuration.loads), .alone = formatMemory(capacity, configuration.loads) });
+        if (self.pool.pageCount() < 2 * column_pages) return error.InvalidConfiguration;
+        self.keepFree();
         @memset(self.event_handlers, null);
         const marks = try allocator.alloc(u8, configuration.blocks_of.len);
         @memset(marks, 0);
@@ -868,6 +872,7 @@ pub const WorldBlocks = struct {
         // In order: a column gone and asked for again is taken by the first that arrives for it.
         std.mem.copyForwards(Asked, self.asked[at .. self.asked_count - 1], self.asked[at + 1 .. self.asked_count]);
         self.asked_count -= 1;
+        self.keepFree();
         if (asked.gone) return;
         const row = &self.rows[asked.row];
         assert(row.state == .loading);
@@ -906,20 +911,12 @@ pub const WorldBlocks = struct {
         return (rows * (column_pages + light_column_pages) + (loads + 1) * column_pages + light_kept_pages) * Pages.page_bytes;
     }
 
-    /// `formatMemory`, or less if the machine has less left as the server starts: what the kernel
-    /// counts available, or what the server's control group has left if less, beside what the
-    /// server reserved and has not touched yet, which takes from that as it is used.
-    fn derivedMemory(deps: Dependencies, rows: usize, loads: usize) usize {
-        const format = formatMemory(rows, loads);
-        const io = deps.chunks.io;
-        const reserved = if (deps.memory) |memory| memory.reserved() else 0;
-        const untouched = reserved -| (system.machine.resident(io) orelse 0);
-        const left = system.machine.memoryLeft(io);
-        const machine: usize = if (left) |found| @intCast(@min(found.bytes -| untouched, std.math.maxInt(usize))) else format;
-        const bound: []const u8 = if (format <= machine) "format" else @tagName(left.?.bound);
-        const chosen = std.mem.alignBackward(usize, @min(format, machine), Pages.page_bytes);
-        std.log.info("event=world_blocks_memory bytes={d} bound={s} format_bytes={d} left_bytes={?d} untouched_bytes={d} rows={d}", .{ chosen, bound, format, if (left) |found| found.bytes else null, untouched, rows });
-        return chosen;
+    /// What a share of the pages of the process keeps for the blocks whatever else takes, so no
+    /// farm of entities leaves the terrain still: room to ask for every column the loads hold and
+    /// one more, each at its widest, the light of as many as the light in memory asks for at once
+    /// and one more, at its densest, and what the light in memory keeps for reads.
+    pub fn guaranteedMemory(loads: usize) usize {
+        return ((loads + 1) * column_pages + (light_asks + 1) * light_column_pages + light_kept_pages) * Pages.page_bytes;
     }
 
     /// The fewest pages a pool holding this many still has free to ask for a column with none on its
@@ -935,6 +932,12 @@ pub const WorldBlocks = struct {
     /// as blocks come before all that is made of them.
     pub fn keptPages(self: *const WorldBlocks) usize {
         return (self.asked_count + 1) * column_pages;
+    }
+
+    /// What no other sharer of the pages takes: what the blocks keep, and room for the light of as
+    /// many columns as the light in memory asks for at once and one more, at its densest.
+    fn keepFree(self: *WorldBlocks) void {
+        self.pool.keep(self.keptPages() + (light_asks + 1) * light_column_pages);
     }
 
     /// Columns wanted wait for room in the pool: told once as they begin to, and again once
@@ -961,6 +964,7 @@ pub const WorldBlocks = struct {
                 if (self.loader.request(&.{.{ .column = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = held.minimum, .count = held.count }, .distance = held.distance }}) == 0) return;
                 self.asked[self.asked_count] = .{ .column = column, .row = row };
                 self.asked_count += 1;
+                self.keepFree();
                 held.state = .loading;
             }
             self.unwant(distance);

@@ -3,7 +3,8 @@ const storage = @import("storage");
 const records = @import("records");
 const Players = @import("players").players.Players;
 const Domains = @import("domains").domains.Domains;
-const Inputs = @import("lightning_rod").Inputs;
+const lightning_rod = @import("lightning_rod");
+const Inputs = lightning_rod.Inputs;
 const ticks = @import("ticks.zig");
 
 const Ticks = ticks.Ticks;
@@ -30,11 +31,11 @@ const World = struct {
     inputs: Inputs,
 
     fn init(self: *World, allocator: std.mem.Allocator, store: *storage.Store) !void {
-        return self.initNamed(allocator, store, null);
+        return self.initNamed(allocator, store, null, null);
     }
 
     /// Registers a kind named `before` ahead of the marking kind, as a server whose plugins changed.
-    fn initNamed(self: *World, allocator: std.mem.Allocator, store: *storage.Store, before: ?[]const u8) !void {
+    fn initNamed(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8) !void {
         self.player_records = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .position = .{ .x = 8, .y = 64, .z = 8 } }};
         self.plugin = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 2 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.plugin.initIndexes(allocator);
@@ -42,7 +43,7 @@ const World = struct {
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         const workspaces = try records.Workspaces.init(allocator, store.io, .{});
         self.inputs = .{ .tick = store.lastTick() };
-        self.ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs });
+        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs, .memory = memory });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
@@ -78,7 +79,7 @@ test "saved ticks keep their kind by name when kinds register in another order o
         var world: World = undefined;
         // The first run registers a kind the others do not, so the marking kind moves, and the
         // last registers one new to the world.
-        try world.initNamed(arena.allocator(), &store, switch (run) {
+        try world.initNamed(arena.allocator(), &store, null, switch (run) {
             0 => "test:gone",
             1 => null,
             else => "test:fresh",
@@ -250,4 +251,36 @@ test "imported ticks run their delays from when their column first loads, in the
     // Delays count from the tick the column loaded on, which the overdue one runs the tick after.
     try std.testing.expectEqual(world.recorder.runs[0].tick + 2, world.recorder.runs[1].tick);
     try std.testing.expectEqual(world.recorder.runs[1].tick, world.recorder.runs[2].tick);
+}
+
+test "scheduled ticks share the pages of the process past what they once had, and at the end of them fail naming themselves" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    for ([_]usize{ 64 * 1024 * 1024, Ticks.Configuration.guaranteed }, 0..) |budget, run| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = if (run == 0) "ticks-shared" else "ticks-small", .io_mode = .standard });
+        defer store.deinit();
+        var memory: lightning_rod.Memory = .init(std.heap.page_allocator, io);
+        defer memory.deinit();
+        memory.budget = budget;
+        var world: World = undefined;
+        try world.initNamed(arena.allocator(), &store, &memory, null);
+        try world.step();
+        try std.testing.expectEqualStrings("ticks", world.ticks.pool.name);
+        // Every block of the column the player stands in, ticked once, until there is no room.
+        var scheduled: usize = 0;
+        const failed = for (0..16 * 16 * 8192) |cell| {
+            const position: ticks.Position = .{ .x = @intCast(cell % 16), .z = @intCast(cell / 16 % 16), .y = @as(i32, @intCast(cell / 256)) - 4096 };
+            world.ticks.schedule(.{ .world = 0, .position = position, .kind = world.kind }, 1000) catch |err| break err;
+            scheduled += 1;
+        } else unreachable;
+        try std.testing.expectEqual(error.TickCapacity, failed);
+        try std.testing.expect(world.ticks.pool.exhausted);
+        const before = @import("queue.zig").Queue.mostIn(Ticks.Configuration.guaranteed);
+        if (run == 0) try std.testing.expect(scheduled > before) else try std.testing.expect(scheduled <= before and scheduled > before / 2);
+        // Out of room is a tick dropped, not a server stopped.
+        try world.step();
+    }
 }

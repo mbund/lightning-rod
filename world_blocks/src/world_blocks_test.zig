@@ -75,6 +75,11 @@ pub const Fixture = struct {
     inputs: lightning_rod.Inputs = .{},
 
     pub fn init(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize) !void {
+        return self.initIn(io, path, memory, null);
+    }
+
+    /// With the pages of a process the blocks share, if no memory of their own.
+    pub fn initIn(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize, process: ?*lightning_rod.Memory) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
         self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
@@ -92,7 +97,7 @@ pub const Fixture = struct {
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
-        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .blocks_of = &blocks_of, .updates = 4096 }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds, .digests = &self.digests, .inputs = &self.inputs });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .blocks_of = &blocks_of, .updates = 4096 }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds, .digests = &self.digests, .inputs = &self.inputs, .memory = process });
         self.terrain.attach();
     }
 
@@ -356,6 +361,41 @@ test "with no memory left columns wait, and come once others go" {
     var edits: [4096]module.Edit = undefined;
     for (&edits, 0..) |*edit, at| edit.* = .{ .position = .{ .x = @intCast(at % 16), .y = @intCast(at / 256), .z = @intCast(at / 16 % 16) }, .state = @intCast(1 + at % 4000) };
     try testing.expectError(error.MemoryExhausted, fixture.blocks.set(1, &edits, .quiet));
+}
+
+test "columns that fill the pages of the process leave entities what they are guaranteed, and wait" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const guaranteed = 2 * 1024 * 1024;
+    var memory: lightning_rod.Memory = .init(std.heap.page_allocator, io);
+    defer memory.deinit();
+    memory.budget = WorldBlocks.guaranteedMemory((WorldBlocks.Configuration{ .blocks_of = &.{} }).loads) + guaranteed + 1024 * 1024;
+    var fixture: Fixture = undefined;
+    try fixture.initIn(io, "shared", null, &memory);
+    defer fixture.deinit();
+    var entities: chunks.section_tables.Pages.Pool = undefined;
+    try entities.begin(testing.allocator, .{ .name = "entities", .fixed = null, .shared = try memory.pages(), .guaranteed = guaranteed });
+    fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    for (0..100) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    // The blocks take all they may, as many columns more would.
+    while (fixture.blocks.pool.take()) |_| {} else |_| {}
+    try testing.expect(!entities.exhausted);
+    // Columns wanted now wait, told once.
+    fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
+    for (0..100) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    try testing.expect(fixture.blocks.full);
+    try testing.expectEqual(@as(u64, 1), fixture.blocks.full_count);
+    // Entities, which cannot wait, have every page they were promised and no more.
+    for (0..guaranteed / chunks.section_tables.Pages.page_bytes) |_| _ = try entities.take();
+    try testing.expectError(error.MemoryExhausted, entities.take());
+    try fixture.step();
 }
 
 test "block entity data goes to the store in order, is a change where blocks are in memory, and goes with its block" {
