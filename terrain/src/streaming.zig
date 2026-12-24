@@ -1182,9 +1182,11 @@ pub const Streaming = struct {
         // What each block entity type sends is fixed from here: the reads are sized by it.
         deps.blocks.seal();
         self.entity_data = try .init(allocator, deps.chunks, deps.blocks);
-        // A batch at its bounds has to fit the room sessions keep for one parcel.
-        const largest = @max(2 * chunks.Light.maximum_bytes + chunks.Delivery.Column.bound, @max(batchBytes(), if (deps.blocks.data_max == 0) @as(usize, 0) else chunk_encoding.BlockEntityData.bytes_max));
-        if (sessions.parcel.Writer.bytesFor(batch_max, 2 * batch_max, deps.sessions.config.connections, self.stitchers.len, largest) > deps.sessions.parcelRoom()) return error.InvalidConfiguration;
+        // A batch at its bounds, every column for every player, has to fit the room sessions keep
+        // for one parcel, and so have the frames and block entities it names.
+        const batch = sessions.parcel.Writer.bytesFor(batchContent(batch_max, batch_max * self.views.len, self.views.len), deps.sessions.config.connections, self.stitchers.len);
+        const entities = if (deps.blocks.data_max == 0) @as(usize, 0) else chunk_encoding.BlockEntityData.bytes_max;
+        if (@max(batch, 2 * chunks.Light.maximum_bytes + chunks.Delivery.Column.bound, entities) > deps.sessions.parcelRoom()) return error.InvalidConfiguration;
         for (self.stitchers, deps.sessions.stitchers[0..self.stitchers.len]) |*stitcher, *place| place.* = stitcher.interface();
         try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
         @memset(self.light_fresh, false);
@@ -2070,7 +2072,17 @@ pub const Streaming = struct {
         names[0] = frames;
         var named: usize = 1;
         defer service.letGoOf(names[0..named]);
-        var writer = service.reserveParcel(count, 2 * count, batchBytes()) orelse return progressed;
+        var recipient_counts: [batch_max]usize = undefined;
+        {
+            const cpu = self.cpu.recipients.start();
+            defer cpu.end();
+            self.planRecipients(pending[0..count], recipient_counts[0..count]);
+        }
+        var planned: usize = 0;
+        for (recipient_counts[0..count]) |those| planned += those;
+        var writer = service.reserveParcel(batchContent(count, planned, self.views.len)) orelse return progressed;
+        var encoded_indices: [batch_max]usize = undefined;
+        var light_updates: [batch_max]lighting.Receipt.Update = undefined;
         var kept: [batch_max]KeptFrame = undefined;
         var kept_count: usize = 0;
         var frame_room = self.deps.lighting.deliveryBytes() + chunks.Light.maximum_bytes;
@@ -2082,14 +2094,6 @@ pub const Streaming = struct {
             self.forgetBatches(opened);
             service.letGoOf(&.{writer.block});
         };
-        var encoded_indices: [batch_max]usize = undefined;
-        var light_updates: [batch_max]lighting.Receipt.Update = undefined;
-        var recipient_counts: [batch_max]usize = undefined;
-        {
-            const cpu = self.cpu.recipients.start();
-            defer cpu.end();
-            self.planRecipients(pending[0..count], recipient_counts[0..count]);
-        }
         for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
             var recipients = recipient_count;
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
@@ -2438,10 +2442,17 @@ pub const Streaming = struct {
 
     const KeptFrame = struct { world: u32, at: Position, trailing: bool, revisions: [9]u64, span: sessions.parcel.Span };
 
-    /// The most a pass writes in its parcel beside records: its true sections, and each column's
-    /// batch start and end.
-    fn batchBytes() usize {
-        return batch_max * (stitching.truthBytes(reach_sections_max) + 2 * batch_end_bytes);
+    /// The most a pass writes in its parcel: its columns with their true sections, for so many
+    /// recipients in all, and the start and end of each player's batch. One column may begin the
+    /// batch of every player it is for.
+    fn batchContent(columns: usize, planned: usize, playing: usize) sessions.parcel.Writer.Content {
+        const batches = @min(planned, playing);
+        return .{
+            .chunks = columns,
+            .packets = 2 * batches,
+            .recipients = planned + 2 * batches,
+            .bytes = columns * stitching.truthBytes(reach_sections_max) + 2 * batches * batch_end_bytes,
+        };
     }
 
     /// Each player's columns of a pass go out in one batch, opened before the first of them and
@@ -4398,6 +4409,30 @@ test "a face feeds the section across it where a cell of it holds light 2 or mor
     try std.testing.expectEqual(@as(u32, 0b1000), feeds.down);
     // The east's section 2 changed beside a changed section, so may have fed it before.
     try std.testing.expectEqual([4]u32{ 0b1000, 0b0100, 0, 0b1100 }, feeds.sides);
+}
+
+test "one column that begins and ends the batch of everyone in a crowd fits its parcel" {
+    const parcel = sessions.parcel;
+    const recipients = try std.testing.allocator.alloc(u16, 4096);
+    defer std.testing.allocator.free(recipients);
+    for (recipients, 0..) |*slot, at| slot.* = @intCast(at);
+    const truths: [stitching.truthBytes(Streaming.reach_sections_max)]u8 = @splat(1);
+    for ([_]usize{ 1, 64, 1024, 4096 }) |playing| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const room = parcel.Writer.bytesFor(Streaming.batchContent(1, playing, playing), playing, 1);
+        // No page more than was asked for.
+        var memory: @typeInfo(@FieldType(parcel.Blocks, "memory")).pointer.child = try .init(arena.allocator(), room);
+        var blocks: parcel.Blocks = try .init(arena.allocator(), &memory);
+        const block = blocks.take(room, 0).?;
+        var writer: parcel.Writer = .{ .blocks = &blocks, .block = block, .shares = .{ .slots = playing } };
+        const batch_bytes: [Streaming.batch_end_bytes]u8 = @splat(2);
+        for (recipients[0..playing]) |slot| writer.packet(&batch_bytes, &.{slot});
+        var chunk = std.mem.zeroes(parcel.Chunk);
+        chunk.truths = blocks.put(block, &truths);
+        writer.chunk(&chunk, recipients[0..playing]);
+        for (recipients[0..playing]) |slot| writer.packet(&batch_bytes, &.{slot});
+    }
 }
 
 test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {

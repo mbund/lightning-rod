@@ -362,18 +362,32 @@ pub const Writer = struct {
     /// Each share's first record, which the log's entry holds, and the last so far.
     firsts: [Shares.count_max]Span = @splat(.{}),
     lasts: [Shares.count_max]Span = @splat(.{}),
+    /// What is left of the run each share writes its records in, so they lie side by side.
+    runs: [Shares.count_max]Span = @splat(.{}),
+
+    /// A run is a machine page, or the one record longer than that.
+    const run_bytes = 4096;
 
     /// The most blocks a parcel names besides its own.
     pub const names_max = 64;
 
-    /// The most a parcel's records and bytes take in its block: the records, each for so many
-    /// connections in all, the bytes they name, and what is left at the end of a page by a record
-    /// that did not fit there.
-    pub fn bytesFor(chunks: usize, packets: usize, connections: usize, shares: usize, bytes: usize) usize {
-        const longest = recordBytes(.chunk, connections);
+    /// What a parcel holds at most: its records, how many connections those are for in all, each
+    /// counted once for every record it is named in, and the bytes they name.
+    pub const Content = struct { chunks: usize = 0, packets: usize = 0, recipients: usize, bytes: usize };
+
+    /// The most that takes in its block: a record for every share that has someone it is for, the
+    /// bytes, what is left of each run, and what is left at the end of a page by a run that did not
+    /// fit there.
+    pub fn bytesFor(content: Content, connections: usize, shares: usize) usize {
+        const longest = @max(recordBytes(.chunk, connections), run_bytes);
         assert(longest <= page_bytes);
-        const each = shares * 8 + connections * @sizeOf(u16);
-        const total = chunks * (shares * recordBytes(.chunk, 0) + each) + packets * (shares * recordBytes(.packet, 0) + each) + bytes +
+        const chunk_records = @min(content.chunks * shares, content.recipients);
+        const packet_records = @min(content.packets * shares, content.recipients);
+        // Each record ends on eight bytes, and what it names begins on as many. What a run has left
+        // is less than the record that did not fit, so runs take twice their records at most, and
+        // each share's last one.
+        const records = chunk_records * (recordBytes(.chunk, 0) + 8) + packet_records * (recordBytes(.packet, 0) + 8) + content.recipients * @sizeOf(u16);
+        const total = 2 * records + @min(shares, content.recipients) * run_bytes + (content.chunks + content.packets) * 8 + content.bytes +
             output_log.audienceWords(connections) * 8 + names_max * 4 + 16;
         // A page is left with less than the longest record free.
         const filled = page_bytes - longest + 1;
@@ -413,7 +427,12 @@ pub const Writer = struct {
         for (recipients) |slot| counts[self.shares.of(slot)] += 1;
         for (counts[0..self.shares.count], 0..) |count, share| {
             if (count == 0) continue;
-            const span = self.blocks.place(self.block, recordBytes(kind, count));
+            const length: u32 = @intCast(recordBytes(kind, count));
+            const run = &self.runs[share];
+            if (run.length < length) run.* = self.blocks.place(self.block, @max(length, run_bytes));
+            const span: Span = .{ .page = run.page, .offset = run.offset, .length = length };
+            run.offset += length;
+            run.length -= length;
             const bytes = self.blocks.pageAt(span.page)[span.offset..][0..span.length];
             const header: *Header = @ptrCast(@alignCast(bytes.ptr));
             header.* = .{ .kind = kind, .recipients = count };
@@ -447,7 +466,7 @@ test "each share reads its records in the order they were written" {
     var memory: Memory = try .init(arena.allocator(), 16 * page_bytes);
     var blocks: Blocks = try .init(arena.allocator(), &memory);
     const shares: Shares = .{ .count = 2, .slots = 4 };
-    const block = blocks.take(Writer.bytesFor(700, 2, 8, 2, 7), 0).?;
+    const block = blocks.take(Writer.bytesFor(.{ .chunks = 700, .packets = 2, .recipients = 702 * 8, .bytes = 7 }, 8, 2), 0).?;
     var writer: Writer = .{ .blocks = &blocks, .block = block, .shares = shares };
     writer.packet("begin", &.{ 1, 6 });
     // Enough of them that they go over several pages.
@@ -509,15 +528,17 @@ test "a parcel at its bound fits the room taken for it" {
     const connections = 4096;
     var recipients: [connections]u16 = undefined;
     for (&recipients, 0..) |*slot, at| slot.* = @intCast(at);
-    var memory: Memory = try .init(arena.allocator(), 64 * page_bytes);
+    var memory: Memory = try .init(arena.allocator(), 1024 * page_bytes);
     for ([_]usize{ 1, 4, 16 }) |count| {
         var blocks: Blocks = try .init(arena.allocator(), &memory);
-        const block = blocks.take(Writer.bytesFor(32, 32, connections, count, 32 * 100), 0).?;
+        const block = blocks.take(Writer.bytesFor(.{ .chunks = 32, .packets = 32 + 2 * connections, .recipients = (64 + 2) * connections, .bytes = 32 * 100 + 2 * connections * 10 }, connections, count), 0).?;
         var writer: Writer = .{ .blocks = &blocks, .block = block, .shares = .{ .count = count, .slots = connections / count } };
         for (0..32) |x| {
             writer.chunk(&testChunk(@intCast(x), .{}), &recipients);
             writer.packet(&@as([100]u8, @splat(1)), &recipients);
         }
+        // Each connection's own start and end of a batch of chunks.
+        for (0..2) |_| for (recipients) |slot| writer.packet(&@as([10]u8, @splat(2)), &.{slot});
         blocks.letGo(block);
         blocks.free(0);
         try testing.expectEqual(memory.pool.pageCount(), memory.pool.freeCount());

@@ -621,7 +621,7 @@ test "each connection is given exactly what is for it, in order, however far beh
         var memory = try Memory.init(allocator, 64 * Pages.page_bytes);
         var log = try OutputLog.init(allocator, connections, &memory, 256 * 1024);
         // What another thread prepares goes in parcels, entered as each tick ends, less what was forgotten.
-        const room = parcel.Writer.bytesFor(0, 1, connections, 1, 256 * 1024);
+        const room = parcel.Writer.bytesFor(.{ .packets = 1, .recipients = connections, .bytes = 256 * 1024 }, connections, 1);
         log.parcel_reserve = parcel.Blocks.pagesFor(room);
         var side_due: [connections]std.ArrayList(u32) = @splat(.empty);
         var refused: usize = 0;
@@ -905,7 +905,7 @@ test "a parcel is read in order with the packets about it, by each share" {
     defer arena.deinit();
     var memory: Memory = try .init(arena.allocator(), 32 * Pages.page_bytes);
     var log: OutputLog = try .init(arena.allocator(), 8, &memory, 1000);
-    const room = parcel.Writer.bytesFor(0, 2, 8, 2, 8);
+    const room = parcel.Writer.bytesFor(.{ .packets = 2, .recipients = 16, .bytes = 8 }, 8, 2);
     log.parcel_reserve = parcel.Blocks.pagesFor(room);
     const both = [_]Handle{ .{ .index = 1, .generation = 1 }, .{ .index = 6, .generation = 1 } };
     for (both) |handle| log.open(handle);

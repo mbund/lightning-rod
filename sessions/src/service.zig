@@ -417,9 +417,9 @@ pub const Service = struct {
     pub const BackgroundError = SendError || error{Stale};
 
     /// The most one parcel takes: a batch of columns or packets of a page each, with one packet past
-    /// that, each column with its batch's start and end.
+    /// that, for everyone, and for each connection the start and end of its batch.
     pub fn parcelBytes(connections: usize, page_bytes: usize) usize {
-        return parcel.Writer.bytesFor(batch_max, 2 * batch_max, connections, 1, batch_max * page_bytes + packet_bytes_max);
+        return parcel.Writer.bytesFor(.{ .chunks = batch_max, .packets = batch_max + 2 * connections, .recipients = (batch_max + 2) * connections, .bytes = batch_max * page_bytes + packet_bytes_max }, connections, 1);
     }
 
     pub fn memoryBytes(self: *const Service) usize {
@@ -538,7 +538,7 @@ pub const Service = struct {
             if (self.owner.isStale(self)) return error.Stale;
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
             if (self.role == .tick) return self.owner.append(recipients, .{}, self.bytes[0..length]);
-            var writer = self.owner.takeParcel(0, 1, length) orelse return error.Stale;
+            var writer = self.owner.takeParcel(.{ .packets = 1, .recipients = self.owner.config.connections, .bytes = length }) orelse return error.Stale;
             if (self.owner.addPacket(&writer, self.bytes[0..length], recipients) != 0) self.owner.sendParcel(&writer, &.{}) else self.owner.log.blocks.letGo(writer.block);
         }
 
@@ -736,8 +736,8 @@ pub const Service = struct {
 
     /// Room for a parcel of so many chunks, packets and bytes, holding `publication`. None while it
     /// is full: whoever asked tries again once the tick under way ends.
-    fn takeParcel(self: *Service, columns: usize, packets: usize, bytes: usize) ?parcel.Writer {
-        const block = self.log.takeBlock(parcel.Writer.bytesFor(columns, packets, self.config.connections, self.shares.count, bytes)) orelse {
+    fn takeParcel(self: *Service, content: parcel.Writer.Content) ?parcel.Writer {
+        const block = self.log.takeBlock(parcel.Writer.bytesFor(content, self.config.connections, self.shares.count)) orelse {
             self.background_retry.store(true, .release);
             return null;
         };
@@ -775,11 +775,11 @@ pub const Service = struct {
 
     /// Any thread that chooses chunks. Room for a parcel, or none, as `takeParcel`, filled with
     /// nothing held. Then it is published, or given back.
-    pub fn reserveParcel(self: *Service, columns: usize, packets: usize, bytes: usize) ?parcel.Writer {
+    pub fn reserveParcel(self: *Service, content: parcel.Writer.Content) ?parcel.Writer {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         if (self.stopping.load(.acquire)) return null;
-        return self.takeParcel(columns, packets, bytes);
+        return self.takeParcel(content);
     }
 
     /// The most bytes a parcel, or frames taken at once, may ask for.
@@ -824,8 +824,12 @@ pub const Service = struct {
     /// Packets made beside the tick, in one parcel. All go or, with no room, none.
     fn publishBackground(self: *Service, publications: []const Publication, accepted: []usize) void {
         var total: usize = 0;
-        for (publications) |publication| total += publication.length;
-        var writer = self.takeParcel(0, publications.len, total) orelse return;
+        var recipients_total: usize = 0;
+        for (publications) |publication| {
+            total += publication.length;
+            recipients_total += publication.recipients.len;
+        }
+        var writer = self.takeParcel(.{ .packets = publications.len, .recipients = recipients_total, .bytes = total }) orelse return;
         var anyone = false;
         for (publications, accepted) |publication, *admitted| {
             assert(publication.packet.role == .background);
