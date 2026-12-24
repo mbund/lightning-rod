@@ -223,14 +223,16 @@ pub const Sections = struct {
     /// By state, bits whoever reads wants to know a section may hold. By section, those it may: those
     /// of every state in it since it came in, so a bit stays while its column does.
     marks: []const u8,
-    /// By section, known up to the end of the last row a section came into: past it none is loaded,
-    /// marked or stamped, so room for every row costs nothing until columns come.
-    marked: Reserved(u8),
+    /// Rows a section came into at some time. What is kept by section is written a row at a time as
+    /// its first comes in and read of these alone, so a column costs its own sections, whatever its
+    /// row, and room for every row costs nothing until columns come.
+    known: std.DynamicBitSetUnmanaged,
+    marked: []u8,
     /// By section, the stamp of its last change: what was read of it then reads the same now while it
     /// is the same.
-    stamps: Reserved(u64),
+    stamps: []u64,
     sections_max: usize,
-    refs: Reserved(Ref),
+    refs: []Ref,
     four: Pages.Held(Four),
     eight: Pages.Held(Eight),
     sixteen: Pages.Held(Sixteen),
@@ -244,10 +246,11 @@ pub const Sections = struct {
         if (total > std.math.maxInt(u32)) return error.InvalidConfiguration;
         return .{
             .marks = marks,
-            .marked = try .init(allocator, total),
-            .stamps = try .init(allocator, total),
+            .known = try .initEmpty(allocator, rows),
+            .marked = try Reserved(u8).places(allocator, total),
+            .stamps = try Reserved(u64).places(allocator, total),
             .sections_max = sections_max,
-            .refs = try .init(allocator, total),
+            .refs = try Reserved(Ref).places(allocator, total),
             .four = try .init(allocator, pool),
             .eight = try .init(allocator, pool),
             .sixteen = try .init(allocator, pool),
@@ -255,13 +258,13 @@ pub const Sections = struct {
     }
 
     pub fn isLoaded(self: *const Sections, row: u32, section: usize) bool {
-        const at = self.refOf(row, section);
-        return at < self.refs.high and self.refs.at(at).* != Ref.unloaded;
+        return self.known.isSet(row) and self.refs[self.refOf(row, section)] != Ref.unloaded;
     }
 
     /// A loaded section's blocks.
     pub fn view(self: *const Sections, row: u32, section: usize) View {
-        const ref = self.refs.at(self.refOf(row, section)).*;
+        assert(self.known.isSet(row));
+        const ref = self.refs[self.refOf(row, section)];
         assert(ref != Ref.unloaded);
         return .{ .owner = self, .stamp = self.stamp, .blocks = switch (ref.width) {
             .uniform => .{ .uniform = @intCast(ref.at) },
@@ -273,13 +276,11 @@ pub const Sections = struct {
 
     /// The bits a section may hold.
     pub fn marksOf(self: *const Sections, row: u32, section: usize) u8 {
-        const at = self.refOf(row, section);
-        return if (at < self.marked.high) self.marked.at(at).* else 0;
+        return if (self.known.isSet(row)) self.marked[self.refOf(row, section)] else 0;
     }
 
     pub fn stampOf(self: *const Sections, row: u32, section: usize) u64 {
-        const at = self.refOf(row, section);
-        return if (at < self.stamps.high) self.stamps.at(at).* else 0;
+        return if (self.known.isSet(row)) self.stamps[self.refOf(row, section)] else 0;
     }
 
     /// Brings a section in, its entry copied. One holding a state there is none of went bad, and is
@@ -311,20 +312,28 @@ pub const Sections = struct {
 
     /// Where a section comes in, those of its row known from now on, unloaded until they come.
     fn place(self: *Sections, row: u32, section: usize) usize {
+        if (!self.known.isSet(row)) {
+            self.known.set(row);
+            self.clear(row);
+        }
         const at = self.refOf(row, section);
-        const row_end = self.refOf(row, 0) + self.sections_max;
-        self.refs.fillTo(row_end, .unloaded) catch unreachable;
-        self.marked.fillTo(row_end, 0) catch unreachable;
-        self.stamps.fillTo(row_end, 0) catch unreachable;
-        assert(self.refs.at(at).* == Ref.unloaded);
+        assert(self.refs[at] == Ref.unloaded);
         return at;
+    }
+
+    /// None of a row's sections is loaded, marked or stamped.
+    fn clear(self: *Sections, row: u32) void {
+        const first = self.refOf(row, 0);
+        @memset(self.refs[first..][0..self.sections_max], .unloaded);
+        @memset(self.marked[first..][0..self.sections_max], 0);
+        @memset(self.stamps[first..][0..self.sections_max], 0);
     }
 
     fn came(self: *Sections, at: usize, ref: Ref, marked: u8) void {
         self.stamp += 1;
-        self.stamps.at(at).* = self.stamp;
-        self.refs.at(at).* = ref;
-        self.marked.at(at).* = marked;
+        self.stamps[at] = self.stamp;
+        self.refs[at] = ref;
+        self.marked[at] = marked;
     }
 
     /// Where the entries of sections taken over lie.
@@ -372,15 +381,9 @@ pub const Sections = struct {
     /// A column's sections go.
     pub fn unload(self: *Sections, row: u32) void {
         self.stamp += 1;
-        // Past the last row a section came into, none is loaded.
-        if (self.refOf(row, 0) >= self.refs.high) return;
-        for (0..self.sections_max) |section| {
-            const at = self.refOf(row, section);
-            self.drop(self.refs.at(at).*);
-            self.refs.at(at).* = .unloaded;
-            self.marked.at(at).* = 0;
-            self.stamps.at(at).* = 0;
-        }
+        if (!self.known.isSet(row)) return;
+        for (self.refs[self.refOf(row, 0)..][0..self.sections_max]) |ref| self.drop(ref);
+        self.clear(row);
     }
 
     /// Sets a block of a loaded section, and gives what it was. Memory used up changes nothing, nor
@@ -392,14 +395,14 @@ pub const Sections = struct {
         if (old == state) return old;
         try self.write(at, index, state);
         self.stamp += 1;
-        self.stamps.at(at).* = self.stamp;
-        self.marked.at(at).* |= self.marks[state];
+        self.stamps[at] = self.stamp;
+        self.marked[at] |= self.marks[state];
         return old;
     }
 
     fn write(self: *Sections, at: usize, index: u12, state: u16) !void {
         while (true) {
-            const ref = self.refs.at(at).*;
+            const ref = self.refs[at];
             assert(ref != Ref.unloaded);
             switch (ref.width) {
                 .uniform => {
@@ -408,7 +411,7 @@ pub const Sections = struct {
                     entry.* = .{ .palette = @splat(0), .words = @splat(0) };
                     entry.palette[0] = @intCast(ref.at);
                     entry.palette[1] = state;
-                    self.refs.at(at).* = .{ .at = @intCast(entry_at), .width = .four };
+                    self.refs[at] = .{ .at = @intCast(entry_at), .width = .four };
                     setFour(entry, index, 1);
                     return;
                 },
@@ -421,7 +424,7 @@ pub const Sections = struct {
                     wide.palette[0..16].* = entry.palette;
                     for (&wide.bytes, 0..) |*byte, cell| byte.* = @as(u4, @truncate(entry.words[cell >> 4] >> @intCast((cell & 15) * 4)));
                     self.drop(ref);
-                    self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .eight };
+                    self.refs[at] = .{ .at = @intCast(wide_at), .width = .eight };
                 },
                 .eight => {
                     const entry = self.eight.at(ref.at);
@@ -433,7 +436,7 @@ pub const Sections = struct {
                     const wide = self.sixteen.at(wide_at);
                     for (&wide.states, entry.bytes) |*into, byte| into.* = entry.palette[byte];
                     self.drop(ref);
-                    self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .sixteen };
+                    self.refs[at] = .{ .at = @intCast(wide_at), .width = .sixteen };
                 },
                 .sixteen => {
                     self.sixteen.at(ref.at).states[index] = state;
@@ -470,8 +473,8 @@ pub const Sections = struct {
             .eight => self.eight.drop(ref.at),
             .sixteen => self.sixteen.drop(ref.at),
         } orelse return;
-        assert(self.refs.at(moved.ref).width == ref.width);
-        self.refs.at(moved.ref).* = .{ .at = @intCast(moved.to), .width = ref.width };
+        assert(self.refs[moved.ref].width == ref.width);
+        self.refs[moved.ref] = .{ .at = @intCast(moved.to), .width = ref.width };
     }
 
     fn refOf(self: *const Sections, row: u32, section: usize) usize {
@@ -510,4 +513,27 @@ test "memory used up fails the set and changes nothing" {
     // What is there already can still be set.
     _ = try sections.set(0, 0, 20, 101);
     try testing.expectEqual(@as(u16, 101), sections.view(0, 0).get(20));
+}
+
+test "a column costs its own sections, whatever its row, the first of them to come too" {
+    const allocator = testing.allocator;
+    const rows = 4096;
+    const per_row = 24;
+    const memory = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(memory);
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    var pool = try Pages.Pool.init(fixed.allocator(), 4 * Pages.page_bytes);
+    const marks = testMarks();
+    const untouched = 0x5a;
+    @memset(memory[fixed.end_index..], untouched);
+    var sections = try Sections.init(fixed.allocator(), &pool, &marks, rows, per_row);
+    const before = std.mem.countScalar(u8, memory, untouched);
+    for (0..per_row) |section| try sections.load(rows - 1, section, .{ .blocks = .{ .uniform = 4 } });
+    // A ref, a stamp and marks for each of its sections, and its bit among the rows known.
+    const written = before - std.mem.countScalar(u8, memory, untouched);
+    try testing.expect(written > 0 and written <= per_row * (@sizeOf(Ref) + @sizeOf(u64) + @sizeOf(u8)) + @sizeOf(usize));
+    // Rows before it have none, read or let go.
+    try testing.expect(!sections.isLoaded(0, 0) and sections.marksOf(0, 0) == 0 and sections.stampOf(0, 0) == 0);
+    sections.unload(0);
+    try testing.expect(sections.isLoaded(rows - 1, per_row - 1));
 }

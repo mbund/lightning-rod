@@ -182,9 +182,9 @@ pub const WorldBlocks = struct {
     deps: Dependencies,
     pool: Pages.Pool,
     sections: chunks.Sections,
-    /// By row and section, known up to the end of the last row whose column was kept: those of a row
-    /// are read only while it is there.
-    biome_refs: system.Reserved(u32),
+    /// By row and section. Those of a row are written as its column comes, and read only while it is
+    /// there.
+    biome_refs: []u32,
     biomes: Pages.Held(loader_module.Biomes),
     rows: []Row,
     loader: *Loader,
@@ -280,7 +280,7 @@ pub const WorldBlocks = struct {
             .deps = deps,
             .pool = undefined,
             .sections = undefined,
-            .biome_refs = try .init(allocator, capacity * sections_max),
+            .biome_refs = try system.Reserved(u32).places(allocator, capacity * sections_max),
             .biomes = undefined,
             .rows = try allocator.alloc(Row, capacity),
             .loader = undefined,
@@ -392,7 +392,7 @@ pub const WorldBlocks = struct {
     /// or the section was kept without.
     pub fn biome(self: *const WorldBlocks, world: u32, quart: [3]i32) ?u16 {
         const at = self.place(world, quart[0] >> 2, quart[1] >> 2, quart[2] >> 2) orelse return null;
-        const ref = self.biome_refs.at(@as(usize, at.row) * sections_max + at.section).*;
+        const ref = self.biome_refs[@as(usize, at.row) * sections_max + at.section];
         if (ref == no_biomes) return null;
         return self.biomes.at(ref)[@intCast(((quart[1] & 3) * 4 + (quart[2] & 3)) * 4 + (quart[0] & 3))];
     }
@@ -840,7 +840,7 @@ pub const WorldBlocks = struct {
             .waiting => self.waiting -= 1,
             .there => {
                 self.sections.unload(row);
-                for (self.biome_refs.valid()[@as(usize, row) * sections_max ..][0..sections_max]) |*ref| {
+                for (self.biome_refs[@as(usize, row) * sections_max ..][0..sections_max]) |*ref| {
                     if (ref.* == no_biomes) continue;
                     const at = ref.*;
                     ref.* = no_biomes;
@@ -853,7 +853,7 @@ pub const WorldBlocks = struct {
 
     fn dropBiomes(self: *WorldBlocks, at: usize) void {
         const moved = self.biomes.drop(at) orelse return;
-        self.biome_refs.at(moved.ref).* = @intCast(moved.to);
+        self.biome_refs[moved.ref] = @intCast(moved.to);
     }
 
     /// Takes the columns that came, and records which. A replayed tick takes those its record names,
@@ -904,11 +904,11 @@ pub const WorldBlocks = struct {
             const count = arrival.column.count;
             for (arrival.sections[0..count], 0..) |filed, section| self.sections.bring(row, section, filed, &sections);
             const first = @as(usize, row) * sections_max;
-            self.biome_refs.fillTo(first + sections_max, no_biomes) catch unreachable;
+            @memset(self.biome_refs[first..][0..sections_max], no_biomes);
             for (arrival.biomes[0..count], first..) |place_of, ref| {
                 const at = biomes.of(place_of orelse continue);
                 self.biomes.hold(at, .{ .ref = @intCast(ref) });
-                self.biome_refs.at(ref).* = @intCast(at);
+                self.biome_refs[ref] = @intCast(at);
             }
             self.rows[row].state = .there;
             self.waiting -= 1;
