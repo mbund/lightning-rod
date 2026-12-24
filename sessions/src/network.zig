@@ -86,17 +86,15 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
             errdefer self.registry.deinit();
             try self.registry.attach(options.metrics);
             var maximum_packet: usize = 0;
-            var maximum_recipients: usize = 0;
             for (config.endpoints) |endpoint| {
                 maximum_packet = @max(maximum_packet, endpoint.page_bytes);
-                maximum_recipients = @max(maximum_recipients, endpoint.connections);
             }
             // A lane for each thread that ticks, holding what a tick sends at once and one packet of any size.
             self.staging = try .init(owned, .{ .lanes = config.tick_threads, .bytes = config.tick_pages * maximum_packet + sessions.packet_bytes_max });
             errdefer self.staging.deinit(owned);
             // What every endpoint.s output waits in for the clients furthest behind, as
             // `output_log.memoryBytes` derives it from the connections and the longest packet.
-            const output_bytes = output_log.memoryBytes(connections, sessions.packet_bytes_max, sessions.Service.parcelBytes(maximum_recipients, maximum_packet), config.endpoints.len);
+            const output_bytes = output_log.memoryBytes(connections, sessions.packet_bytes_max, 1, config.endpoints.len);
             self.output_memory = try .init(owned, output_bytes);
             errdefer self.output_memory.pool.deinit(owned);
             self.profiles = try sessions.Profiles.init(owned, connections);
@@ -166,7 +164,7 @@ pub fn Network(comptime Endpoint: type, comptime Plugins: type, comptime Router:
             var buffer_bytes = self.hooks.memoryBytes() + self.staging.memoryBytes() + self.output_memory.pool.pageCount() * output_log.Pages.page_bytes + self.profiles.memoryBytes();
             for (endpoints) |endpoint| buffer_bytes += endpoint.memoryBytes();
             const worker = self.worker;
-            buffer_bytes += worker.compressed.len + worker.storage.len + worker.heads.len * @sizeOf(@TypeOf(worker.heads[0])) + worker.partial.len * @sizeOf(@TypeOf(worker.partial[0]));
+            buffer_bytes += worker.compressed.len + worker.storage.len + worker.partial.len * @sizeOf(usize) + worker.owed.memoryBytes() + worker.turned.memoryBytes();
             const engine = worker.engine;
             buffer_bytes += engine.input.len + engine.output.len + engine.decoded_storage.len + engine.decoded.memoryBytes() + engine.input_bursts.memoryBytes() + engine.configurations.memoryBytes() + engine.control_raw.memoryBytes() + engine.scratch.len + engine.control_storage.len;
             buffer_bytes += engine.packet_bursts.memoryBytes() + engine.control_bursts.memoryBytes();

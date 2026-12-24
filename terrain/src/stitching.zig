@@ -1,5 +1,5 @@
-//! Makes the packet of a chunk a parcel holds, for the network: from the column's frame, whose
-//! compressed pieces go in as they are, and what the parcel says of who it is for. It reads nothing
+//! Makes the packet of a chunk sent, for the network: from the column's frame, whose
+//! compressed pieces go in as they are, and what the chunk says of who it is for. It reads nothing
 //! else, so each share of the connections has one of its own and none waits for another.
 
 const std = @import("std");
@@ -38,13 +38,13 @@ pub const Stitcher = struct {
         return .{ .context = self, .calls = &.{ .begin = begin, .stitch = stitch } };
     }
 
-    /// Another parcel: its pages may be those of one that went.
+    /// The pages of the frame last read may be those of another by now.
     fn begin(context: *anyopaque) void {
         const self: *Stitcher = @ptrCast(@alignCast(context));
         self.last = null;
     }
 
-    fn stitch(context: *anyopaque, _: *const parcel.Blocks, frames: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
+    fn stitch(context: *anyopaque, frames: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
         const self: *Stitcher = @ptrCast(@alignCast(context));
         if (self.last == null or !std.meta.eql(self.last.?.span, chunk.frame)) {
             self.last = null;

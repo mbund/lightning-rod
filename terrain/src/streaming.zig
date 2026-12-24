@@ -1,6 +1,6 @@
 //! Sends players their columns, on the tick. As a tick ends, whoever moved is followed, what they left
 //! is unloaded, light that changed goes to those who hold it, and what is wanted next is asked for of
-//! `preparing`. At its place in the next tick, what landed goes out in one parcel. `choosing` knows
+//! `preparing`. At its place in the next tick, what landed goes out. `choosing` knows
 //! who holds what, and the network makes the packets.
 
 const std = @import("std");
@@ -276,7 +276,7 @@ pub const Streaming = struct {
         break :wires result;
     };
 
-    /// A chunk of a parcel and whom it is for, chained through `next_recipient`.
+    /// A chunk going out and whom it is for, chained through `next_recipient`.
     const Line = struct { hash: u64, slot: u32, first: u32, last: u32, chunk: parcel.Chunk };
     const none = std.math.maxInt(u32);
 
@@ -312,7 +312,7 @@ pub const Streaming = struct {
     /// By slot, the block its frame lies in, and by block, how many slots, or a lending, hold it.
     slot_blocks: []?*parcel.Block,
     block_users: []u32,
-    /// Blocks nobody holds any more, let go of once the tick's parcel names what it does.
+    /// Blocks nobody holds any more, let go of once the tick sent what names them.
     loose: []*parcel.Block,
     loose_count: usize = 0,
     lent: usize = 0,
@@ -329,16 +329,13 @@ pub const Streaming = struct {
     lines: []Line,
     /// By hash, the line there and one, zero of none.
     line_places: []u32,
-    named: []*parcel.Block,
-    named_in: []u64,
     batch_players: []u32,
     batch_handles: []sessions.Handle,
     batch_sizes: []u32,
-    slots: []u16,
     light_targets: []LightTarget,
     targets: []sessions.Service.Target,
     delivered: []sessions.Service.Delivery,
-    /// The most columns a parcel is sure to hold.
+    /// The most columns a tick may always send.
     batch_max: usize,
 
     visibility: Visibility,
@@ -364,8 +361,8 @@ pub const Streaming = struct {
         // Frames lie in blocks lent for them, any of which holds the largest column.
         const block_bytes = Preparing.blockBytes(deps.blocks);
         const lent = Preparing.lent_max * block_bytes;
-        if (lent > deps.sessions.parcelRoom()) {
-            std.log.err("event=frame_room_too_small room_bytes={d} needed_bytes={d}, the sessions' page_bytes set it", .{ deps.sessions.parcelRoom(), lent });
+        if (lent > deps.sessions.frameRoom()) {
+            std.log.err("event=frame_room_too_small room_bytes={d} needed_bytes={d}, the sessions' page_bytes set it", .{ deps.sessions.frameRoom(), lent });
             return error.FrameRoomTooSmall;
         }
         const batch_max = batchMax(slots, count, deps.sessions);
@@ -409,12 +406,9 @@ pub const Streaming = struct {
             .next_recipient = try Reserved(u32).places(allocator, batch_max),
             .lines = try Reserved(Line).places(allocator, batch_max),
             .line_places = try allocator.alloc(u32, try std.math.ceilPowerOfTwo(usize, 2 * batch_max)),
-            .named = try Reserved(*parcel.Block).places(allocator, deps.sessions.log.frames.blocks.len),
-            .named_in = try Reserved(u64).places(allocator, deps.sessions.log.frames.blocks.len),
             .batch_players = try allocator.alloc(u32, count),
             .batch_handles = try allocator.alloc(sessions.Handle, count),
             .batch_sizes = try allocator.alloc(u32, count),
-            .slots = try allocator.alloc(u16, count),
             .light_targets = try allocator.alloc(LightTarget, count),
             .targets = try allocator.alloc(sessions.Service.Target, count),
             .delivered = try allocator.alloc(sessions.Service.Delivery, count),
@@ -490,9 +484,9 @@ pub const Streaming = struct {
         self.deps.chunks.unsubscribeReady(self.deps.chunks.ready());
     }
 
-    /// The most a parcel of so many columns holds: each for one player at the least, whose batch
+    /// The most that goes out with so many columns: each for one player at the least, whose batch
     /// begins and ends.
-    fn batchContent(columns: usize, playing: usize) parcel.Writer.Content {
+    fn batchContent(columns: usize, playing: usize) sessions.Service.Content {
         const batches = @min(columns, playing);
         return .{ .chunks = columns, .packets = 2 * batches, .recipients = columns + 2 * batches, .bytes = 2 * batches * batch_end_bytes };
     }
@@ -502,7 +496,7 @@ pub const Streaming = struct {
         var over = slots + 1;
         while (over - fits > 1) {
             const middle = fits + (over - fits) / 2;
-            if (parcel.Writer.bytesFor(batchContent(middle, playing), service.config.connections, service.shares.count) <= service.parcelRoom()) fits = middle else over = middle;
+            if (service.fitsChunks(batchContent(middle, playing))) fits = middle else over = middle;
         }
         return fits;
     }
@@ -616,50 +610,53 @@ pub const Streaming = struct {
         choosing.ask_count = 0;
     }
 
-    /// What each may be sent of what is here, in one parcel. Refused for want of room, nothing is
-    /// marked sent, and it all goes in a tick to come.
+    /// What each may be sent of what is here. Without room for it nothing is marked sent, and it all
+    /// goes in a tick to come.
     fn sendColumns(self: *Streaming) !void {
         const choosing = &self.choosing;
+        const service = self.deps.sessions;
         const choices = choosing.list(self.batch_max);
         if (choices.len == 0) return;
         try self.repairBehind(choices);
-        const going, const playing, const names = self.chooseGoing(choices);
+        const going, const playing = self.chooseGoing(choices);
         if (going.len == 0) return;
         defer for (self.batch_players[0..playing]) |player| {
             self.batch_sizes[player] = 0;
         };
-        var writer = self.deps.sessions.reserveParcel(batchContent(going.len, playing)) orelse return;
+        if (!service.hasRoomFor(batchContent(going.len, playing))) return;
+        const lines = self.gatherLines(going);
+        const out = service.beginChunks();
+        defer out.end();
         var buffer: [batch_end_bytes]u8 = undefined;
-        for (self.batch_players[0..playing], self.batch_handles[0..playing]) |player, *handle| {
-            handle.* = self.views[player].handle.?;
-            writer.packet(self.deps.packets.writePacket(writeBatchStart, self.views[player].protocol, &buffer, .{}) catch unreachable, &.{@intCast(handle.index)});
-        }
-        self.writeColumns(&writer, going);
         for (self.batch_players[0..playing]) |player| {
+            const view = &self.views[player];
+            out.packet(&.{view.handle.?}, .{ .protocol = view.protocol }, self.deps.packets.writePacket(writeBatchStart, view.protocol, &buffer, .{}) catch unreachable);
+        }
+        for (lines) |*line| {
+            var count: usize = 0;
+            var at = line.first;
+            while (at != none) : (at = self.next_recipient[at]) {
+                self.batch_handles[count] = self.views[going[at].player].handle.?;
+                count += 1;
+            }
+            out.chunk(self.batch_handles[0..count], &line.chunk, self.slot_blocks[line.slot].?);
+        }
+        for (self.batch_players[0..playing]) |player| {
+            const view = &self.views[player];
             const size = self.batch_sizes[player];
-            writer.packet(self.deps.packets.writePacket(writeBatchFinished, self.views[player].protocol, &buffer, .{size}) catch unreachable, &.{@intCast(player)});
+            out.packet(&.{view.handle.?}, .{ .protocol = view.protocol }, self.deps.packets.writePacket(writeBatchFinished, view.protocol, &buffer, .{size}) catch unreachable);
             choosing.senders[player].sent(size);
         }
-        self.deps.sessions.publishParcel(&writer, names, self.batch_handles[0..playing]);
         self.counts.columns.add(going.len);
     }
 
-    /// Of what was chosen, what is current, and the blocks it lies in, each once. How many
-    /// each player gets is counted.
-    fn chooseGoing(self: *Streaming, choices: []const Choice) struct { []Choice, usize, []*parcel.Block } {
+    /// Of what was chosen, what is current. How many each player gets is counted.
+    fn chooseGoing(self: *Streaming, choices: []const Choice) struct { []Choice, usize } {
         var count: usize = 0;
         var playing: usize = 0;
-        var names: usize = 0;
         for (choices) |choice| {
             const entry = &self.choosing.slots[choice.slot];
             if (!entry.landed or !entry.changed.current()) continue;
-            const block = self.slot_blocks[choice.slot].?;
-            const named = &self.named_in[self.deps.sessions.log.frames.idOf(block)];
-            if (named.* != self.choosing.tick) {
-                named.* = self.choosing.tick;
-                self.named[names] = block;
-                names += 1;
-            }
             if (self.batch_sizes[choice.player] == 0) {
                 self.batch_players[playing] = choice.player;
                 playing += 1;
@@ -668,11 +665,11 @@ pub const Streaming = struct {
             self.going[count] = choice;
             count += 1;
         }
-        return .{ self.going[0..count], playing, self.named[0..names] };
+        return .{ self.going[0..count], playing };
     }
 
     /// Players sent the same of a column share a line.
-    fn writeColumns(self: *Streaming, writer: *parcel.Writer, going: []const Choice) void {
+    fn gatherLines(self: *Streaming, going: []const Choice) []Line {
         const mask = self.line_places.len - 1;
         var line_count: usize = 0;
         for (going, 0..) |choice, at| {
@@ -692,20 +689,12 @@ pub const Streaming = struct {
                 self.line_places[place] = @intCast(line_count);
             }
         }
-        for (self.lines[0..line_count]) |*line| {
-            var count: usize = 0;
-            var at = line.first;
-            while (at != none) : (at = self.next_recipient[at]) {
-                self.slots[count] = @intCast(going[at].player);
-                count += 1;
-            }
-            writer.chunk(&line.chunk, self.slots[0..count]);
-        }
         // Each is found where its chain leads, so all go before the places are empty again.
         for (self.lines[0..line_count]) |*line| {
             var place = line.hash & mask;
             while (self.line_places[place] != 0) : (place = (place + 1) & mask) self.line_places[place] = 0;
         }
+        return self.lines[0..line_count];
     }
 
     /// What a player is sent of a column, from its frame, and its client holds from here on.
@@ -741,7 +730,6 @@ pub const Streaming = struct {
             .frontier = frontier,
             .biome_neighbors = biome_neighbors,
             .light = light,
-            .truth = 0,
             .frame = frame.bytes,
             .entities = frame.entities,
         };
@@ -1787,27 +1775,4 @@ test "a face feeds the section across it where a cell of it holds light 2 or mor
     try std.testing.expectEqual(@as(u32, 0b1000), feeds.down);
     // The east's section 2 changed beside a changed section, so may have fed it before.
     try std.testing.expectEqual([4]u32{ 0b1000, 0b0100, 0, 0b1100 }, feeds.sides);
-}
-
-test "a parcel holds the columns of a batch, each for a player of their own or all for everyone" {
-    const recipients = try std.testing.allocator.alloc(u16, 4096);
-    defer std.testing.allocator.free(recipients);
-    for (recipients, 0..) |*slot, at| slot.* = @intCast(at);
-    for ([_]usize{ 1, 64, 1024, 4096 }) |playing| {
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const room = parcel.Writer.bytesFor(Streaming.batchContent(playing, playing), playing, 1);
-        // No page more than was asked for.
-        var memory: @typeInfo(@FieldType(parcel.Blocks, "memory")).pointer.child = try .init(arena.allocator(), room);
-        var blocks: parcel.Blocks = try .init(arena.allocator(), &memory);
-        const block = blocks.take(room, 0).?;
-        var writer: parcel.Writer = .{ .blocks = &blocks, .block = block, .shares = .{ .slots = playing } };
-        const batch_bytes: [Streaming.batch_end_bytes]u8 = @splat(2);
-        const chunk = std.mem.zeroes(parcel.Chunk);
-        for (recipients[0..playing]) |slot| {
-            writer.packet(&batch_bytes, &.{slot});
-            writer.chunk(&chunk, &.{slot});
-            writer.packet(&batch_bytes, &.{slot});
-        }
-    }
 }

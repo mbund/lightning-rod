@@ -7,8 +7,10 @@ const session_protocol = @import("protocol.zig");
 const session_protocol_input = @import("input.zig");
 const Service = @import("service.zig").Service;
 const Event = @import("service.zig").Event;
+const packet_bytes_max = @import("service.zig").packet_bytes_max;
 const framing = @import("framing.zig");
 const output_log = @import("output_log.zig");
+const Owed = @import("owed.zig").Owed;
 const parcel = @import("parcel.zig");
 const Profiles = @import("profiles.zig").Profiles;
 const SingleSimulation = @import("router.zig").SingleSimulation;
@@ -67,9 +69,6 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
         const Engine = engine.Engine(Endpoint, Self);
 
-        /// How much a connection behind was given of the packet its cursor stands at, and in a parcel
-        /// the record that packet is, the first at no length.
-        const Behind = struct { offset: usize = 0, record: parcel.Span = .{} };
         const Previous = struct {
             endpoint: *Service,
             handle: network.Handle,
@@ -97,18 +96,20 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         owner_token: Service.Owner = .{},
         bindings: []?Binding,
         selected_routes: []?SelectedRoute,
-        /// How far each endpoint's log was read for whoever is not behind.
-        heads: []output_log.Position,
-        /// Connections that read the log by themselves, as their ring had no room when they were to
-        /// be given a packet, and what they were given of the one they stand at.
+        /// Connections whose ring had no room for all of theirs, what each is owed, and how much of the
+        /// oldest of that it was given.
         behind: system.IndexSet,
-        partial: []Behind,
-        /// Where a packet is framed, and compressed, and the last one framed, for whoever is behind.
+        owed: Owed,
+        partial: []usize,
+
+        /// What a go of lists is turned into, and where the packets of it are framed side by side, with
+        /// room for one more while `longest` is left. Whoever is behind has one framed there after, the
+        /// last kept while others are owed the same.
+        turned: output_log.Turned,
         storage: []u8,
+        longest: usize,
         compressed: []u8,
-        framed: ?struct { endpoint: usize, at: output_log.Position, record: parcel.Span, bytes: []const u8 } = null,
-        /// The parcel the stitcher was last told of.
-        begun: ?struct { endpoint: usize, at: output_log.Position } = null,
+        framed: ?struct { endpoint: *Service, at: output_log.Position, bytes: []const u8 } = null,
         /// Which share of the connections it sends to.
         share: usize = 0,
         output_ready: []std.atomic.Value(usize),
@@ -133,6 +134,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             }
 
             var maximum: usize = 0;
+            var slots: usize = 0;
 
             for (endpoints, 0..) |endpoint, i| {
                 if (endpoint.owner != null) return error.InvalidConfiguration;
@@ -146,7 +148,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 }
 
                 for (endpoints[0..i]) |previous| if (previous == endpoint) return error.InvalidConfiguration;
-                maximum = @max(maximum, endpoint.framedBound(@max(endpoint.config.page_bytes, @import("service.zig").packet_bytes_max)));
+                maximum = @max(maximum, endpoint.framedBound(@max(endpoint.config.page_bytes, packet_bytes_max)));
+                slots = @max(slots, endpoint.shares.slots);
             }
 
             const instrumentation = try Instrumentation.init(config.metrics, "session.worker");
@@ -160,15 +163,18 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             const selected_routes = try allocator.alloc(?SelectedRoute, config.connections);
             errdefer allocator.free(selected_routes);
             @memset(selected_routes, null);
-            const heads = try allocator.alloc(output_log.Position, endpoints.len);
-            errdefer allocator.free(heads);
-            for (heads, endpoints) |*head, endpoint| head.* = endpoint.log.published.load(.acquire);
-            const partial = try allocator.alloc(Behind, config.connections);
+            const partial = try allocator.alloc(usize, config.connections);
             errdefer allocator.free(partial);
-            @memset(partial, .{});
+            @memset(partial, 0);
             var behind = try system.IndexSet.init(allocator, config.connections);
             errdefer behind.deinit(allocator);
-            const storage = try allocator.alloc(u8, maximum + framing.headroom);
+            var owed = try Owed.init(allocator, config.connections, packet_bytes_max);
+            errdefer owed.deinit(allocator);
+            var turned = try output_log.Turned.init(allocator, slots);
+            errdefer turned.deinit(allocator);
+            const longest = lead_bytes + framing.headroom + maximum;
+            // A cache line for each it may name in one go, and beside those the longest there is.
+            const storage = try allocator.alloc(u8, turned.references.len * std.atomic.cache_line + longest);
             errdefer allocator.free(storage);
             const compressed = try allocator.alloc(u8, maximum + framing.headroom);
             errdefer allocator.free(compressed);
@@ -200,10 +206,12 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 .endpoints = endpoints,
                 .bindings = bindings,
                 .selected_routes = selected_routes,
-                .heads = heads,
                 .behind = behind,
                 .partial = partial,
+                .owed = owed,
+                .turned = turned,
                 .storage = storage,
+                .longest = longest,
                 .compressed = compressed,
                 .output_ready = output_ready,
                 .transfers_ready = transfers_ready,
@@ -224,7 +232,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
             for (endpoints, 0..) |endpoint, index| {
                 endpoint.owner = &self.owner_token;
-                endpoint.log.hand = output_log.OutputLog.nobody;
+                // What was sent before is for nobody of it.
+                endpoint.log.turn(self.share, endpoint.log.reach(self.share));
                 const ready: Service.Readiness = .{
                     .output = &output_ready[index / @bitSizeOf(usize)],
                     .transfers = &transfers_ready[index / @bitSizeOf(usize)],
@@ -237,7 +246,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     _ = ready.inputs.fetchOr(ready.mask, .release);
                     break;
                 };
-                if (endpoint.log.published.load(.acquire) != heads[index]) _ = ready.output.fetchOr(ready.mask, .release);
+                if (endpoint.log.reach(self.share).packets != endpoint.log.lists[self.share].turned.load(.monotonic)) _ = ready.output.fetchOr(ready.mask, .release);
                 for (endpoint.committed_moves) |*word| if (word.load(.acquire) != 0) {
                     _ = ready.transfers.fetchOr(ready.mask, .release);
                     break;
@@ -256,9 +265,10 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 endpoint.readiness = null;
             }
             assert(self.behind.count == 0);
-            self.allocator.free(self.heads);
             self.allocator.free(self.partial);
             self.behind.deinit(self.allocator);
+            self.owed.deinit(self.allocator);
+            self.turned.deinit(self.allocator);
             self.allocator.free(self.storage);
             self.allocator.free(self.compressed);
             self.allocator.free(self.output_ready);
@@ -382,142 +392,151 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             for (self.endpoints) |endpoint| endpoint.discardInputs();
         }
 
-        /// Reads what every endpoint sent, frames each packet once and writes it into the ring of each
-        /// connection it is for, then encrypts every ring's new bytes side by side and sends them. A
-        /// connection whose ring has no room stays where it is in the log, and is given what follows
-        /// as its socket takes it.
+        /// Turns what every endpoint sent into what each connection is given, and writes that into its
+        /// ring, then encrypts every ring's new bytes side by side and sends them. A connection whose
+        /// ring has no room is owed the rest, and given it as its socket takes it.
         fn deliver(self: *Self, io: std.Io) !void {
+            for (self.endpoints) |endpoint| {
+                if (endpoint.stitchers[self.share]) |stitcher| stitcher.calls.begin(stitcher.context);
+            }
             for (self.output_ready, 0..) |*word, word_index| {
                 var ready = word.swap(0, .acq_rel);
                 while (ready != 0) {
                     const index = word_index * @bitSizeOf(usize) + @ctz(ready);
                     ready &= ready - 1;
                     assert(index < self.endpoints.len);
-                    self.read(io, index);
+                    self.read(io, self.endpoints[index]);
                 }
             }
             var at: usize = 0;
             while (at < self.behind.count) {
                 const index = self.behind.indices[at];
-                if (self.catchUp(io, index)) self.behind.remove(index) else at += 1;
+                if (self.catchUp(io, index)) self.forget(index) else at += 1;
             }
             self.engine.sealPlay(io);
         }
 
-        /// What an endpoint sent since, for everyone not behind.
-        fn read(self: *Self, io: std.Io, index: usize) void {
-            const endpoint = self.endpoints[index];
+        /// What an endpoint sent since: each packet is framed once, many side by side, and then each
+        /// connection is given all of those that are for it.
+        fn read(self: *Self, io: std.Io, endpoint: *Service) void {
             const log = &endpoint.log;
-            const start = self.heads[index];
-            var at = start;
+            const reach = log.reach(self.share);
+            var at = log.lists[self.share].read.load(.monotonic);
             // Counted once for the walk: an atomic for each recipient waits on every ring write
             // before it, and cost most of the thread at 512 players.
             const fanout = self.instruments.fanout.start();
             defer fanout.end();
             var given: usize = 0;
             defer self.instruments.fanout_bytes.add(given);
-            while (log.next(&at)) |entry| {
-                if (entry.kind == .parcel) {
-                    var records = log.recordsOf(entry, self.share);
-                    while (records.next()) |record| {
-                        const framed = self.frameRecord(index, entry, record) orelse continue;
-                        for (record.recipients) |slot| if (entry.has(slot)) {
-                            given += self.give(io, endpoint, slot, entry.at, record.at, framed);
-                        };
-                    }
-                    continue;
+            self.framed = null;
+            while (at != reach.lists) {
+                const end = self.turned.begin(log, self.share, at, reach.lists);
+                var used: usize = 0;
+                while (self.storage.len - used >= self.longest) {
+                    const list = log.next(self.share, &at, end) orelse break;
+                    const framed = self.frame(endpoint, list, self.storage[used + lead_bytes ..]) orelse continue;
+                    const start = @intFromPtr(framed.ptr) - @intFromPtr(self.storage.ptr);
+                    std.mem.writeInt(output_log.Short, self.storage[start - 8 ..][0..4], output_log.OutputLog.shortOf(list.at), .little);
+                    std.mem.writeInt(u32, self.storage[start - 4 ..][0..4], @intCast(framed.len), .little);
+                    self.turned.refer(list.slots, @intCast(start));
+                    used = start + framed.len;
                 }
-                const framed = self.frame(index, entry) orelse continue;
-                var slots = entry.slots();
-                while (slots.next()) |slot| given += self.give(io, endpoint, slot, entry.at, .{}, framed);
+                for (endpoint.shares.first(self.share)..endpoint.shares.first(self.share + 1)) |slot| {
+                    const references = self.turned.of(slot);
+                    if (references.len != 0) given += self.give(io, endpoint, slot, references);
+                }
             }
-            self.heads[index] = at;
-            if (at == start) return;
-            for (endpoint.routes, 0..) |route, slot| {
-                const native = route orelse continue;
-                if (self.behind.contains(native.index)) continue;
-                const binding = self.bindings[native.index] orelse continue;
-                if (binding.endpoint != endpoint or binding.handle.index != slot) continue;
-                const recipient = recipientOf(binding.handle);
-                if (log.isOpen(recipient) and log.cursor(recipient) < at) log.advance(recipient, at);
-            }
+            log.turn(self.share, reach);
         }
 
-        /// A packet for one connection, unless it is behind or has no room and so falls behind, and
-        /// how many bytes it was given.
-        fn give(self: *Self, io: std.Io, endpoint: *Service, slot: u32, at: output_log.Position, record: parcel.Span, framed: []const u8) usize {
+        /// Before a packet framed among others: its place in the log and its length.
+        const lead_bytes = 8;
+
+        fn placeAt(self: *const Self, endpoint: *const Service, reference: u32) output_log.Position {
+            return endpoint.log.placeOf(std.mem.readInt(output_log.Short, self.storage[reference - 8 ..][0..4], .little));
+        }
+
+        /// What is for one connection of what was framed, until its ring has no room: what is left it
+        /// is owed. How many bytes it was given.
+        fn give(self: *Self, io: std.Io, endpoint: *Service, slot: usize, references: []const u32) usize {
             const log = &endpoint.log;
             const native = endpoint.routes[slot] orelse return 0;
-            const recipient: output_log.Handle = .{ .index = slot, .generation = log.slots[slot].generation };
-            // Whoever opened the slot after the packet was written reads from past it.
-            if (!log.isOpen(recipient) or log.cursor(recipient) > at or self.behind.contains(native.index)) return 0;
-            const room = self.engine.playRoom(native) orelse return 0;
-            if (room < framed.len) {
-                // It stands here from now on, until its ring took all there is.
-                log.advance(recipient, at);
-                self.partial[native.index] = .{ .record = record };
-                self.behind.insert(native.index);
-                return 0;
+            const opened = log.openedAt(slot) orelse return 0;
+            var left = references;
+            // Whoever opened the slot after a packet was sent is not given it.
+            while (self.placeAt(endpoint, left[0]) < opened) {
+                left = left[1..];
+                if (left.len == 0) return 0;
             }
-            self.engine.writePlay(io, native, framed);
-            return framed.len;
+            var given: usize = 0;
+            if (!self.behind.contains(native.index)) while (true) {
+                const start = left[0];
+                const framed = self.storage[start..][0..std.mem.readInt(u32, self.storage[start - 4 ..][0..4], .little)];
+                const room = self.engine.playRoom(native) orelse return given;
+                if (room < framed.len) {
+                    self.behind.insert(native.index);
+                    log.owes(slot, self.placeAt(endpoint, start));
+                    break;
+                }
+                self.engine.writePlay(io, native, framed);
+                given += framed.len;
+                left = left[1..];
+                if (left.len == 0) return given;
+            };
+            for (left) |reference| {
+                const place = std.mem.readInt(output_log.Short, self.storage[reference - 8 ..][0..4], .little);
+                while (!self.owed.add(native.index, place)) {
+                    // Whoever is owed the most goes, not whoever comes to ask.
+                    const most = self.owed.most();
+                    self.cutOff(io, most);
+                    if (most == native.index) return given;
+                }
+            }
+            return given;
         }
 
-        fn recipientOf(handle: network.Handle) output_log.Handle {
-            return .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
+        /// A connection owed too much is given nothing more, and what was kept for it is there again.
+        fn cutOff(self: *Self, io: std.Io, index: usize) void {
+            const binding = self.bindings[index].?;
+            std.log.warn("event=session_too_far_behind connection={d}:{d}", .{ binding.native.index, binding.native.generation });
+            self.engine.disconnect(io, binding.native);
+            binding.endpoint.log.owes(binding.handle.index, null);
+            self.forget(index);
         }
 
         /// The packet as it goes on the wire: its frame length, and with compression on, its
-        /// decoded length, before it, compressed when it reaches the threshold. Where it is framed is
-        /// the worker's, good until it frames another.
-        fn frame(self: *Self, index: usize, entry: output_log.Entry) ?[]const u8 {
-            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at and last.record.length == 0) return last.bytes;
-            self.framed = null;
-            const number = if (entry.meta.protocol != 0) entry.meta.protocol else self.endpoints[index].config.protocols[0].number;
-            const held = entry.bytes.whole(self.storage[framing.headroom..]);
-            if (held.ptr != self.storage[framing.headroom..].ptr) @memcpy(self.storage[framing.headroom..][0..held.len], held);
-            return self.frameStored(index, entry.at, .{}, held.len, .{ .protocol = number, .decoded = entry.meta.decoded, .pieces = entry.meta.pieces });
-        }
-
-        /// The same of a record of a parcel: a packet ready as it lies, or a chunk stitched here.
-        fn frameRecord(self: *Self, index: usize, entry: output_log.Entry, record: parcel.Records.Record) ?[]const u8 {
-            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at and std.meta.eql(last.record, record.at)) return last.bytes;
-            self.framed = null;
-            const endpoint = self.endpoints[index];
-            const storage = self.storage[framing.headroom..];
-            switch (record.item) {
-                .packet => |span| {
-                    const held = endpoint.log.blocks.whole(span, storage);
-                    if (held.ptr != storage.ptr) @memcpy(storage[0..held.len], held);
-                    return self.frameStored(index, entry.at, record.at, held.len, .{ .protocol = endpoint.config.protocols[0].number });
+        /// decoded length, before it, compressed when it reaches the threshold. A chunk is stitched
+        /// first. It lies in `into`, after room for what is before it, which holds the longest.
+        fn frame(self: *Self, endpoint: *Service, list: output_log.OutputLog.List, into: []u8) ?[]const u8 {
+            const entry = endpoint.log.entry(list.at);
+            const body = into[framing.headroom..];
+            var meta = entry.meta;
+            const length = switch (entry.kind) {
+                .packet => packet: {
+                    if (meta.protocol == 0) meta.protocol = endpoint.config.protocols[0].number;
+                    break :packet entry.bytes.copy(body).len;
                 },
-                .chunk => |chunk| {
+                .chunk => chunk: {
+                    const chunk = entry.chunk();
                     const stitcher = endpoint.stitchers[self.share].?;
-                    if (self.begun == null or self.begun.?.endpoint != index or self.begun.?.at != entry.at) stitcher.calls.begin(stitcher.context);
-                    self.begun = .{ .endpoint = index, .at = entry.at };
-                    const stitched = stitched: {
-                        const timing = self.instruments.stitching.start();
-                        defer timing.end();
-                        break :stitched stitcher.calls.stitch(stitcher.context, &endpoint.log.blocks, &endpoint.log.frames, chunk, storage[0..@import("service.zig").packet_bytes_max]);
-                    } catch |err| {
-                        endpoint.refuseChunk(chunk, record.recipients, entry.audience, err);
+                    const timing = self.instruments.stitching.start();
+                    defer timing.end();
+                    const stitched = stitcher.calls.stitch(stitcher.context, &endpoint.log.frames, chunk, body[0..packet_bytes_max]) catch |err| {
+                        endpoint.refuseChunk(chunk, list, err);
                         return null;
                     };
-                    assert(stitched.bytes.ptr == storage.ptr);
-                    return self.frameStored(index, entry.at, record.at, stitched.bytes.len, .{ .protocol = chunk.protocol, .decoded = stitched.decoded });
+                    assert(stitched.bytes.ptr == body.ptr);
+                    meta = .{ .protocol = chunk.protocol, .decoded = stitched.decoded };
+                    break :chunk stitched.bytes.len;
                 },
-            }
-        }
-
-        fn frameStored(self: *Self, index: usize, at: output_log.Position, record: parcel.Span, length: usize, meta: output_log.Meta) ?[]const u8 {
-            const number = meta.protocol;
+            };
             const compressing = self.instruments.compression.start();
             defer compressing.end();
             const threshold = self.config.compression_threshold;
             const framed = framing: {
-                if (meta.pieces != 0) break :framing self.framePieces(length, meta.pieces, number, threshold);
-                if (meta.decoded != 0) break :framing Endpoint.preparedFrame(number, &self.engine.workspaces, self.storage, length, meta.decoded, threshold, self.compressed);
-                break :framing Endpoint.sharedFrame(number, &self.engine.workspaces, self.storage, length, threshold, self.compressed);
+                if (meta.pieces != 0) break :framing self.framePieces(body[0..length], meta.pieces, meta.protocol, threshold);
+                if (meta.decoded != 0) break :framing Endpoint.preparedFrame(meta.protocol, &self.engine.workspaces, into, length, meta.decoded, threshold, self.compressed);
+                break :framing Endpoint.sharedFrame(meta.protocol, &self.engine.workspaces, into, length, threshold, self.compressed);
             } catch |err| {
                 std.log.warn("event=session_packet_unframed bytes={d} reason={s}", .{ length, @errorName(err) });
                 return null;
@@ -525,13 +544,16 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             self.instruments.encoded_packets.add(1);
             self.instruments.encoded_bytes.add(length);
             self.instruments.framed_bytes.add(framed.len);
-            self.framed = .{ .endpoint = index, .at = at, .record = record, .bytes = framed };
-            return framed;
+            const at = @intFromPtr(framed.ptr) -% @intFromPtr(into.ptr);
+            if (at < into.len) return framed;
+            // It was compressed, and goes beside the others.
+            @memcpy(into[0..framed.len], framed);
+            return into[0..framed.len];
         }
 
         /// Packed pieces as they go on the wire, one frame after another where they are, as
         /// `framing.framePieces` frames them.
-        fn framePieces(self: *Self, length: usize, pieces: u16, number: i32, threshold: ?usize) ![]const u8 {
+        fn framePieces(self: *Self, bytes: []u8, pieces: u16, number: i32, threshold: ?usize) ![]const u8 {
             const Framing = struct {
                 worker: *Self,
                 number: i32,
@@ -540,70 +562,52 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     return Endpoint.sharedFrame(context.number, &context.worker.engine.workspaces, piece, piece_length, context.threshold, context.worker.compressed);
                 }
             };
-            return framing.framePieces(self.storage[framing.headroom..][0..length], pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
+            return framing.framePieces(bytes, pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
         }
 
-        /// Gives a connection that is behind as much as its ring takes. True once it was given
-        /// everything read for the rest, or takes no more.
+        /// Gives a connection that is behind as much of what it is owed as its ring takes. True once
+        /// that is all, or it takes no more.
         fn catchUp(self: *Self, io: std.Io, index: usize) bool {
             const binding = self.bindings[index] orelse return true;
-            const endpoint = binding.endpoint;
-            const recipient = recipientOf(binding.handle);
-            const log = &endpoint.log;
-            if (!log.isOpen(recipient)) return true;
-            const source = for (self.endpoints, 0..) |candidate, at| {
-                if (candidate == endpoint) break at;
-            } else unreachable;
-            const partial = &self.partial[index];
+            const log = &binding.endpoint.log;
+            const slot = binding.handle.index;
+            if (log.openedAt(slot) == null) return true;
             var given: usize = 0;
             defer self.instruments.fanout_bytes.add(given);
-            while (true) {
-                const stands = log.cursor(recipient);
-                var at = stands;
-                // What is for others is passed over, by the page where there is nothing for it.
-                const entry = log.nextFor(&at, recipient.index, self.heads[source]) orelse {
-                    if (at != stands) log.advance(recipient, at);
-                    return true;
+            const partial = &self.partial[index];
+            while (self.owed.first(index)) |short| {
+                const room = self.engine.playRoom(binding.native) orelse break;
+                const at = log.placeOf(short);
+                // Framed only once there is room for some of it.
+                if (room != 0) if (self.frameOwed(binding.endpoint, slot, at)) |framed| {
+                    const count = @min(room, framed.len - partial.*);
+                    self.engine.writePlayPart(io, binding.native, framed[partial.*..][0..count], partial.* + count == framed.len);
+                    given += count;
+                    partial.* += count;
+                    if (partial.* == framed.len) partial.* = 0;
                 };
-                if (!self.giveBehind(io, source, entry, binding.native, recipient.index, partial, &given)) {
-                    if (entry.at != stands) log.advance(recipient, entry.at);
+                if (room == 0 or partial.* != 0) {
+                    log.owes(slot, at);
                     return false;
                 }
-                partial.* = .{};
-                log.advance(recipient, at);
+                self.owed.drop(index);
             }
-        }
-
-        /// What an entry holds for a connection behind, from where it was left. False once its ring took
-        /// no more, `partial` saying where it stands.
-        fn giveBehind(self: *Self, io: std.Io, source: usize, entry: output_log.Entry, native: network.Handle, slot: u32, partial: *Behind, given: *usize) bool {
-            if (entry.kind != .parcel) return self.givePart(io, source, entry, null, native, partial, given);
-            const log = &self.endpoints[source].log;
-            var records = if (partial.record.length != 0) log.blocks.records(partial.record) else log.recordsOf(entry, self.share);
-            while (records.next()) |record| {
-                if (std.mem.indexOfScalar(u16, record.recipients, @intCast(slot)) == null) continue;
-                if (!std.meta.eql(partial.record, record.at)) partial.* = .{ .record = record.at };
-                if (!self.givePart(io, source, entry, record, native, partial, given)) return false;
-            }
+            log.owes(slot, null);
             return true;
         }
 
-        fn givePart(self: *Self, io: std.Io, source: usize, entry: output_log.Entry, record: ?parcel.Records.Record, native: network.Handle, partial: *Behind, given: *usize) bool {
-            const room = self.engine.playRoom(native) orelse return true;
-            // Framed only once there is room for some of it.
-            if (room == 0) return false;
-            const framed = (if (record) |found| self.frameRecord(source, entry, found) else self.frame(source, entry)) orelse return true;
-            const count = @min(room, framed.len - partial.offset);
-            if (count > 0) {
-                self.engine.writePlayPart(io, native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
-                given.* += count;
-                partial.offset += count;
-            }
-            return partial.offset == framed.len;
+        /// A packet framed for whoever is behind, once while they are owed the same.
+        fn frameOwed(self: *Self, endpoint: *Service, slot: usize, at: output_log.Position) ?[]const u8 {
+            if (self.framed) |last| if (last.endpoint == endpoint and last.at == at) return last.bytes;
+            self.framed = null;
+            const framed = self.frame(endpoint, .{ .at = at, .slots = &.{@intCast(slot)} }, self.storage) orelse return null;
+            self.framed = .{ .endpoint = endpoint, .at = at, .bytes = framed };
+            return framed;
         }
 
         fn forget(self: *Self, index: usize) void {
-            self.partial[index] = .{};
+            self.owed.clear(index);
+            self.partial[index] = 0;
             self.behind.remove(index);
         }
 
@@ -710,7 +714,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                                 }
 
                                 const leaving: network.Handle = .{ .index = @intCast(index), .generation = move.generation };
-                                if (source.log.cursor(recipientOf(leaving)) < move.boundary) continue;
+                                if (source.log.standsAt(leaving.index) < move.boundary) continue;
                                 if (source.event_write.load(.monotonic) -% source.event_read.load(.acquire) == source.events.len) continue;
 
                                 const native = source.routes[index].?;
@@ -1142,7 +1146,7 @@ const TestHooks = struct {
 /// what each connection should have been given.
 const OutputTest = struct {
     const Owner = Worker(TestEndpoint, TestHooks, SingleSimulation);
-    const connections = 5;
+    const connections = 16;
     const ring_bytes = 4096;
 
     const One = struct {
@@ -1392,32 +1396,29 @@ const OutputTest = struct {
         for (frame, 0..) |*byte, at| byte.* = byteOf(mark, 0, at);
         const frames = service.reserveFrames(frame.len) orelse return error.NoRoom;
         defer service.letGoOf(&.{frames});
-        var writer = service.reserveParcel(.{ .chunks = 2, .recipients = connections, .bytes = 0 }) orelse return error.NoRoom;
+        if (!service.hasRoomFor(.{ .chunks = 2, .recipients = connections })) return error.NoRoom;
         var chunk = std.mem.zeroes(parcel.Chunk);
         chunk.frame = service.log.frames.put(frames, frame);
-        var handles: [connections]network.Handle = undefined;
-        var slots: [connections]u16 = undefined;
-        var count: usize = 0;
+        const out = service.beginChunks();
+        defer out.end();
         for ([_]i32{ 1, 2 }) |protocol| {
-            const first = count;
+            var handles: [connections]network.Handle = undefined;
+            var count: usize = 0;
             for (&self.clients, 0..) |*client, index| if (client.protocol == protocol and random.boolean()) {
                 handles[count] = self.handleAt(index);
-                slots[count] = @intCast(index);
                 count += 1;
                 if (client.open and service.reaches(self.handleAt(index))) try self.expect(index, mark, frame.len);
             };
-            if (count == first) continue;
             chunk.protocol = protocol;
-            writer.chunk(&chunk, slots[first..count]);
+            out.chunk(handles[0..count], &chunk, frames);
             self.chunks += 1;
         }
-        service.publishParcel(&writer, &.{frames}, handles[0..count]);
     }
 
     fn beginStitching(_: *anyopaque) void {}
 
     /// The frame's bytes as the chunk's version has them.
-    fn stitch(context: *anyopaque, _: *const parcel.Blocks, frames: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
+    fn stitch(context: *anyopaque, frames: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
         const self: *OutputTest = @ptrCast(@alignCast(context));
         self.stitched += 1;
         const frame = frames.whole(chunk.frame, output);
@@ -1432,6 +1433,11 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         try output.init();
         defer output.deinit();
         const service = output.endpoints[0];
+        // What a tick sent is turned in several goes, as few are named at once and few framed.
+        const references = output.owner.turned.references;
+        defer output.owner.turned.references = references;
+        output.owner.turned.references = references[0 .. 20 * (seed + 1)];
+        output.owner.longest = output.owner.storage.len - 3000 * (seed + 1);
         var broadcast = try Service.Broadcast.init(std.testing.allocator, service, 128);
         defer broadcast.deinit();
         var prng: std.Random.DefaultPrng = .init(seed);
@@ -1484,7 +1490,8 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             try std.testing.expectEqual(client.expected.items.len, client.given);
         };
         service.flush();
-        try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);
+        // The page being written, that of the lists, and one taken ahead of them.
+        try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 3);
         try std.testing.expectEqual(0, service.log.frames.count);
         errdefer std.log.err("seed {d}: {d} bytes given, {d} behind at most, {d} joined, {d} cut off, {d} chunks stitched {d} times", .{ seed, output.given, behind, joined, cut, output.chunks, output.stitched });
         try std.testing.expect(output.given > 500_000);
@@ -1493,4 +1500,101 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         // Some were stitched again, for whoever read on later.
         try std.testing.expect(output.chunks > 100 and output.stitched > output.chunks);
     }
+}
+
+test "with many behind and no room left whoever is owed the most goes, not who asks, and the others have all of theirs" {
+    var output: OutputTest = .{};
+    try output.init();
+    defer output.deinit();
+    const service = output.endpoints[0];
+    const owner = output.owner;
+    // These stand still from the start and get a packet in eight, but the most, who gets each. Those
+    // after stand still once the room is full.
+    const few = .{ 4, 11 };
+    const most = 11;
+    const late = 12;
+    const runs = owner.owed.runs;
+    defer owner.owed.runs = runs;
+    owner.owed.runs = runs[0 .. few[1] - few[0] + 4];
+    for (0..OutputTest.connections) |index| output.join(index, 1 + @as(i32, @intCast(index % 2)));
+    for (few[0]..most + 1) |index| output.clients[index].reads = false;
+    const queues = owner.owed.queues;
+    var full = false;
+    for (0..200) |_| {
+        service.beginTick();
+        for (0..100) |number| {
+            const mark = output.nextMark(1);
+            var targets: [OutputTest.connections]Service.Target = undefined;
+            var delivered: [OutputTest.connections]Service.Delivery = undefined;
+            var count: usize = 0;
+            for (&output.clients, 0..) |*client, index| {
+                if (index >= few[0] and index < few[1] and number % 8 != index - few[0]) continue;
+                targets[count] = .{ .handle = output.handleAt(index), .protocol = client.protocol };
+                count += 1;
+                try output.expect(index, mark, 20);
+            }
+            try service.fanout(.{ OutputTest.One, OutputTest.Two }, OutputTest.Encoder, targets[0..count], OutputTest.Arguments{ .mark = mark, .lengths = &.{20} }, &.{20}, delivered[0..count]);
+        }
+        service.endTick(true);
+        service.flush();
+        for (0..20) |_| {
+            try owner.deliver(std.testing.io);
+            for (&output.clients, 0..) |*client, index| if (client.reads) try output.taken(index);
+        }
+        const gone = owner.engine.connections[most].disconnect_deadline != null;
+        if (!full and queues[most].runs == 4) {
+            // Everyone who stands still has a run, and no run is left.
+            for (queues[few[0]..few[1]]) |*queue| try std.testing.expectEqual(1, queue.runs);
+            try std.testing.expect(owner.owed.used == owner.owed.runs.len and owner.owed.spare == std.math.maxInt(u32) and !gone);
+            for (output.clients[late..]) |*client| client.reads = false;
+            full = true;
+        } else if (gone) break;
+    } else return error.NobodyCutOff;
+    try std.testing.expect(full);
+    // Each who came late is behind, and has what the one cut off gave back.
+    for (queues[late..]) |*queue| try std.testing.expectEqual(1, queue.runs);
+    try std.testing.expectEqual(0, queues[most].runs);
+    for (owner.engine.connections, 0..) |*connection, index| try std.testing.expectEqual(index == most, connection.disconnect_deadline != null);
+    // They read on, and have every packet once and in order, as `taken` compares.
+    for (0..4000) |_| {
+        try owner.deliver(std.testing.io);
+        for (0..OutputTest.connections) |index| if (index != most) try output.taken(index);
+    }
+    for (&output.clients, 0..) |*client, index| if (index != most) try std.testing.expectEqual(client.expected.items.len, client.given);
+    try std.testing.expect(owner.behind.count == 0 and service.outputDrained());
+}
+
+test "one who is owed more than there is room to keep goes, and the others have all of theirs" {
+    var output: OutputTest = .{};
+    try output.init();
+    defer output.deinit();
+    const service = output.endpoints[0];
+    const owner = output.owner;
+    const runs = owner.owed.runs;
+    defer owner.owed.runs = runs;
+    // One each.
+    owner.owed.runs = runs[0..2];
+    output.join(0, 1);
+    output.join(1, 1);
+    const versions = .{ OutputTest.One, OutputTest.Two };
+    for (0..20) |_| {
+        service.beginTick();
+        for (0..100) |_| {
+            const mark = output.nextMark(1);
+            const length = 200;
+            for (0..2) |index| try service.send(versions, OutputTest.Encoder, 1, output.handleAt(index), OutputTest.Arguments{ .mark = mark, .lengths = &.{length} }, length);
+            try output.expect(1, mark, length);
+        }
+        service.endTick(true);
+        service.flush();
+        // The first reads nothing.
+        for (0..20) |_| {
+            try owner.deliver(std.testing.io);
+            try output.taken(1);
+        }
+        try std.testing.expectEqual(output.clients[1].expected.items.len, output.clients[1].given);
+    }
+    try std.testing.expect(owner.engine.connections[0].disconnect_deadline != null and owner.engine.connections[1].disconnect_deadline == null);
+    // Nothing is kept for it, and no page of the log either.
+    try std.testing.expect(!owner.behind.contains(0) and service.outputDrained());
 }

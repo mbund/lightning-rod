@@ -307,7 +307,7 @@ const Answer = struct {
     }
 };
 
-test "a parcel goes out where it was sent, and with no memory for it those it is for go" {
+test "chunks go out where they were sent, and with no memory for one those it is for go" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var hooks: Hooks = .{};
@@ -317,35 +317,43 @@ test "a parcel goes out where it was sent, and with no memory for it those it is
         endpoint.credit[handle.index].store((@as(u64, handle.generation) << 32) | service_module.Service.active, .release);
         endpoint.openOutput(handle);
     }
+    const block = endpoint.reserveFrames(5).?;
+    var chunk = std.mem.zeroes(@import("parcel.zig").Chunk);
+    chunk.frame = endpoint.log.frames.put(block, "frame");
     endpoint.beginTick();
     try endpoint.append(&handles, .{}, "before");
-    var writer = endpoint.reserveParcel(.{ .packets = 1, .recipients = 2, .bytes = 6 }).?;
-    writer.packet("parcel", &.{ 0, 1 });
-    endpoint.publishParcel(&writer, &.{}, &handles);
+    try std.testing.expect(endpoint.hasRoomFor(.{ .packets = 1, .chunks = 1, .recipients = 3, .bytes = 5 }));
+    {
+        const out = endpoint.beginChunks();
+        defer out.end();
+        out.packet(handles[0..1], .{}, "start");
+        // One who is not there is left out.
+        out.chunk(&.{ handles[0], handles[1], .{ .index = 1, .generation = 2 } }, &chunk, block);
+    }
     try endpoint.append(&handles, .{}, "after");
     endpoint.endAndFlush(true);
-    for (handles) |handle| {
-        var at: u64 = 0;
-        var scratch: [16]u8 = @splat(0);
-        for ([_][]const u8{ "before", "parcel", "after" }) |packet| {
-            const entry = endpoint.log.nextFor(&at, @intCast(handle.index), endpoint.log.position()).?;
-            const bytes = if (entry.kind == .parcel) parcel: {
-                var records = endpoint.log.recordsOf(entry, 0);
-                break :parcel endpoint.log.blocks.whole(records.next().?.item.packet, &scratch);
-            } else entry.bytes.whole(&scratch);
-            try std.testing.expectEqualStrings(packet, bytes);
-        }
-        try std.testing.expectEqual(null, endpoint.log.nextFor(&at, @intCast(handle.index), endpoint.log.position()));
+    var at: u64 = 0;
+    var scratch: [16]u8 = @splat(0);
+    const end = endpoint.log.reach(0).lists;
+    for ([_][]const u8{ "before", "start", "frame", "after" }, [_][]const u16{ &.{ 0, 1 }, &.{0}, &.{ 0, 1 }, &.{ 0, 1 } }) |packet, slots| {
+        const list = endpoint.log.next(0, &at, end).?;
+        const entry = endpoint.log.entry(list.at);
+        try std.testing.expectEqualStrings(packet, if (entry.kind == .chunk) endpoint.log.frames.whole(entry.chunk().frame, &scratch) else entry.bytes.whole(&scratch));
+        try std.testing.expectEqualSlices(u16, slots, list.slots);
     }
+    try std.testing.expectEqual(null, endpoint.log.next(0, &at, end));
 
-    // Every page taken: the next parcel has nowhere to go, and nobody waits for it.
+    // Every page taken: the next chunk has nowhere to go, and nobody waits for it.
     endpoint.beginTick();
-    writer = endpoint.reserveParcel(.{ .packets = 1, .recipients = 2, .bytes = 4 }).?;
-    writer.packet("lost", &.{ 0, 1 });
     while (endpoint.log.memory.pool.take()) |_| {} else |_| {}
-    while (true) endpoint.log.append(&.{.{ .index = 1, .generation = 1 }}, .{}, "x") catch break;
+    try std.testing.expect(!endpoint.hasRoomFor(.{ .chunks = 1, .recipients = 2 }));
+    while (true) endpoint.log.append(&.{1}, .{}, "x") catch break;
     const position = endpoint.log.position();
-    endpoint.publishParcel(&writer, &.{}, &handles);
+    {
+        const out = endpoint.beginChunks();
+        defer out.end();
+        out.chunk(&handles, &chunk, block);
+    }
     try std.testing.expectEqual(position, endpoint.log.position());
     for (handles) |handle| try std.testing.expect(!endpoint.reaches(handle));
     endpoint.endAndFlush(true);
@@ -392,11 +400,11 @@ test "an answer published at the block changes' turn is read before the tick end
     var scratch: [16]u8 = undefined;
     var at: u64 = 0;
     for ("u[b]") |expected| {
-        const entry = endpoint.log.next(&at).?;
-        try std.testing.expect(entry.has(Answer.handle.index));
-        try std.testing.expectEqualSlices(u8, &.{expected}, entry.bytes.whole(&scratch));
+        const list = endpoint.log.next(0, &at, endpoint.log.reach(0).lists).?;
+        try std.testing.expectEqualSlices(u16, &.{Answer.handle.index}, list.slots);
+        try std.testing.expectEqualSlices(u8, &.{expected}, endpoint.log.entry(list.at).bytes.whole(&scratch));
     }
-    try std.testing.expectEqual(null, endpoint.log.next(&at));
+    try std.testing.expectEqual(null, endpoint.log.next(0, &at, endpoint.log.reach(0).lists));
 
     // A tick that fails after the answer went out was seen in part. It is not committed, and the
     // simulation stays failed, so nothing runs it again as if it had not been.
@@ -405,7 +413,7 @@ test "an answer published at the block changes' turn is read before the tick end
     try std.testing.expect(answer.shown and answer.woken);
     try std.testing.expectEqual(.failed, simulation.state);
     try std.testing.expect(!endpoint.tick_active and !endpoint.published_early);
-    try std.testing.expectEqualSlices(u8, "u", endpoint.log.next(&at).?.bytes.whole(&scratch));
+    try std.testing.expectEqualSlices(u8, "u", endpoint.log.entry(endpoint.log.next(0, &at, endpoint.log.reach(0).lists).?.at).bytes.whole(&scratch));
     try simulation.close(.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(5) }));
     try std.testing.expectEqual(@as(u64, 1), store.durableTick());
 }

@@ -84,6 +84,7 @@ pub const Event = union(enum) {
 
 pub const Service = struct {
     pub const Broadcast = broadcast.Broadcast;
+    pub const Content = output_log.Content;
     pub const batch_max = 32;
     pub const Move = struct {
         next_staged: ?usize = null,
@@ -117,18 +118,13 @@ pub const Service = struct {
     /// How the connections are split among threads that send, and what makes each its chunks' packets.
     shares: parcel.Shares,
     stitchers: [parcel.Shares.count_max]?parcel.Stitcher = @splat(null),
-    /// What is left of the parcel whoever takes packets by hand stands in, and whom a packet of it is for.
-    taking: ?struct { records: parcel.Records, audience: []const u64 } = null,
-    take_audience: []u64,
-    /// Whom the parcel being published is for, a bit each. Under `publication`.
-    parcel_for: []u64,
     log_arena: std.heap.ArenaAllocator,
     owned_memory: ?*output_log.Memory,
     frame_memory: *output_log.Memory,
 
     /// Recipients as the log keeps them, gathered before they are appended.
-    log_recipients: []output_log.Handle,
-    cut_off: []output_log.Handle,
+    log_slots: []u16,
+    cut_off: []u16,
     taken: output_log.Position = 0,
     take_scratch: []u8 = &.{},
     /// By player slot, what the player's login and client settings said: their skin and cape,
@@ -256,28 +252,24 @@ pub const Service = struct {
         errdefer allocator.free(credit);
 
         for (credit) |*value| value.* = .init(0);
-        const log_recipients = try allocator.alloc(output_log.Handle, config.connections);
-        errdefer allocator.free(log_recipients);
-        const cut_off = try allocator.alloc(output_log.Handle, config.connections);
+        const log_slots = try allocator.alloc(u16, config.connections);
+        errdefer allocator.free(log_slots);
+        const cut_off = try allocator.alloc(u16, config.connections);
         errdefer allocator.free(cut_off);
         var log_arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer log_arena.deinit();
+        const shares: parcel.Shares = .{ .slots = config.connections };
         const owned_memory: ?*output_log.Memory = if (config.output_memory == null) owned: {
             const memory = try log_arena.allocator().create(output_log.Memory);
-            memory.* = try .init(log_arena.allocator(), output_log.memoryBytes(config.connections, packet_bytes_max, parcelBytes(config.connections, config.page_bytes), 1));
+            memory.* = try .init(log_arena.allocator(), output_log.memoryBytes(config.connections, packet_bytes_max, shares.count, 1));
             break :owned memory;
         } else null;
-        const largest = parcelBytes(config.connections, config.page_bytes);
+        const largest = frameBytes(config.page_bytes);
         const frame_memory = try log_arena.allocator().create(output_log.Memory);
         frame_memory.* = .{ .pool = undefined };
-        try frame_memory.pool.begin(log_arena.allocator(), .{ .name = "frames", .fixed = null, .shared = config.frame_pages, .guaranteed = output_log.frameBytes(config.connections, largest), .alone = output_log.memoryBytes(config.connections, packet_bytes_max, largest, 1) });
+        try frame_memory.pool.begin(log_arena.allocator(), .{ .name = "frames", .fixed = null, .shared = config.frame_pages, .guaranteed = output_log.frameBytes(config.connections, largest), .alone = @max(output_log.frameBytes(config.connections, largest), output_log.memoryBytes(config.connections, packet_bytes_max, shares.count, 1)) });
         errdefer frame_memory.pool.leave();
-        var log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, frame_memory, packet_bytes_max);
-        log.parcel_reserve = parcel.Blocks.pagesFor(largest);
-        // Until a worker reads it.
-        log.hand = 0;
-        const take_audience = try log_arena.allocator().alloc(u64, output_log.audienceWords(config.connections));
-        const parcel_for = try log_arena.allocator().alloc(u64, take_audience.len);
+        const log = try output_log.OutputLog.init(log_arena.allocator(), shares, config.output_memory orelse owned_memory.?, frame_memory, packet_bytes_max, largest);
         // Whoever takes packets in a test may have counted what is allocated.
         const take_scratch: []u8 = if (@import("builtin").is_test) try log_arena.allocator().alloc(u8, packet_bytes_max) else &.{};
         const disconnects = try allocator.alloc(std.atomic.Value(u32), config.connections);
@@ -328,13 +320,11 @@ pub const Service = struct {
             .owned_staging = owned_staging,
             .events = events,
             .log = log,
-            .shares = .{ .slots = config.connections },
-            .take_audience = take_audience,
-            .parcel_for = parcel_for,
+            .shares = shares,
             .log_arena = log_arena,
             .owned_memory = owned_memory,
             .frame_memory = frame_memory,
-            .log_recipients = log_recipients,
+            .log_slots = log_slots,
             .cut_off = cut_off,
             .profiles = profiles,
             .group_recipients = group_recipients,
@@ -389,7 +379,7 @@ pub const Service = struct {
         self.allocator.free(self.releases);
         self.allocator.free(self.departed);
         self.allocator.free(self.credit);
-        self.allocator.free(self.log_recipients);
+        self.allocator.free(self.log_slots);
         self.allocator.free(self.cut_off);
         self.frame_memory.pool.leave();
         self.log_arena.deinit();
@@ -407,10 +397,9 @@ pub const Service = struct {
 
     pub const SendError = error{ InvalidPacketSize, Closed };
 
-    /// The most one parcel takes: a batch of columns or packets of a page each, with one packet past
-    /// that, for everyone, and for each connection the start and end of its batch.
-    pub fn parcelBytes(connections: usize, page_bytes: usize) usize {
-        return parcel.Writer.bytesFor(.{ .chunks = batch_max, .packets = batch_max + 2 * connections, .recipients = (batch_max + 2) * connections, .bytes = batch_max * page_bytes + packet_bytes_max }, connections, 1);
+    /// The most frames take at once: a batch of columns of a page each, and one past that.
+    pub fn frameBytes(page_bytes: usize) usize {
+        return batch_max * page_bytes + packet_bytes_max;
     }
 
     pub fn memoryBytes(self: *const Service) usize {
@@ -595,11 +584,15 @@ pub const Service = struct {
     /// Puts a packet in the log for connections there, each once, holding `publication`.
     pub fn append(self: *Service, recipients: []const network.Handle, meta: output_log.Meta, bytes: []const u8) SendError!void {
         if (self.stopping.load(.acquire)) return error.Closed;
-        const kept = self.log_recipients[0..recipients.len];
-        for (recipients, kept) |handle, *entry| entry.* = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
-        if (kept.len == 0) return;
-        self.log.append(kept, meta, bytes) catch return self.goWithout(recipients);
+        if (recipients.len == 0) return;
+        self.log.append(self.slotsOf(recipients), meta, bytes) catch return self.goWithout(recipients);
         _ = self.published_since_flush.fetchAdd(1, .release);
+    }
+
+    /// Recipients as the log keeps them.
+    fn slotsOf(self: *Service, recipients: []const network.Handle) []const u16 {
+        for (recipients, self.log_slots[0..recipients.len]) |handle, *slot| slot.* = @intCast(handle.index);
+        return self.log_slots[0..recipients.len];
     }
 
     /// The tick added more than the memory holds while others are behind. Whoever it was for goes,
@@ -616,17 +609,14 @@ pub const Service = struct {
     pub fn openOutput(self: *Service, handle: network.Handle) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        self.log.open(.{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) });
+        self.log.open(handle.index, handle.generation);
     }
 
     /// The network thread. A connection gone is given nothing more.
     pub fn closeOutput(self: *Service, handle: network.Handle) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        const entry: output_log.Handle = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
-        if (!self.log.isOpen(entry)) return;
-        self.log.letGo(entry);
-        self.log.close(entry);
+        self.log.close(handle.index, handle.generation);
     }
 
     /// Whether everything published was given to every connection it is for.
@@ -645,22 +635,65 @@ pub const Service = struct {
         }
     }
 
-    /// The tick. Room for a parcel of so many chunks, packets and bytes, filled with nothing held,
-    /// then published or given back. None when the tick sent the room kept for one already.
-    pub fn reserveParcel(self: *Service, content: parcel.Writer.Content) ?parcel.Writer {
+    /// Whether a tick may always send that much of chunks at once.
+    pub fn fitsChunks(self: *const Service, content: output_log.Content) bool {
+        return self.log.fits(content);
+    }
+
+    /// The tick. Whether chunks can go out now, and what goes with them. Not when it sent the room
+    /// kept for them already, which its end makes again.
+    pub fn hasRoomFor(self: *Service, content: output_log.Content) bool {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        if (self.stopping.load(.acquire)) return null;
-        const block = self.log.takeBlock(parcel.Writer.bytesFor(content, self.config.connections, self.shares.count)) orelse return null;
-        return .{ .blocks = &self.log.blocks, .block = block, .shares = self.shares };
+        return !self.stopping.load(.acquire) and self.log.hasRoom(content);
     }
 
-    /// The most bytes a parcel, or frames taken at once, may ask for.
-    pub fn parcelRoom(self: *const Service) usize {
-        return self.log.parcel_reserve * output_log.Pages.page_bytes;
+    /// Chunks going out and packets among them, after what the tick sent so far and with nothing of
+    /// others between, until `end`. Whoever there is no memory for goes, as for a packet.
+    pub const Chunks = struct {
+        service: *Service,
+
+        pub fn packet(self: Chunks, recipients: []const network.Handle, meta: output_log.Meta, bytes: []const u8) void {
+            // Closed, as the server stops.
+            self.service.append(self.service.reached(recipients), meta, bytes) catch {};
+        }
+
+        /// The block is the one the chunk's frame and block entities lie in.
+        pub fn chunk(self: Chunks, recipients: []const network.Handle, value: *const parcel.Chunk, block: *parcel.Block) void {
+            const service = self.service;
+            const kept = service.reached(recipients);
+            if (kept.len == 0) return;
+            service.log.appendChunk(service.slotsOf(kept), value, block) catch return service.goWithout(kept);
+            _ = service.published_since_flush.fetchAdd(1, .release);
+        }
+
+        pub fn end(self: Chunks) void {
+            self.service.publication.unlock(self.service.io);
+        }
+    };
+
+    pub fn beginChunks(self: *Service) Chunks {
+        self.publication.lockUncancelable(self.io);
+        return .{ .service = self };
     }
 
-    /// Room for frames, which parcels of this tick or later ones name until it is let go of. None
+    /// Those of connections that are there to be sent anything, holding `publication`.
+    fn reached(self: *Service, recipients: []const network.Handle) []const network.Handle {
+        var count: usize = 0;
+        for (recipients) |handle| {
+            if (!self.reaches(handle)) continue;
+            self.group_recipients[count] = handle;
+            count += 1;
+        }
+        return self.group_recipients[0..count];
+    }
+
+    /// The most bytes frames taken at once may ask for.
+    pub fn frameRoom(self: *const Service) usize {
+        return self.log.frames_max;
+    }
+
+    /// Room for frames, which chunks of this tick or later ones name until it is let go of. None
     /// when the pages they are lent from have no more: nobody is cut off for them.
     pub fn reserveFrames(self: *Service, bytes: usize) ?*parcel.Block {
         self.publication.lockUncancelable(self.io);
@@ -676,38 +709,11 @@ pub const Service = struct {
         self.log.frames.trim(block);
     }
 
-    /// A parcel given back, with nothing sent of it.
-    pub fn cancelParcel(self: *Service, writer: *parcel.Writer) void {
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        self.log.blocks.letGo(writer.block);
-    }
-
-    /// Whoever reserved frames names them no more: they go once every parcel that does was sent.
+    /// Whoever reserved frames names them no more: they go once every chunk that does was sent.
     pub fn letGoOf(self: *Service, blocks: []const *parcel.Block) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         for (blocks) |block| self.log.frames.letGo(block);
-    }
-
-    /// Sends a parcel, naming the blocks its chunks lie in, to whom its records are for, after what
-    /// the tick sent so far. With no memory for it whom it is for goes, as for a packet.
-    pub fn publishParcel(self: *Service, writer: *parcel.Writer, names: []const *parcel.Block, recipients: []const network.Handle) void {
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        @memset(self.parcel_for, 0);
-        var count: usize = 0;
-        for (recipients) |handle| {
-            if (!self.reaches(handle)) continue;
-            self.parcel_for[handle.index / 64] |= @as(u64, 1) << @intCast(handle.index % 64);
-            count += 1;
-        }
-        if (count != 0) {
-            if (self.log.appendParcel(writer, names, self.parcel_for)) |_| {
-                _ = self.published_since_flush.fetchAdd(1, .release);
-            } else |_| self.goWithout(recipients);
-        }
-        self.log.blocks.letGo(writer.block);
     }
 
     /// A group of packets a tick sends, written together.
@@ -926,9 +932,10 @@ pub const Service = struct {
         if (self.owner == null) return;
         // What everyone was given goes, and whoever is too far behind for the next tick's room.
         const count = self.log.finishTick(self.cut_off);
-        for (self.cut_off[0..count]) |handle| {
+        for (self.cut_off[0..count]) |slot| {
+            const handle: network.Handle = .{ .index = slot, .generation = self.log.slots[slot].generation };
             std.log.warn("event=session_too_far_behind connection={d}:{d}", .{ handle.index, handle.generation });
-            self.disconnect(.{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) });
+            self.disconnect(handle);
         }
     }
 
@@ -960,31 +967,30 @@ pub const Service = struct {
         meta: output_log.Meta,
     };
 
-    /// Whom a taken packet is for: its audience, each with the generation its slot has now.
+    /// Whom a taken packet is for, each with the generation its slot has now.
     pub const TakenRecipients = struct {
-        audience: []const u64,
+        slots: []const u16,
         credit: []const std.atomic.Value(u64),
         len: usize,
 
-        fn handle(self: TakenRecipients, index: u32) network.Handle {
-            return .{ .index = @intCast(index), .generation = @intCast(self.credit[index].load(.acquire) >> 32) };
-        }
-
         pub fn first(self: TakenRecipients) ?network.Handle {
-            var slots: output_log.Entry.Slots = .{ .audience = self.audience, .bits = self.audience[0] };
-            return self.handle(slots.next() orelse return null);
+            var each = self.iterator();
+            return each.next();
         }
 
         pub fn iterator(self: TakenRecipients) Iterator {
-            return .{ .recipients = self, .slots = .{ .audience = self.audience, .bits = self.audience[0] } };
+            return .{ .slots = self.slots, .credit = self.credit };
         }
 
         pub const Iterator = struct {
-            recipients: TakenRecipients,
-            slots: output_log.Entry.Slots,
+            slots: []const u16,
+            credit: []const std.atomic.Value(u64),
 
             pub fn next(self: *Iterator) ?network.Handle {
-                return self.recipients.handle(self.slots.next() orelse return null);
+                if (self.slots.len == 0) return null;
+                const slot = self.slots[0];
+                self.slots = self.slots[1..];
+                return .{ .index = slot, .generation = @intCast(self.credit[slot].load(.acquire) >> 32) };
             }
         };
     };
@@ -1002,66 +1008,45 @@ pub const Service = struct {
         return .{ .service = self };
     }
 
-    fn popCount(audience: []const u64) usize {
-        var count: usize = 0;
-        for (audience) |word| count += @popCount(word);
-        return count;
-    }
-
     /// The next packet sent, published or not, in order, for whoever runs without a worker, as tests
     /// and benches do. Everyone it is for counts as having been given it.
     pub fn take(self: *Service) ?Taken {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        assert(self.owner == null);
+        assert(self.owner == null and self.shares.count == 1);
         if (self.take_scratch.len < packet_bytes_max) self.take_scratch = self.log_arena.allocator().alloc(u8, packet_bytes_max) catch unreachable;
-        while (true) {
-            if (self.taking) |*taking| {
-                while (taking.records.next()) |record| {
-                    @memset(self.take_audience, 0);
-                    for (record.recipients) |slot| self.take_audience[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
-                    for (self.take_audience, taking.audience) |*word, those| word.* &= those;
-                    const len = popCount(self.take_audience);
-                    if (len == 0) continue;
-                    const recipients: TakenRecipients = .{ .audience = self.take_audience, .credit = self.credit, .len = len };
-                    switch (record.item) {
-                        .packet => |span| return .{ .bytes = self.log.blocks.whole(span, self.take_scratch), .recipients = recipients, .meta = .{} },
-                        .chunk => |chunk| {
-                            const stitcher = self.stitchers[0].?;
-                            const stitched = stitcher.calls.stitch(stitcher.context, &self.log.blocks, &self.log.frames, chunk, self.take_scratch) catch |err| {
-                                self.refuseChunk(chunk, record.recipients, taking.audience, err);
-                                continue;
-                            };
-                            return .{ .bytes = stitched.bytes, .recipients = recipients, .meta = .{ .protocol = chunk.protocol, .decoded = stitched.decoded } };
-                        },
-                    }
-                }
-                self.taking = null;
-            }
-            self.log.publish();
-            self.log.hand = self.taken;
-            const entry = self.log.next(&self.taken) orelse {
-                self.log.hand = self.taken;
-                self.log.dropBefore(self.taken);
-                return null;
-            };
-            if (entry.kind == .parcel) {
-                assert(self.shares.count == 1);
-                if (self.stitchers[0]) |stitcher| stitcher.calls.begin(stitcher.context);
-                self.taking = .{ .records = self.log.recordsOf(entry, 0), .audience = entry.audience };
+        self.log.publish();
+        const reach = self.log.reach(0);
+        self.taken = @max(self.taken, self.log.lists[0].read.load(.monotonic));
+        while (self.log.next(0, &self.taken, reach.lists)) |list| {
+            const recipients: TakenRecipients = .{ .slots = list.slots, .credit = self.credit, .len = list.slots.len };
+            const entry = self.log.entry(list.at);
+            if (entry.kind == .packet) return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = recipients, .meta = entry.meta };
+            const chunk = entry.chunk();
+            const stitcher = self.stitchers[0].?;
+            const stitched = stitcher.calls.stitch(stitcher.context, &self.log.frames, chunk, self.take_scratch) catch |err| {
+                self.refuseChunk(chunk, list, err);
                 continue;
-            }
-            return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = .{ .audience = entry.audience, .credit = self.credit, .len = popCount(entry.audience) }, .meta = entry.meta };
+            };
+            return .{ .bytes = stitched.bytes, .recipients = recipients, .meta = .{ .protocol = chunk.protocol, .decoded = stitched.decoded } };
         }
+        // Whoever takes packets has let go of the last by now, and frames read may go.
+        self.log.turn(0, reach);
+        self.log.free();
+        if (self.stitchers[0]) |stitcher| stitcher.calls.begin(stitcher.context);
+        return null;
     }
 
-    /// The network. A column a client cannot be sent: past the most it takes, it cannot play here.
-    pub fn refuseChunk(self: *Service, chunk: *const parcel.Chunk, recipients: []const u16, audience: []const u64, err: anyerror) void {
+    /// The network. A column clients cannot be sent: past the most they take, they cannot play here.
+    pub fn refuseChunk(self: *Service, chunk: *const parcel.Chunk, list: output_log.OutputLog.List, err: anyerror) void {
         if (err == error.ColumnExceedsPacket) {
             _ = self.oversized.fetchAdd(1, .monotonic);
             std.log.warn("event=column_exceeds_packet world={d} x={d} z={d} maximum={d}", .{ chunk.world, chunk.x, chunk.z, packet_bytes_max });
         } else std.log.warn("event=column_unstitched world={d} x={d} z={d} reason={t}", .{ chunk.world, chunk.x, chunk.z, err });
-        for (recipients) |slot| if (audience[slot / 64] >> @intCast(slot % 64) & 1 != 0) self.disconnect(.{ .index = slot, .generation = @intCast(self.credit[slot].load(.acquire) >> 32) });
+        for (list.slots) |slot| {
+            if (self.log.openedAt(slot)) |opened| if (opened > list.at) continue;
+            self.disconnect(.{ .index = slot, .generation = @intCast(self.credit[slot].load(.acquire) >> 32) });
+        }
     }
 
     pub fn next(self: *Service) ?Event {
