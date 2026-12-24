@@ -286,7 +286,7 @@ pub const Service = struct {
         const forgotten = try log_arena.allocator().alloc(bool, config.connections);
         @memset(forgotten, false);
         // Whoever takes packets in a test may have counted what is allocated.
-        const take_scratch: []u8 = if (@import("builtin").is_test) try log_arena.allocator().alloc(u8, config.page_bytes) else &.{};
+        const take_scratch: []u8 = if (@import("builtin").is_test) try log_arena.allocator().alloc(u8, packet_bytes_max) else &.{};
         const disconnects = try allocator.alloc(std.atomic.Value(u32), config.connections);
         errdefer allocator.free(disconnects);
 

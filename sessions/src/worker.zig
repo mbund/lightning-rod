@@ -1194,6 +1194,9 @@ const OutputTest = struct {
     events: [1]network.Event = undefined,
     mark: u32 = 0,
     given: usize = 0,
+    /// Chunks sent, and how often one was stitched.
+    chunks: usize = 0,
+    stitched: usize = 0,
 
     fn init(self: *OutputTest) !void {
         // Small packets pack, as they do for protocols whose frames add so little.
@@ -1205,6 +1208,7 @@ const OutputTest = struct {
             .protocols = &self.protocols.values,
         });
         errdefer self.endpoints[0].deinit();
+        self.endpoints[0].stitchers[0] = .{ .context = self, .calls = &.{ .begin = beginStitching, .stitch = stitch } };
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,
             .max_players = connections,
@@ -1440,8 +1444,57 @@ const OutputTest = struct {
             };
             try std.testing.expectEqual(expected_count, count);
         }
-        // Between ticks it goes out at once, after the tick it was made from.
-        if (service.between_ticks) for (&self.clients) |*client| {
+        try self.sentBackground();
+    }
+
+    /// Chunks from another thread, one for the clients of each version out of one frame, which it
+    /// lets go of at once: whoever stands still has them stitched when it reads on.
+    fn sendChunks(self: *OutputTest, random: std.Random) !void {
+        const service = self.endpoints[0];
+        const mark = self.nextMark(1);
+        const frame = try std.testing.allocator.alloc(u8, random.intRangeAtMost(usize, 1, 9000));
+        defer std.testing.allocator.free(frame);
+        for (frame, 0..) |*byte, at| byte.* = byteOf(mark, 0, at);
+        const frames = service.reserveFrames(frame.len) orelse return error.NoRoom;
+        defer service.letGoOf(&.{frames});
+        var writer = service.reserveParcel(.{ .chunks = 2, .recipients = connections, .bytes = 0 }) orelse return error.NoRoom;
+        var chunk = std.mem.zeroes(parcel.Chunk);
+        chunk.frame = writer.blocks.put(frames, frame);
+        var handles: [connections]network.Handle = undefined;
+        var slots: [connections]u16 = undefined;
+        var count: usize = 0;
+        for ([_]i32{ 1, 2 }) |protocol| {
+            const first = count;
+            for (&self.clients, 0..) |*client, index| if (client.protocol == protocol and random.boolean()) {
+                handles[count] = self.handleAt(index);
+                slots[count] = @intCast(index);
+                count += 1;
+                if (client.open and service.reaches(self.handleAt(index)) and !client.forgotten)
+                    for (0..frame.len) |at| try client.background.append(std.testing.allocator, byteOf(mark, protocol, at));
+            };
+            if (count == first) continue;
+            chunk.protocol = protocol;
+            writer.chunk(&chunk, slots[first..count]);
+            self.chunks += 1;
+        }
+        try std.testing.expect(service.publishParcel(&writer, &.{frames}, handles[0..count], service.backgroundEpoch()));
+        try self.sentBackground();
+    }
+
+    fn beginStitching(_: *anyopaque) void {}
+
+    /// The frame's bytes as the chunk's version has them.
+    fn stitch(context: *anyopaque, blocks: *const parcel.Blocks, chunk: *const parcel.Chunk, output: []u8) anyerror!parcel.Stitched {
+        const self: *OutputTest = @ptrCast(@alignCast(context));
+        self.stitched += 1;
+        const frame = blocks.whole(chunk.frame, output);
+        for (output[0..frame.len], frame) |*byte, held| byte.* = held +% byteOf(0, chunk.protocol, 0);
+        return .{ .bytes = output[0..frame.len], .decoded = 0 };
+    }
+
+    /// Between ticks what another thread sent goes out at once, after the tick it was made from.
+    fn sentBackground(self: *OutputTest) !void {
+        if (self.endpoints[0].between_ticks) for (&self.clients) |*client| {
             try client.expected.appendSlice(std.testing.allocator, client.background.items);
             client.background.clearRetainingCapacity();
         };
@@ -1461,7 +1514,7 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         var behind: usize = 0;
         var joined: usize = 0;
         var cut: usize = 0;
-        for (0..600) |_| {
+        for (0..900) |_| {
             for (&output.clients, 0..) |*client, index| {
                 if (!client.open) {
                     if (random.uintLessThan(u8, 5) == 0) {
@@ -1484,9 +1537,11 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             }
             if (random.uintLessThan(u8, 10) == 0) output.forget(random.uintLessThan(usize, OutputTest.connections));
             if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
+            if (random.uintLessThan(u8, 4) == 0) try output.sendChunks(random);
             try output.endTick();
             service.flush();
             if (random.uintLessThan(u8, 3) == 0) try output.sendBackground(random);
+            if (random.uintLessThan(u8, 4) == 0) try output.sendChunks(random);
             for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
                 try output.owner.deliver(std.testing.io);
                 behind = @max(behind, output.owner.behind.count);
@@ -1513,6 +1568,11 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         };
         service.flush();
         try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);
-        try std.testing.expect(output.given > 500_000 and behind > 1 and joined > 20 and cut < joined);
+        errdefer std.log.err("seed {d}: {d} bytes given, {d} behind at most, {d} joined, {d} cut off, {d} chunks stitched {d} times", .{ seed, output.given, behind, joined, cut, output.chunks, output.stitched });
+        try std.testing.expect(output.given > 500_000);
+        try std.testing.expect(behind > 1);
+        try std.testing.expect(joined > 20 and cut < joined);
+        // Some were stitched again, for whoever read on later.
+        try std.testing.expect(output.chunks > 100 and output.stitched > output.chunks);
     }
 }
