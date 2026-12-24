@@ -12,8 +12,39 @@ const testing = std.testing;
 
 const players_max = 4;
 const session_plugins = lightning_rod.plugin.compose(.{ lightning_rod.plugin.configured(protocols.Handshake, .{}), connection_plugins(@as(*protocols.Default, undefined)) });
-const plugins = lightning_rod.plugin.replace(vanilla.plugins(), .{lightning_rod.plugin.configured(Players, .{ .maximum = players_max, .render_distance = 8 })});
+const plugins = lightning_rod.plugin.compose(.{
+    lightning_rod.plugin.replace(vanilla.plugins(), .{lightning_rod.plugin.configured(Players, .{ .maximum = players_max, .render_distance = 8 })}),
+    lightning_rod.plugin.configured(Building, .{}),
+});
 const Process = host.Process(@TypeOf(plugins), sessions.Network(protocols.Endpoint, @TypeOf(session_plugins), sessions.SingleSimulation));
+
+/// Sets blocks around where players join, every tick once told to: light to make again, sections and
+/// rows to write.
+const Building = struct {
+    pub const id = "test:building";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { blocks: *vanilla.WorldBlocks, worlds: *vanilla.VanillaWorlds };
+
+    deps: Dependencies,
+    random: ?std.Random = null,
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Building {
+        const self = try allocator.create(Building);
+        self.* = .{ .deps = deps };
+        return self;
+    }
+
+    pub fn tick(self: *Building) !void {
+        const random = self.random orelse return;
+        const lamp: u16 = @intCast(protocols.registry.blockStateId("minecraft:glowstone") orelse return error.UnknownBlockState);
+        var edits: [16]vanilla.BlockEdit = undefined;
+        for (&edits) |*edit| edit.* = .{
+            .position = .{ .x = random.intRangeLessThan(i32, -64, 64), .y = random.intRangeLessThan(i32, 60, 80), .z = random.intRangeLessThan(i32, -64, 64) },
+            .state = if (random.boolean()) lamp else 0,
+        };
+        try self.deps.blocks.set(self.deps.worlds.overworld, &edits, .{});
+    }
+};
 
 /// A whole server over a world of its own, as `Server.run` serves one, ticked by the test.
 const Running = struct {
@@ -113,15 +144,16 @@ test "every part of a server with nobody online sleeps between ticks" {
 }
 
 test "a stop ends whatever is under way" {
-    // Players still there or just gone, a world still generating or loaded again, and parts that
-    // rested and went on, as for a reload that failed. One that never ends says in its log which
-    // part it waits on.
+    // Players still there or just gone, a world still generating or loaded again, blocks set up to
+    // the last tick, and parts that rested and went on, as for a reload that failed. One that never
+    // ends says in its log which part it waits on.
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
     const random = prng.random();
     var temporary = testing.tmpDir(.{});
     defer temporary.cleanup();
     var online: usize = 0;
-    for (0..16) |number| {
+    var handed: usize = 0;
+    for (0..32) |number| {
         var clients: [players_max]Client = undefined;
         var threads: [players_max]std.Thread = undefined;
         var count: usize = 0;
@@ -138,6 +170,7 @@ test "a stop ends whatever is under way" {
             threads[index] = try std.Thread.spawn(.{}, Client.run, .{client});
             count += 1;
         }
+        running.process.simulation.get(Building).random = random;
         try running.tick(random.uintLessThan(usize, 100));
         online += running.process.simulation.get(Players).activeSlots().len;
         if (random.boolean()) {
@@ -153,7 +186,12 @@ test "a stop ends whatever is under way" {
         // Some leave no time to make frames of the light in memory, and some leave the rest of the
         // stop to the teardown, as a server does that failed.
         const by: std.Io.Clock.Timestamp = if (random.uintLessThan(u8, 4) == 0) .now(testing.io, .awake) else host.timing.shutdownDeadline(testing.io);
+        const frames = &running.process.parts.worlds[0].terrain.streaming.deps.lighting.handed_frames;
+        const before = frames.value();
         if (random.boolean()) try running.stop(by) else try running.process.parts.leave(by);
+        handed += frames.value() - before;
     }
+    // The stops had players, and light in memory to make into frames.
     try testing.expect(online > 0);
+    try testing.expect(handed > 0);
 }

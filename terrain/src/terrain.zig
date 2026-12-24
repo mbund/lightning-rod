@@ -15,10 +15,6 @@ pub const Terrain = struct {
     progressed: bool = false,
     /// Rung since the pass under way began, or its last if none is: another follows.
     again: bool = false,
-    /// Until when, as it comes to rest, it makes frames of the light the tick has in memory, as a
-    /// server that stops has it do. Set before it is told to rest.
-    leave_by: ?i96 = null,
-    handing: bool = false,
 
     /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
     /// the tick: blocks generated, the chunk store's own work, the producer's steps, the send that
@@ -72,16 +68,12 @@ pub const Terrain = struct {
         self.streaming.releaseTile();
         self.chunks.stop();
         self.next = 0;
-        self.handing = false;
     }
 
-    /// The light the tick had in memory made into frames as the server stops, after the last tick
-    /// and before the stop's commit, which takes what terrain writes meanwhile, so a start after it
-    /// reads frames of its blocks. A pass makes a frame of what was handed, or finishes the tile it
-    /// held first, or waits on blocks being generated.
+    /// What `Parts.leave` does, for whoever steps terrain itself on the tick's thread.
     pub fn leave(self: *Terrain) !void {
         const lighting = self.streaming.deps.lighting;
-        while (lighting.leave()) while (!lighting.handedOut()) {
+        while (lighting.leave(self.chunks.ready())) while (!lighting.handedOut()) {
             for ([_]Step{ .generate, .chunks, .copy, .solve, .publish }) |which| _ = try self.step(which);
         };
     }
@@ -99,32 +91,16 @@ pub const Terrain = struct {
         const steps = comptime std.enums.values(Step)[1..];
         comptime std.debug.assert(std.enums.values(Step)[0] == .generate);
         self.again = self.again or told.rung;
-        if (told.resting and !self.handsOver()) return .{ .rested = true };
-        const due = if (told.resting) self.leave_by.? else loop.Next.never;
+        if (told.resting) return .{ .rested = true };
         if (self.next == 0) {
-            if (!self.again) return .{ .due = due };
+            if (!self.again) return .{};
             self.again = false;
             self.progressed = false;
         }
         const which = steps[self.next];
         if (which != .count or !self.progressed) self.progressed = try self.step(which) or self.progressed;
         self.next = (self.next + 1) % steps.len;
-        return .{ .worked = self.next != 0 or self.again, .due = due };
-    }
-
-    /// As `leave` does, a step at a time: whether light the tick had in memory is still made into
-    /// frames. That is given up at the deadline.
-    fn handsOver(self: *Terrain) bool {
-        const by = self.leave_by orelse return false;
-        const lighting = self.streaming.deps.lighting;
-        if (!self.handing or lighting.handedOut()) {
-            self.handing = lighting.leave();
-            self.again = self.again or self.handing;
-        } else if (std.Io.Clock.now(.awake, self.io).nanoseconds >= by) {
-            std.log.warn("event=light_handover_incomplete reason=Timeout", .{});
-            return false;
-        }
-        return self.handing;
+        return .{ .worked = self.next != 0 or self.again };
     }
 };
 

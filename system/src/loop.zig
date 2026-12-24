@@ -157,22 +157,19 @@ pub const Loops = struct {
         }
     }
 
+    /// The calling thread waits for something of a part, which rings `home` once it is there: it
+    /// hears that, looks, and lets every part go on with `own` until it looks again. The error of a
+    /// part that failed, which would never ring.
+    pub fn look(self: *Loops) !void {
+        _ = self.home.hear();
+        try self.check();
+    }
+
     /// The parts come to rest, each while those after it go on and take what it hands them, and
     /// their threads end. The error of one that failed, once all are done, or `error.Timeout` at the
     /// deadline, when they may be resting still.
     pub fn rest(self: *Loops, deadline: ?i96) !void {
-        for (self.parts) |*part| {
-            if (part.state.cmpxchgStrong(.going, .resting, .acq_rel, .acquire) == null) {
-                std.log.info("event=stop_stage stage={s}", .{part.name});
-                part.bell.set(self.io);
-            }
-            while (true) {
-                _ = self.home.hear();
-                if (part.done()) break;
-                if (deadline) |at| if (now() >= at) return error.Timeout;
-                self.own(deadline orelse Next.never);
-            }
-        }
+        for (self.parts) |*part| try self.settle(part, deadline);
         for (self.parts) |*part| if (part.thread) |thread| {
             thread.join();
             part.thread = null;
@@ -187,6 +184,20 @@ pub const Loops = struct {
         return self.check();
     }
 
+    /// One part comes to rest, or has failed, while the others go on. Its thread ends with `rest`.
+    pub fn settle(self: *Loops, part: *Part, deadline: ?i96) !void {
+        if (part.state.cmpxchgStrong(.going, .resting, .acq_rel, .acquire) == null) {
+            std.log.info("event=stop_stage stage={s}", .{part.name});
+            part.bell.set(self.io);
+        }
+        while (true) {
+            _ = self.home.hear();
+            if (part.done()) return;
+            if (deadline) |at| if (now() >= at) return error.Timeout;
+            self.own(deadline orelse Next.never);
+        }
+    }
+
     /// The error of a part that failed.
     pub fn check(self: *const Loops) !void {
         for (self.parts) |*part| if (part.state.load(.acquire) == .failed) return part.failure;
@@ -199,7 +210,7 @@ pub const Loops = struct {
     }
 
     /// A round of what the calling thread steps.
-    fn own(self: *Loops, deadline: i96) void {
+    pub fn own(self: *Loops, deadline: i96) void {
         self.round(if (self.apart) &.{} else self.parts, self.home.fd, deadline);
     }
 

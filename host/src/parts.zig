@@ -114,11 +114,30 @@ pub const Parts = struct {
         try self.check();
     }
 
-    /// The same for good. Terrain makes the light the tick had in memory into frames first, so a
-    /// start after it solves none. That is given up at the deadline.
+    /// The same for good, after the last tick and before the stop's commit, which takes what terrain
+    /// writes meanwhile. The light the tick has in memory is made into frames first, so a start after
+    /// it solves none: this thread hands it over, a round at a time, and terrain makes the frames.
+    /// That is given up at the deadline.
     pub fn leave(self: *Parts, deadline: std.Io.Clock.Timestamp) !void {
-        for (self.worlds) |*world| world.terrain.leave_by = deadline.raw.nanoseconds;
+        // No player takes frames any more.
+        try self.loops.settle(&self.loops.parts[0], null);
+        const by = deadline.raw.nanoseconds;
+        for (self.worlds) |*world| if (!try self.handOver(world.terrain.streaming.deps.lighting, by)) {
+            std.log.warn("event=light_handover_incomplete reason=Timeout", .{});
+            break;
+        };
         try self.rest(null);
+    }
+
+    /// Whether all of a world's light is made into frames, before the deadline.
+    fn handOver(self: *Parts, lighting: *terrain.lighting.Lighting, by: i96) !bool {
+        while (lighting.leave(&self.loops.home)) while (true) {
+            try self.loops.look();
+            if (lighting.handedOut()) break;
+            if (std.Io.Clock.now(.awake, self.loops.io).nanoseconds >= by) return false;
+            self.loops.own(by);
+        };
+        return true;
     }
 
     fn check(self: *Parts) !void {

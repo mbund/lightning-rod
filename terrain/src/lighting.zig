@@ -1455,9 +1455,9 @@ pub const Lighting = struct {
 
     /// Simulation thread, after the last tick and before the stop's commit: the light in
     /// memory whose frames edits left stale is handed for frames, a round at a time. Whether a
-    /// round waits for the terrain thread, which `handedOut` tells of.
-    pub fn leave(self: *Lighting) bool {
-        return if (self.memory) |memory| memory.leave() else false;
+    /// round waits for terrain, which rings `home` once `handedOut`.
+    pub fn leave(self: *Lighting, home: *@import("lightning_rod").system.loop.Bell) bool {
+        return if (self.memory) |memory| memory.leave(home) else false;
     }
 
     /// Any thread. Whether the light handed as the server stops is all made into frames.

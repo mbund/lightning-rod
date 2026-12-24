@@ -46,6 +46,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Cursor = @import("world_blocks").Cursor;
 const Pages = chunks.section_tables.Pages;
 const system = @import("lightning_rod").system;
+const Bell = system.loop.Bell;
 const Inputs = @import("lightning_rod").Inputs;
 
 const assert = std.debug.assert;
@@ -579,10 +580,9 @@ pub const MemoryLight = struct {
     /// Light handed to the terrain thread for frames, under `mutex`.
     handover: Handover,
     handed_any: bool = false,
-    /// The server stops: no tick comes, and light is handed until all is made into frames, which
-    /// the terrain thread tells of. The event is set under `mutex`.
-    left: bool = false,
-    handed_out: std.Io.Event = .unset,
+    /// The server stops: no tick comes, and light is handed until all is made into frames. Terrain
+    /// rings this then, under `mutex`.
+    home: ?*Bell = null,
     /// The columns going this tick with edits still to patch.
     leaving: []Key,
     leaving_count: usize = 0,
@@ -756,7 +756,7 @@ pub const MemoryLight = struct {
 
     /// As a tick ends: light comes in and goes with its columns, and the tick's edits are patched.
     pub fn finishTick(self: *MemoryLight) void {
-        assert(!self.left);
+        assert(self.home == null);
         {
             self.mutex.lockUncancelable(self.owner.deps.chunks.io);
             defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -1612,9 +1612,9 @@ pub const MemoryLight = struct {
     /// its tile is solved when next needed. As many at a time as the handover has room for. Answers
     /// whether any waits for the terrain thread, and is called again once none does, until it
     /// answers false. Simulation thread, after the last tick.
-    pub fn leave(self: *MemoryLight) bool {
-        if (!self.left) {
-            self.left = true;
+    pub fn leave(self: *MemoryLight, home: *Bell) bool {
+        if (self.blocks.pool.source) |source| source.onItsThread();
+        if (self.home == null) {
             const steps = self.patch_steps;
             self.patch_steps = std.math.maxInt(u64);
             self.settle();
@@ -1623,6 +1623,7 @@ pub const MemoryLight = struct {
         const io = self.owner.deps.chunks.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.home = home;
         const handover = &self.handover;
         handover.trim();
         // Light handed as its column went waits for the columns beside it, which all go now.
@@ -1652,13 +1653,15 @@ pub const MemoryLight = struct {
             self.clearStale(change.row);
         }
         const waits = handover.count != 0;
-        if (waits) self.handed_out.reset() else self.handed_out.set(io);
+        if (waits) self.owner.deps.chunks.ready().set(io);
         return waits;
     }
 
     /// Any thread. Whether the light handed as the server stops is all made into frames.
     pub fn handedOut(self: *MemoryLight) bool {
-        return self.handed_out.isSet();
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        return self.handover.count == 0;
     }
 
     /// Terrain thread. Whether a column's frame is on its way: asked for and not answered yet, or
@@ -1905,9 +1908,9 @@ pub const MemoryLight = struct {
         assert(entry.stamp == stamp);
         self.handover.remove(at);
         // As the server stops, no tick wakes the terrain thread for the next.
-        if (self.left) {
+        if (self.home) |home| {
             const io = self.owner.deps.chunks.io;
-            if (self.handover.count == 0) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
+            if (self.handover.count == 0) home.set(io) else self.owner.deps.chunks.ready().set(io);
         }
         return if (!entry.stale) .current else if (entry.trails) .trailing else .stale;
     }

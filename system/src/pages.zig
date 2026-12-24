@@ -269,7 +269,8 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 return error.MemoryExhausted;
             }
 
-            fn onItsThread(self: *Pool) void {
+            /// Pages that several share are taken and given by one thread.
+            pub fn onItsThread(self: *Pool) void {
                 if (!std.debug.runtime_safety) return;
                 const thread = @intFromPtr(&thread_marker);
                 if (self.thread == 0) self.thread = thread;
