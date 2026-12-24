@@ -7,7 +7,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 final class ItemsFixture extends Fixture {
     private static final int BREAD_COUNT = 17;
     private enum Phase {
-        READY, CREATE, SPAWNED, SPAWN_OBSERVED, MERGED,
+        READY, LOADED, CREATE, SPAWNED, SPAWN_OBSERVED, MERGED,
         PICKUP, COLLECTED, CHECK, CHECKED,
         MINING_READY, HAND_MINED, PICKAXE_READY, PICKAXE_MINED,
         PLACEMENT_READY, PLACE, PLACED, RELOAD_READY,
@@ -48,6 +48,12 @@ final class ItemsFixture extends Fixture {
             game.player.setPos(r.peer.equals("alice") ? 0.5 : 8.5, 65, 3.5);
             game.player.setYRot(r.peer.equals("alice") ? -125 : 125);
             game.player.setXRot(10);
+            // The server takes what follows once it counts the client loaded, which a slow one never says.
+            client.fence("items-loaded");
+            phase = Phase.LOADED;
+        }
+        if (phase == Phase.LOADED) {
+            if (!client.fenced("items-loaded")) return;
             client.mark(r.peer + ".items-ready");
             phase = Phase.CREATE;
         }

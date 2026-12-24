@@ -137,6 +137,9 @@ pub const Players = struct {
 
     const movement_observers_max = 8;
 
+    /// Ticks a client has to say it loaded: vanilla's CLIENT_LOADED_TIMEOUT_TIME.
+    const loading_timeout = 60;
+
     /// Where a player stood, and whether on the ground, before a move was taken.
     pub const Before = struct { position: minecraft.Position, on_ground: bool };
 
@@ -709,6 +712,7 @@ pub const Players = struct {
         player.known_movement = @splat(0);
         player.on_ground = false;
         player.loaded = false;
+        player.loading_ticks = 0;
         player.stage = .respawn;
         player.revision += 1;
         try self.updateIndexes(player.handle.?.index);
@@ -960,6 +964,12 @@ pub const Players = struct {
             const player = &self.records[index];
             const handle = player.handle orelse continue;
             if (player.configuring) continue;
+            // ServerPlayer.tick: a client that takes this long to load counts as loaded. It never
+            // says so then: clients before 1.21.11 give up on the same count.
+            if (!player.loaded) {
+                player.loading_ticks += 1;
+                if (player.loading_ticks == loading_timeout) player.loaded = true;
+            }
             // resetPosition: the next tick's moves are measured from here.
             player.first_good = player.position;
             player.move_packets = 0;
@@ -1322,10 +1332,7 @@ pub const Players = struct {
         player.stage = if (player.stage == .respawn or player.world != world) .respawn else .teleport;
         player.keep_respawn_data = true;
 
-        if (player.world != world) {
-            player.loaded = false;
-            player.life += 1;
-        }
+        if (player.world != world) player.life += 1;
 
         player.world = world;
         player.position = position;
@@ -1574,6 +1581,47 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     try players.applyMovement(handle, .{ .position = .{ .x = 25, .y = 65 + 10.5, .z = 0.5 }, .on_ground = true, .horizontal_collision = false });
     try std.testing.expectEqual(@as(f64, 75.5), records[0].position.y);
     try std.testing.expectEqual(Players.Stage.ready, records[0].stage);
+}
+
+test "a client that never says it loaded counts as loaded after vanilla's timeout, each life, not each world" {
+    const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
+    defer table_resources.deinit();
+    var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    var store = try lightning_rod.storage.Store.init(std.testing.allocator, deterministic.io(), .{ .path = "loading", .io_mode = .standard });
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const transaction = store.transaction();
+    defer transaction.fail();
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 2 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
+    const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
+    const other = try dimensions.create(.{ .name = "test:other", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
+    var records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready }};
+    var players: Players = .{
+        .deps = .{ .sessions = undefined, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
+        .config = .{},
+        .spawn_world = world,
+        .records = &records,
+        .dig_handlers = &.{},
+    };
+    try players.initIndexes(arena.allocator());
+    try players.rebuildIndexes();
+    for (0..2) |_| {
+        for (0..59) |_| try players.tick();
+        try std.testing.expect(!records[0].loaded);
+        try players.tick();
+        try std.testing.expect(records[0].loaded);
+        // Another world is the same life: its client is not waited for again, as in vanilla.
+        try players.teleport(&records[0], other, records[0].position, records[0].rotation);
+        records[0].stage = .ready;
+        try std.testing.expect(records[0].loaded);
+        try players.respawn(&records[0]);
+        try std.testing.expect(!records[0].loaded);
+        // Its respawn sent and its teleport confirmed.
+        records[0].stage = .ready;
+    }
 }
 
 test "lifecycle batches preserve saved state and leave rejoin ordering" {

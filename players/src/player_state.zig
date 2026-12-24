@@ -62,7 +62,9 @@ pub const Player = struct {
     rotation: minecraft.Rotation = .{ .yaw = 0, .pitch = 0 },
     stage: Stage = .login,
     configuring: bool = false,
+    /// Whether its client has its first chunks up, as it said or as it had time to.
     loaded: bool = false,
+    loading_ticks: u8 = 0,
     on_ground: bool = false,
     flags: minecraft.EntityFlags = .{},
     /// Whether the player raises an item, and which hand holds it.

@@ -11,6 +11,7 @@ final class TransferFixture extends Fixture {
     private enum Phase { STATUS, FULL, DESTINATION, RETURN }
     private Phase phase = Phase.STATUS;
     private long returnTick = -1;
+    private boolean arrived;
     private final ServerStatusPinger pinger = new ServerStatusPinger();
     private ServerData status;
 
@@ -58,6 +59,9 @@ final class TransferFixture extends Fixture {
         } else if (phase == Phase.DESTINATION && r.joins == 2 && GuiApi.screen(game) == null) {
             if (!stack.isEmpty()) { client.fail("destination_inventory_leaked"); return; }
             if (!client.screenshot("transfer_destination").done()) return;
+            // The destination takes it once it counts the client loaded, which a slow one never says.
+            if (!arrived) { client.fence("transfer-arrived"); arrived = true; }
+            if (!client.fenced("transfer-arrived")) return;
             client.send("transfer");
             phase = Phase.RETURN;
         } else if (phase == Phase.RETURN && r.joins == 3 && GuiApi.screen(game) == null) {
