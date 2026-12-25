@@ -9,7 +9,6 @@ const Disk = @import("records").Disk;
 const Keeper = @import("records").Keeper;
 const Loops = lightning_rod.system.loop.Loops;
 const Part = lightning_rod.system.loop.Part;
-const timing = @import("timing.zig");
 
 /// Every part of a server but its tick, on the loops that step them. The thread that ticks has them
 /// go on `until` its next tick. Single-threaded it steps all of them itself meanwhile, else each has
@@ -97,14 +96,12 @@ pub const Parts = struct {
         try self.loops.start();
     }
 
-    /// Between two ticks. The error of what failed ends it. A step that took longer than a tick is
-    /// told of at once: on one loop it made the tick late.
+    /// Between two ticks. The error of what failed ends it.
     pub fn until(self: *Parts, time: i96) !void {
         try self.loops.until(time);
         for (self.loops.parts, self.kinds) |*part, kind| {
             const took = part.longest.swap(0, .monotonic);
             if (took != 0) self.steps.get(kind).observe(took);
-            if (took > timing.tick_ns) std.log.warn("event=part_stalled part={s} step_ms={d}", .{ part.name, took / std.time.ns_per_ms });
         }
         try self.check();
     }

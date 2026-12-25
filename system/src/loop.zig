@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 const line = std.atomic.cache_line;
+const waits = @import("waits.zig");
 
 /// Rung by whoever hands a part something. A ring is never lost: the first since the part's loop
 /// last heard writes the loop's eventfd, which remembers it however late the loop begins to sleep,
@@ -65,6 +66,10 @@ pub const Part = struct {
     longest: std.atomic.Value(u64) = .init(0),
     /// How many it took. One that has nothing to do takes none on a loop of its own.
     steps: std.atomic.Value(u64) = .init(0),
+
+    /// A step longer than a game tick is told of at once, with what it slept on: on one loop it made
+    /// the tick late.
+    const stalled_ns = 50 * std.time.ns_per_ms;
 
     pub const Turn = struct {
         /// Its bell was rung since its last step.
@@ -219,6 +224,8 @@ pub const Loops = struct {
         var worked = false;
         var due = deadline;
         var from = now();
+        var waited = waits.mine().snapshot();
+        _ = waits.takeReads();
         for (parts) |*part| {
             // Heard before its state is read: who changes that rings after.
             const rung = part.bell.hear();
@@ -232,6 +239,10 @@ pub const Loops = struct {
             const ended = now();
             _ = part.longest.fetchMax(@intCast(ended - from), .monotonic);
             _ = part.steps.fetchAdd(1, .monotonic);
+            const slept = waits.mine().snapshot();
+            const reads = waits.takeReads();
+            if (ended - from > Part.stalled_ns) std.log.warn("event=part_stalled part={s} step_ms={d} waited={f} reads={d} pages={d} longest_read_ms={d}", .{ part.name, @divTrunc(ended - from, std.time.ns_per_ms), slept.since(waited), reads.batches, reads.pages, reads.longest_ns / std.time.ns_per_ms });
+            waited = slept;
             from = ended;
             worked = worked or next == null or next.?.worked or next.?.rested;
             due = @min(due, if (next) |told| told.due else Next.never);

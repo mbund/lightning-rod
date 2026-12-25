@@ -48,6 +48,8 @@ const LinuxIo = struct {
         if (reads.len == 0) return;
         for (reads) |request| if (request.length() == 0) return error.InvalidArgument;
         if (self.ring) |*ring| {
+            const slept = system.waits.sleeping(.page_read);
+            defer slept.endRead(reads.len);
             var vectors: [maximum_batch * 3]std.posix.iovec = undefined;
             var lengths: [maximum_batch]usize = undefined;
             var vector_count: usize = 0;
@@ -97,6 +99,8 @@ const LinuxIo = struct {
         var offset: usize = 0;
         while (offset < bytes.len) {
             const count: usize = if (self.ring) |*ring| count: {
+                const slept = system.waits.sleeping(.page_write);
+                defer slept.end();
                 const writing = ring.write(0, file.handle, bytes[offset..], start + offset) catch unreachable;
                 const interval = 1024 * 1024;
                 if (!self.writeback_pending and (start + offset) / interval != (start + bytes.len) / interval) {
@@ -131,6 +135,8 @@ const LinuxIo = struct {
         if (writes.len > maximum_batch) return error.InvalidArgument;
         if (self.failed) return error.IoFailure;
         if (self.ring) |*ring| {
+            const slept = system.waits.sleeping(.page_write);
+            defer slept.end();
             var positions: [maximum_batch]usize = @splat(0);
             var vectors: [maximum_batch]std.posix.iovec_const = undefined;
             var lengths: [maximum_batch]usize = undefined;

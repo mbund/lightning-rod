@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const backend = @import("io.zig");
 const format = @import("format.zig");
+const system = @import("system");
 
 test "a failed read batch retains all destinations until successful reads complete" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -13,11 +14,20 @@ test "a failed read batch retains all destinations until successful reads comple
     var disk = try backend.Io.init(io, .uring);
     defer disk.deinit();
     const expected: [4096]u8 = @splat(37);
+    const before = system.waits.mine().snapshot();
+    _ = system.waits.takeReads();
     try disk.write(file, &expected, 0);
+    try disk.writeBatch(&.{.{ .file = file, .offset = 0, .bytes = &expected }});
     var buffers: [backend.maximum_batch][4096]u8 = @splat(@splat(255));
     var reads: [backend.maximum_batch]backend.Io.Read = undefined;
     for (&reads, &buffers, 0..) |*read, *buffer, index| read.* = .{ .file = if (index == reads.len / 2) .{ .handle = -1, .flags = .{ .nonblocking = false } } else file, .offset = 0, .bytes = buffer };
     try std.testing.expectError(error.IoFailure, disk.read(&reads));
+    const slept = system.waits.mine().snapshot().since(before);
+    try std.testing.expect(slept.of(.page_write) > 0 and slept.of(.page_read) > 0);
+    const taken = system.waits.takeReads();
+    try std.testing.expectEqual(1, taken.batches);
+    try std.testing.expectEqual(reads.len, taken.pages);
+    try std.testing.expect(taken.longest_ns > 0 and system.waits.takeReads().batches == 0);
     for (&buffers, 0..) |*buffer, index| {
         if (index == reads.len / 2) continue;
         try std.testing.expectEqualSlices(u8, &expected, buffer);

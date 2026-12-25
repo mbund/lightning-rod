@@ -10,10 +10,12 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 pub const Wait = enum(u8) {
-    /// Unnamed, by kind: a futex (a lock, an event, a condition), a file read, written or synced,
-    /// and any other operation.
+    /// Unnamed, by kind: a futex (a lock, an event, a condition), a file read, written, synced,
+    /// made, renamed or deleted, a store's pages read or written, and any other operation.
     lock,
     file,
+    page_read,
+    page_write,
     io,
     /// The keeper: a call answered in turn, room in its ring, the turn to hand over, and a commit
     /// waited for until durable.
@@ -91,6 +93,15 @@ threadlocal var longest: Longest = .{};
 
 pub const Longest = struct { ns: u64 = 0, wait: Wait = .lock, detail: []const u8 = "" };
 
+/// The batches of a store's pages this thread read since it last took them, and the longest one.
+pub const Reads = struct { batches: u64 = 0, pages: u64 = 0, longest_ns: u64 = 0 };
+threadlocal var reads: Reads = .{};
+
+pub fn takeReads() Reads {
+    defer reads = .{};
+    return reads;
+}
+
 /// This thread's ledger, which stays where it is while the thread runs.
 pub fn mine() *Ledger {
     return &ledger;
@@ -144,6 +155,13 @@ pub const Sleeping = struct {
     pub fn end(self: Sleeping) void {
         counted(self.kind, self.started);
     }
+
+    /// The end of one batch of that many pages read.
+    pub fn endRead(self: Sleeping, pages: usize) void {
+        assert(self.kind == .page_read);
+        reads = .{ .batches = reads.batches + 1, .pages = reads.pages + pages, .longest_ns = @max(reads.longest_ns, now() -| self.started) };
+        self.end();
+    }
 };
 
 fn counted(kind: Wait, started: u64) void {
@@ -172,6 +190,9 @@ pub const Counting = struct {
         self.vtable.fileReadPositional = fileReadPositional;
         self.vtable.fileWritePositional = fileWritePositional;
         self.vtable.fileSync = fileSync;
+        self.vtable.dirCreateFile = dirCreateFile;
+        self.vtable.dirRename = dirRename;
+        self.vtable.dirDeleteFile = dirDeleteFile;
         self.vtable.sleep = sleep;
     }
 
@@ -216,6 +237,24 @@ pub const Counting = struct {
         const started = now();
         defer counted(.file, started);
         return inner.?.fileSync(userdata, file);
+    }
+
+    fn dirCreateFile(userdata: ?*anyopaque, directory: std.Io.Dir, path: []const u8, options: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+        const started = now();
+        defer counted(.file, started);
+        return inner.?.dirCreateFile(userdata, directory, path, options);
+    }
+
+    fn dirRename(userdata: ?*anyopaque, from: std.Io.Dir, old: []const u8, to: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+        const started = now();
+        defer counted(.file, started);
+        return inner.?.dirRename(userdata, from, old, to, new);
+    }
+
+    fn dirDeleteFile(userdata: ?*anyopaque, directory: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+        const started = now();
+        defer counted(.file, started);
+        return inner.?.dirDeleteFile(userdata, directory, path);
     }
 
     fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
