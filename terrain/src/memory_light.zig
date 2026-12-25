@@ -1499,8 +1499,7 @@ pub const MemoryLight = struct {
     }
 
     /// Hands the light of the columns asked for that memory has, as it is now, for frames made at
-    /// once. A column whose light is on its way stays asked until it comes. What was answered a tick
-    /// ago and not taken goes.
+    /// once. One there is no room to hand stays asked. What was answered a tick ago and not taken goes.
     fn answerRequests(self: *MemoryLight) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -1530,10 +1529,9 @@ pub const MemoryLight = struct {
         }
         const row = self.rowOf(key) orelse return .declined;
         if (!self.domains.simulation.reachedRow(row, .readable)) return .declined;
-        // Its light is on its way: the frame comes from it once it is here, not from a tile solved
-        // for the delivery, which an edit meanwhile would leave stale again. Without its blocks, or
-        // room for its light, none is: a column is sent whether it can tick or not.
-        if (!self.light.isLit(row)) return if (self.blocks.arrivals.wanted(row) == .light and self.blocks.lightComing()) .asked else .declined;
+        // Its light comes from the frame its tile makes, which is the one asked for. Staying asked for
+        // until then, columns not lit yet would take every request from those that are.
+        if (!self.light.isLit(row)) return .declined;
         const shape = self.shapeOf(key.world) orelse return .declined;
         // Light being solved again, or with patches near it waiting, is handed as it is: the frame
         // made from it is kept with its light trailing and made again as the column goes,

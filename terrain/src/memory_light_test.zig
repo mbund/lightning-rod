@@ -513,37 +513,45 @@ test "a column's light is its blocks' alone, whichever columns around it are in 
     }
 }
 
-test "a delivery for a column whose light is on its way waits for it, and its frame is of its blocks" {
+test "columns not lit yet wait for their tiles, and take no request from one whose light is here" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
     const allocator = fixture.arena.allocator();
     var read = try chunks.Light.Workspace.init(allocator);
-    // No tile is prepared: the light of every column in memory is on its way, and stays so.
-    fixture.producing = false;
     fixture.place(0, 0);
-    const key: memory_light.Key = .{ .world = 0, .x = 1, .z = -1 };
-    var asked: usize = 0;
-    for (0..16) |_| {
-        try fixture.tick();
-        const row = fixture.domains.simulation.find(.{ .world = key.world, .x = key.x, .z = key.z });
-        if (row == none) continue;
-        if (!fixture.domains.simulation.reachedRow(row, .readable)) continue;
-        try testing.expect(!fixture.memory().light.isLit(row));
-        // A delivery that found no frame is told it comes, never to solve the tile.
-        try testing.expectEqual(memory_light.Coming.coming, fixture.memory().askFrame(key));
-        try expectAwaitedListed(allocator, fixture.memory(), &.{key});
-        asked += 1;
-    }
-    try testing.expect(asked > 8);
-    // Its light comes, and the frame is made from it, as it is when the delivery reads again.
-    fixture.producing = true;
-    fixture.handed_count = 0;
     try fixture.settle();
+    // No tile is prepared from here on: the columns of whoever comes are not lit, and stay so.
+    fixture.producing = false;
+    for (1..4) |slot| fixture.placePlayer(@intCast(slot), @intCast(slot * 64), 0);
+    for (0..32) |_| try fixture.tick();
+    // More than there are requests for, and fewer than twice as many.
+    var unlit: [48]memory_light.Key = undefined;
+    var unlit_count: usize = 0;
+    var rows = fixture.domains.simulation.iterator(.readable);
+    while (rows.next()) |change| if (unlit_count < unlit.len and !fixture.memory().light.isLit(change.row)) {
+        unlit[unlit_count] = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+        unlit_count += 1;
+    };
+    try testing.expect(unlit_count > fixture.memory().requests.len and unlit_count < 2 * fixture.memory().requests.len);
+    const lit: memory_light.Key = .{ .world = 0, .x = 0, .z = 0 };
+    fixture.handed_count = 0;
+    for (0..2) |round| {
+        for (unlit[0..unlit_count], 0..) |key, index| {
+            const coming = fixture.memory().askFrame(key);
+            // The tick answered those it had room for: the frame their light comes from is their tile's.
+            if (round == 1 and index < fixture.memory().requests.len) try testing.expectEqual(memory_light.Coming.solve, coming);
+        }
+        try testing.expectEqual(memory_light.Coming.coming, fixture.memory().askFrame(lit));
+        try expectAwaitedListed(allocator, fixture.memory(), &.{lit});
+        try fixture.tick();
+    }
     var found = false;
-    for (fixture.handed[0..fixture.handed_count]) |column| found = found or (column.x == key.x and column.z == key.z);
+    for (fixture.handed[0..fixture.handed_count]) |column| found = found or (column.x == lit.x and column.z == lit.z);
     try testing.expect(found);
     try testing.expect(try fixture.expectHandedSolved(allocator, &read) > 0);
+    fixture.producing = true;
+    try fixture.settle();
 }
 
 test "light that comes beside an edit whose patch was put off waits for the patch" {
