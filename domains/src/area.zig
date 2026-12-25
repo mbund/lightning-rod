@@ -1,26 +1,38 @@
 //! The columns sources reach, such as players: squares around them, each level one column further
 //! out than the one before it. Every column reached has a row, a small number that stays its own
-//! while it is reached, so that whoever keeps something a column keeps it in an array. Columns are
-//! found through tiles of 32 x 32 of them, kept sorted, the tile found last tried first.
+//! while it is reached, so that whoever keeps something a column keeps it in an array. Columns lie
+//! in tiles of 32 x 32, a bit each for what is so of them: whole lines are worked on at once, and
+//! what changed is read from the bits in order. The tile found last is tried first.
 
 const std = @import("std");
+const system = @import("lightning_rod").system;
 
 const assert = std.debug.assert;
-const Reserved = @import("lightning_rod").system.Reserved;
+const Reserved = system.Reserved;
+const Pages = system.Pages(4096);
+const Index = system.HashIndex(Pages, u64, u32);
 
 pub const Column = @import("entities").Column;
-
-fn columnBefore(_: void, a: Column, b: Column) bool {
-    if (a.world != b.world) return a.world < b.world;
-    if (a.x != b.x) return a.x < b.x;
-    return a.z < b.z;
-}
 
 pub const none = std.math.maxInt(u32);
 
 /// What reaches columns: the first level's square, the others a column wider each.
 /// The last level reaches `last` at least, however narrow the first is.
-pub const Source = struct { world: u32, x: i32, z: i32, radius: i32, last: i32 = 0 };
+pub const Source = struct {
+    world: u32,
+    x: i32,
+    z: i32,
+    radius: i32,
+    last: i32 = 0,
+
+    /// The columns within `reach` on a line of a tile, a bit each.
+    fn span(self: Source, reach: i32, x: i32, tile_z: i32) u32 {
+        const from = @max(self.z - reach - tile_z, 0);
+        const to = @min(self.z + reach - tile_z, tile_side - 1);
+        if (@abs(x - self.x) > reach or from > to) return 0;
+        return @as(u32, std.math.maxInt(u32)) >> @intCast(tile_side - 1 - (to - from)) << @intCast(from);
+    }
+};
 
 pub const Configuration = struct {
     sources: usize,
@@ -35,9 +47,38 @@ pub const Configuration = struct {
 const tile_side = 32;
 /// Vanilla's worlds end thirty million blocks out, so a tile's number fits.
 const coordinate_limit = 1 << 21;
+const tile_limit = coordinate_limit / tile_side;
 
-/// An area of levels, an enum counting from zero outwards.
-pub fn Area(comptime Level: type) type {
+/// A tile's columns, a word for each x and in it a bit for each z.
+pub const Bits = [tile_side]u32;
+const no_bits: Bits = @splat(0);
+
+/// Numbers below a room: the last given back is given first, else the lowest never given.
+const Numbers = struct {
+    free: []u32,
+    free_count: usize = 0,
+    used: usize = 0,
+
+    fn give(self: *Numbers) u32 {
+        if (self.free_count > 0) {
+            self.free_count -= 1;
+            return self.free[self.free_count];
+        }
+        assert(self.used < self.free.len);
+        self.used += 1;
+        return @intCast(self.used - 1);
+    }
+
+    fn giveBack(self: *Numbers, number: u32) void {
+        assert(number < self.used and self.free_count < self.used);
+        self.free[self.free_count] = number;
+        self.free_count += 1;
+    }
+};
+
+/// An area of levels, an enum counting from zero outwards. Whoever keeps it may have more sets of
+/// columns told of as the levels are, and `marks`, bits beside those.
+pub fn Area(comptime Level: type, comptime more: usize, comptime marks: usize) type {
     const levels = @typeInfo(Level).@"enum".field_names.len;
     comptime assert(levels > 0);
     return struct {
@@ -47,16 +88,13 @@ pub fn Area(comptime Level: type) type {
         pub const Change = struct {
             column: Column,
             row: u32,
-            /// How far it was from the source that brought it in, for one that began.
+            /// How far it was from the source that brought its row in, for one that began.
             distance: u16 = 0,
-
-            fn before(_: void, a: Change, b: Change) bool {
-                return columnBefore({}, a.column, b.column);
-            }
         };
 
         const Row = struct {
             column: Column = .{ .world = none, .x = 0, .z = 0 },
+            distance: u16 = 0,
             /// Sources that reach it, a level.
             sources: [levels]u16 = @splat(0),
         };
@@ -64,27 +102,38 @@ pub fn Area(comptime Level: type) type {
         /// Whether the last update entered it, and whether the next one is to.
         const Forced = struct { column: Column, entered: bool, wanted: bool };
 
-        const Tile = struct { rows: [tile_side * tile_side]u32, used: u32 };
+        const Way = enum { starting, stopping };
+        /// Columns of a tile, and those an update began and stopped.
+        const Set = struct { now: Bits = no_bits, starting: Bits = no_bits, stopping: Bits = no_bits };
+        const List = struct { changes: []Change, count: usize = 0 };
 
-        /// The tiles in use, sorted, and where each lies.
-        keys: []u64,
-        order: []u32,
-        tile_count: usize = 0,
-        /// Tiles below `tiles_used` were taken at some time, those given back since are `vacant`, a
-        /// stack taken before any never used. Room past `tiles_used` is reserved, never written.
+        pub const Tile = struct {
+            key: u64,
+            touched: bool = false,
+            sets: [levels + more]Set = @splat(.{}),
+            marks: [marks]Bits = @splat(no_bits),
+            /// Of the columns the last level reaches.
+            rows: [tile_side * tile_side]u32 = undefined,
+
+            fn before(_: void, a: *Tile, b: *Tile) bool {
+                return a.key < b.key;
+            }
+        };
+
+        /// Where each tile in use lies, by its key.
+        index: Index,
+        pool: *Pages.Pool,
+        /// Those given out hold tiles. The rest is reserved, never written.
         tiles: []Tile,
-        tiles_used: usize = 0,
-        vacant: []u32,
-        vacant_count: usize = 0,
-        last_key: u64 = std.math.maxInt(u64),
-        last_tile: u32 = none,
+        tile_numbers: Numbers,
+        last_tile: ?*Tile = null,
+        /// Tiles something changed in since they were settled.
+        touched: []*Tile,
+        touched_count: usize = 0,
 
-        /// Rows below `rows_used` were given at some time, those let go of since are `free`, a stack
-        /// given before any never used. Room past `rows_used` is reserved, never written.
+        /// As the tiles.
         rows: []Row,
-        rows_used: usize = 0,
-        free: []u32,
-        free_count: usize = 0,
+        row_numbers: Numbers,
 
         sources: []?Source,
         next_sources: []?Source,
@@ -98,7 +147,7 @@ pub fn Area(comptime Level: type) type {
         maximum_last: i32,
         forced_last: i32,
 
-        changes: [levels]struct { started: []Change, started_count: usize = 0, stopped: []Change, stopped_count: usize = 0 },
+        lists: [levels + more]struct { starting: List, stopping: List },
 
         pub fn init(allocator: std.mem.Allocator, config: Configuration) !Self {
             if (config.sources == 0 or config.sources + config.forced > std.math.maxInt(u16)) return error.InvalidConfiguration;
@@ -106,18 +155,26 @@ pub fn Area(comptime Level: type) type {
             const widest: usize = @intCast(config.maximum_radius);
             assert(config.maximum_last >= 0 and config.maximum_last <= 64 + levels and config.forced_last >= 0);
             const last: usize = @max(widest + levels - 1, @as(usize, @intCast(config.maximum_last)));
+            const side = 2 * last + 1;
             const forced_side = 2 * @max(levels - 1, @as(usize, @intCast(config.forced_last))) + 1;
-            // A square this wide crosses at most so many tiles each way.
-            const across = (2 * last + tile_side - 1) / tile_side + 1;
-            const tile_room = config.sources * across * across + config.forced * 4;
             assert(forced_side <= tile_side);
+            // A square this wide crosses at most so many tiles each way. Those an update leaves
+            // empty stay until it is settled, beside as many that come in their place.
+            const across = (2 * last + tile_side - 1) / tile_side + 1;
+            const tile_room = 2 * (config.sources * across * across + config.forced * 4);
+            const row_room = config.sources * side * side + config.forced * forced_side * forced_side;
+            // At most half full, and doubled into beside what it was, each with a page begun.
+            const buckets = try std.math.ceilPowerOfTwo(usize, 2 * tile_room);
+            const pool = try allocator.create(Pages.Pool);
+            pool.* = try .init(allocator, 32 * buckets + 2 * Pages.page_bytes);
             var self: Self = .{
-                .keys = try Reserved(u64).places(allocator, tile_room),
-                .order = try Reserved(u32).places(allocator, tile_room),
+                .index = try .init(allocator, pool),
+                .pool = pool,
                 .tiles = try Reserved(Tile).places(allocator, tile_room),
-                .vacant = try Reserved(u32).places(allocator, tile_room),
-                .rows = undefined,
-                .free = undefined,
+                .tile_numbers = .{ .free = try Reserved(u32).places(allocator, tile_room) },
+                .touched = try Reserved(*Tile).places(allocator, tile_room),
+                .rows = try Reserved(Row).places(allocator, row_room),
+                .row_numbers = .{ .free = try Reserved(u32).places(allocator, row_room) },
                 .sources = try allocator.alloc(?Source, config.sources),
                 .next_sources = try allocator.alloc(?Source, config.sources),
                 .told = try allocator.alloc(u32, config.sources),
@@ -126,17 +183,10 @@ pub fn Area(comptime Level: type) type {
                 .maximum_radius = config.maximum_radius,
                 .maximum_last = config.maximum_last,
                 .forced_last = config.forced_last,
-                .changes = undefined,
+                .lists = undefined,
             };
-            for (0..levels) |level| {
-                const side = 2 * (if (level + 1 == levels) last else widest + level) + 1;
-                const room = config.sources * side * side + config.forced * forced_side * forced_side;
-                // Nothing is reached twice at once, so no more stop, or start, than there is room for.
-                self.changes[level] = .{ .started = try Reserved(Change).places(allocator, room), .stopped = try Reserved(Change).places(allocator, room) };
-                if (level + 1 < levels) continue;
-                self.rows = try Reserved(Row).places(allocator, room);
-                self.free = try Reserved(u32).places(allocator, room);
-            }
+            // Nothing is reached twice at once, so no more stop, or start, than there are rows.
+            for (&self.lists) |*list| list.* = .{ .starting = .{ .changes = try Reserved(Change).places(allocator, row_room) }, .stopping = .{ .changes = try Reserved(Change).places(allocator, row_room) } };
             @memset(self.sources, null);
             @memset(self.next_sources, null);
             @memset(self.is_told, false);
@@ -144,17 +194,15 @@ pub fn Area(comptime Level: type) type {
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            Reserved(u64).release(allocator, self.keys);
-            Reserved(u32).release(allocator, self.order);
+            self.index.deinit(allocator);
+            self.pool.deinit(allocator);
+            allocator.destroy(self.pool);
             Reserved(Tile).release(allocator, self.tiles);
-            Reserved(u32).release(allocator, self.vacant);
+            Reserved(*Tile).release(allocator, self.touched);
             Reserved(Row).release(allocator, self.rows);
-            Reserved(u32).release(allocator, self.free);
+            for ([_]Numbers{ self.tile_numbers, self.row_numbers }) |numbers| Reserved(u32).release(allocator, numbers.free);
             inline for (.{ "sources", "next_sources", "told", "is_told", "forced" }) |name| allocator.free(@field(self, name));
-            for (&self.changes) |change| {
-                Reserved(Change).release(allocator, change.started);
-                Reserved(Change).release(allocator, change.stopped);
-            }
+            for (self.lists) |list| for ([_]List{ list.starting, list.stopping }) |each| Reserved(Change).release(allocator, each.changes);
             self.* = undefined;
         }
 
@@ -164,30 +212,48 @@ pub fn Area(comptime Level: type) type {
         }
 
         pub fn count(self: *const Self) usize {
-            assert(self.free_count <= self.rows_used and self.rows_used <= self.rows.len);
-            return self.rows_used - self.free_count;
+            return self.row_numbers.used - self.row_numbers.free_count;
         }
 
         /// The row of a column reached at any level, none of one that is not.
         pub fn find(self: *const Self, column: Column) u32 {
-            if (!inBounds(column)) return none;
-            const tile = @constCast(self).tileOf(keyOf(column));
-            return if (tile == none) none else self.tiles[tile].rows[cellOf(column)];
+            const tile = self.tileOf(column) orelse return none;
+            return if (hasBit(&tile.sets[levels - 1].now, column)) tile.rows[cellOf(column)] else none;
         }
 
         pub fn reached(self: *const Self, column: Column, level: Level) bool {
-            const row = self.find(column);
-            return row != none and self.rows[row].sources[@backingInt(level)] != 0;
+            return self.has(@backingInt(level), column);
+        }
+
+        pub fn has(self: *const Self, set: usize, column: Column) bool {
+            const tile = self.tileOf(column) orelse return false;
+            return hasBit(&tile.sets[set].now, column);
+        }
+
+        pub fn marked(self: *const Self, which: usize, column: Column) bool {
+            const tile = self.tileOf(column) orelse return false;
+            return hasBit(&tile.marks[which], column);
+        }
+
+        fn hasBit(bits: *const Bits, column: Column) bool {
+            return bits[lineOf(column.x)] >> @intCast(lineOf(column.z)) & 1 != 0;
+        }
+
+        /// Marks a column reached, whose tile the next to look sees touched.
+        pub fn mark(self: *Self, which: usize, column: Column) void {
+            const tile = self.tileOf(column).?;
+            tile.marks[which][lineOf(column.x)] |= @as(u32, 1) << @intCast(lineOf(column.z));
+            self.touch(tile);
         }
 
         pub fn reachedRow(self: *const Self, row: u32, level: Level) bool {
             assert(row < self.rows.len);
             // None past the rows ever given reaches anything.
-            return row < self.rows_used and self.rows[row].sources[@backingInt(level)] != 0;
+            return row < self.row_numbers.used and self.rows[row].sources[@backingInt(level)] != 0;
         }
 
         pub fn columnOf(self: *const Self, row: u32) Column {
-            assert(row < self.rows_used and self.rows[row].sources[levels - 1] != 0);
+            assert(self.reachedRow(row, @fromBackingInt(levels - 1)));
             return self.rows[row].column;
         }
 
@@ -203,7 +269,7 @@ pub fn Area(comptime Level: type) type {
 
         /// Reaches a column, and those the further levels reach around it, whatever the sources do.
         pub fn force(self: *Self, column: Column) !void {
-            if (!inBounds(column)) return error.OutOfBounds;
+            if (keyOf(column.world, column.x >> 5, column.z >> 5) == null) return error.OutOfBounds;
             for (self.forced[0..self.forced_count]) |*held| if (std.meta.eql(held.column, column)) {
                 if (held.wanted) return error.AlreadyForced;
                 held.wanted = true;
@@ -223,224 +289,225 @@ pub fn Area(comptime Level: type) type {
             return error.NotForced;
         }
 
+        /// Moves every source told of, for whoever reads what began and stopped and no bits.
+        pub fn update(self: *Self) void {
+            self.follow();
+            self.settle();
+        }
+
         /// Moves every source told of. A column only one source reaches and another takes over in
         /// the same update may stop and start: what stopped is to be taken before what started.
-        pub fn update(self: *Self) void {
-            for (&self.changes) |*change| {
-                change.started_count = 0;
-                change.stopped_count = 0;
-            }
-            for (self.told[0..self.told_count]) |source| self.sweep(self.sources[source], self.next_sources[source], .leave);
+        pub fn follow(self: *Self) void {
+            for (self.told[0..self.told_count]) |source| self.sweep(self.sources[source], self.next_sources[source], .stopping);
             var kept: usize = 0;
             for (self.forced[0..self.forced_count]) |held| {
-                if (held.entered and !held.wanted) self.sweep(self.alone(held.column), null, .leave);
+                if (held.entered and !held.wanted) self.sweep(self.alone(held.column), null, .stopping);
                 if (!held.wanted) continue;
                 self.forced[kept] = held;
                 kept += 1;
             }
             self.forced_count = kept;
+            // Told while the rows of those that stopped are still in their places.
+            for (0..levels) |level| self.tell(level, .stopping);
             for (self.told[0..self.told_count]) |source| {
-                self.sweep(self.next_sources[source], self.sources[source], .enter);
+                self.sweep(self.next_sources[source], self.sources[source], .starting);
                 self.sources[source] = self.next_sources[source];
                 self.is_told[source] = false;
             }
             for (self.forced[0..self.forced_count]) |*held| {
-                if (!held.entered) self.sweep(self.alone(held.column), null, .enter);
+                if (!held.entered) self.sweep(self.alone(held.column), null, .starting);
                 held.entered = true;
             }
             self.told_count = 0;
-            for (&self.changes) |*change| {
-                std.sort.pdq(Change, change.started[0..change.started_count], {}, Change.before);
-                std.sort.pdq(Change, change.stopped[0..change.stopped_count], {}, Change.before);
+            for (0..levels) |level| self.tell(level, .starting);
+        }
+
+        /// What began and stopped is in the lists alone from now on, and tiles left empty go.
+        pub fn settle(self: *Self) void {
+            for (self.touched[0..self.touched_count]) |tile| {
+                tile.touched = false;
+                for (&tile.sets) |*set| set.* = .{ .now = set.now };
+                if (any(&tile.sets[levels - 1].now)) continue;
+                self.tile_numbers.giveBack(self.index.remove(tile.key).?);
+                self.last_tile = null;
             }
+            self.touched_count = 0;
         }
 
         /// What the last update stopped reaching at a level, in order.
         pub fn stopped(self: *const Self, level: Level) []const Change {
-            return self.changes[@backingInt(level)].stopped[0..self.changes[@backingInt(level)].stopped_count];
+            return self.changes(@backingInt(level), .stopping);
         }
 
         /// What the last update began reaching at a level, in order.
         pub fn started(self: *const Self, level: Level) []const Change {
-            return self.changes[@backingInt(level)].started[0..self.changes[@backingInt(level)].started_count];
+            return self.changes(@backingInt(level), .starting);
         }
 
-        const Direction = enum { enter, leave };
+        pub fn changes(self: *const Self, set: usize, comptime way: Way) []Change {
+            const list = &@field(self.lists[set], @tagName(way));
+            return list.changes[0..list.count];
+        }
 
         fn alone(self: *const Self, column: Column) Source {
             return .{ .world = column.world, .x = column.x, .z = column.z, .radius = 0, .last = self.forced_last };
         }
 
+        fn reachOf(source: Source, level: usize) i32 {
+            const reach = source.radius + @as(i32, @intCast(level));
+            return if (level + 1 == levels) @max(reach, source.last) else reach;
+        }
+
         /// Every column of `source` that `other` does not cover at the same level.
-        fn sweep(self: *Self, source: ?Source, other: ?Source, direction: Direction) void {
+        fn sweep(self: *Self, source: ?Source, other: ?Source, comptime way: Way) void {
             const from = source orelse return;
-            const reach = @max(from.radius + @as(i32, levels - 1), from.last);
-            var z = from.z - reach;
-            while (z <= from.z + reach) : (z += 1) {
-                var x = from.x - reach;
-                while (x <= from.x + reach) : (x += 1) {
-                    const column: Column = .{ .world = from.world, .x = x, .z = z };
-                    const first = firstLevel(from, column);
-                    const kept = if (other) |held| firstLevel(held, column) else levels;
-                    if (kept <= first) continue;
-                    switch (direction) {
-                        .enter => self.enter(column, first, kept, @intCast(@max(@abs(@as(i64, x) - from.x), @abs(@as(i64, z) - from.z)))),
-                        .leave => self.leave(column, first, kept),
+            const held: ?Source = if (other) |place| if (place.world == from.world) place else null else null;
+            const reach = reachOf(from, levels - 1);
+            var tile_x = (from.x - reach) >> 5;
+            while (tile_x <= (from.x + reach) >> 5) : (tile_x += 1) {
+                var tile_z = (from.z - reach) >> 5;
+                while (tile_z <= (from.z + reach) >> 5) : (tile_z += 1) {
+                    const key = keyOf(from.world, tile_x, tile_z) orelse continue;
+                    const tile = self.tileAt(key) orelse self.addTile(key);
+                    var x = @max(from.x - reach, tile_x * tile_side);
+                    while (x <= @min(from.x + reach, tile_x * tile_side + tile_side - 1)) : (x += 1) {
+                        // The last level has every column of the others: it is entered first and left last.
+                        for (0..levels) |step| {
+                            const level = if (way == .starting) levels - 1 - step else step;
+                            var bits = from.span(reachOf(from, level), x, tile_z * tile_side);
+                            if (held) |place| bits &= ~place.span(reachOf(place, level), x, tile_z * tile_side);
+                            while (bits != 0) : (bits &= bits - 1) self.turn(from, tile, .{ .world = from.world, .x = x, .z = tile_z * tile_side + @ctz(bits) }, level, way);
+                        }
                     }
                 }
             }
         }
 
-        /// The first level at which a source reaches a column, `levels` if it does not.
-        fn firstLevel(source: Source, column: Column) usize {
-            if (source.world != column.world) return levels;
-            const distance = @max(@abs(@as(i64, column.x) - source.x), @abs(@as(i64, column.z) - source.z));
-            const radius: u64 = @intCast(source.radius);
-            const level: usize = @intCast(@min(distance -| radius, levels));
-            return if (distance <= source.last) @min(level, levels - 1) else level;
-        }
-
-        fn enter(self: *Self, column: Column, first: usize, end: usize, distance: u16) void {
-            if (!inBounds(column)) return;
-            const key = keyOf(column);
-            var tile = self.tileOf(key);
-            if (tile == none) tile = self.addTile(key);
-            const cell = &self.tiles[tile].rows[cellOf(column)];
-            if (cell.* == none) {
-                cell.* = self.giveRow();
-                self.rows[cell.*] = .{ .column = column };
-                self.tiles[tile].used += 1;
+        fn turn(self: *Self, from: Source, tile: *Tile, column: Column, level: usize, comptime way: Way) void {
+            const cell = &tile.rows[cellOf(column)];
+            if (way == .starting and !hasBit(&tile.sets[levels - 1].now, column)) {
+                cell.* = self.row_numbers.give();
+                self.rows[cell.*] = .{ .column = column, .distance = @intCast(@max(@abs(column.x - from.x), @abs(column.z - from.z))) };
             }
             const row = &self.rows[cell.*];
-            assert(std.meta.eql(row.column, column));
-            for (first..end) |level| {
-                row.sources[level] += 1;
-                if (row.sources[level] != 1) continue;
-                const change = &self.changes[level];
-                change.started[change.started_count] = .{ .column = column, .row = cell.*, .distance = distance };
-                change.started_count += 1;
-            }
-        }
-
-        fn leave(self: *Self, column: Column, first: usize, end: usize) void {
-            if (!inBounds(column)) return;
-            const key = keyOf(column);
-            const tile = self.tileOf(key);
-            const cell = &self.tiles[tile].rows[cellOf(column)];
-            const row = &self.rows[cell.*];
-            assert(std.meta.eql(row.column, column));
-            for (first..end) |level| {
-                row.sources[level] -= 1;
-                if (row.sources[level] != 0) continue;
-                const change = &self.changes[level];
-                change.stopped[change.stopped_count] = .{ .column = column, .row = cell.* };
-                change.stopped_count += 1;
-            }
-            if (row.sources[levels - 1] != 0) return;
+            if (way == .starting) row.sources[level] += 1 else row.sources[level] -= 1;
+            if (row.sources[level] != @intFromBool(way == .starting)) return;
+            const bit = @as(u32, 1) << @intCast(lineOf(column.z));
+            tile.sets[level].now[lineOf(column.x)] ^= bit;
+            @field(tile.sets[level], @tagName(way))[lineOf(column.x)] |= bit;
+            self.touch(tile);
+            if (way == .starting or level + 1 < levels) return;
             row.* = .{};
-            assert(cell.* < self.rows_used and self.free_count < self.rows_used);
-            self.free[self.free_count] = cell.*;
-            self.free_count += 1;
-            cell.* = none;
-            self.tiles[tile].used -= 1;
-            if (self.tiles[tile].used == 0) self.removeTile(key, tile);
+            self.row_numbers.giveBack(cell.*);
         }
 
-        /// The last row let go of, else the lowest never given. The sources and what is forced are
-        /// bounded, so there is always one.
-        fn giveRow(self: *Self) u32 {
-            assert(self.free_count <= self.rows_used and self.rows_used <= self.rows.len);
-            if (self.free_count > 0) {
-                self.free_count -= 1;
-                return self.free[self.free_count];
+        /// Has a tile looked at until the area is settled.
+        pub fn touch(self: *Self, tile: *Tile) void {
+            if (tile.touched) return;
+            tile.touched = true;
+            self.touched[self.touched_count] = tile;
+            self.touched_count += 1;
+        }
+
+        /// Lists what began or stopped in a set, by world, x and z.
+        pub fn tell(self: *Self, set: usize, comptime way: Way) void {
+            var rest = self.touched[0..self.touched_count];
+            std.sort.pdq(*Tile, rest, {}, Tile.before);
+            const list = &@field(self.lists[set], @tagName(way));
+            list.count = 0;
+            while (rest.len > 0) {
+                // Tiles that lie along z of each other have each x in turn.
+                var along: usize = 1;
+                while (along < rest.len and rest[along].key >> 17 == rest[0].key >> 17) along += 1;
+                for (0..tile_side) |line| for (rest[0..along]) |tile| {
+                    var bits = @field(tile.sets[set], @tagName(way))[line];
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const row = tile.rows[line * tile_side + @ctz(bits)];
+                        list.changes[list.count] = .{ .column = columnAt(tile, line, @ctz(bits)), .row = row, .distance = self.rows[row].distance };
+                        list.count += 1;
+                    }
+                };
+                rest = rest[along..];
             }
-            assert(self.rows_used < self.rows.len);
-            self.rows_used += 1;
-            return @intCast(self.rows_used - 1);
         }
 
-        fn inBounds(column: Column) bool {
-            return @abs(@as(i64, column.x)) < coordinate_limit and @abs(@as(i64, column.z)) < coordinate_limit;
+        /// The columns of a tile that are marked with every column within `reach` of them.
+        pub fn around(self: *const Self, which: usize, tile: *const Tile, comptime reach: comptime_int) Bits {
+            // The lines of the tile and those within reach of it, each with the tiles beside it along z.
+            var lines: [tile_side + 2 * reach]u96 = @splat(0);
+            for ([_]i32{ -1, 0, 1 }, 0..) |x, third| for ([_]i32{ -1, 0, 1 }, 0..) |z, shift| {
+                const other = self.beside(tile, x, z) orelse continue;
+                const from = @max(third * tile_side, tile_side - reach);
+                const to = @min((third + 1) * tile_side, 2 * tile_side + reach);
+                for (from..to) |line| lines[line - (tile_side - reach)] |= @as(u96, other.marks[which][line % tile_side]) << @intCast(shift * tile_side);
+            };
+            var out: Bits = undefined;
+            for (&out, 0..) |*line, at| {
+                var all = lines[at];
+                for (lines[at + 1 ..][0 .. 2 * reach]) |bits| all &= bits;
+                var near = all;
+                for (1..reach + 1) |by| near &= (all << @intCast(by)) & (all >> @intCast(by));
+                line.* = @truncate(near >> tile_side);
+            }
+            return out;
         }
 
-        inline fn keyOf(column: Column) u64 {
-            const x: u64 = @intCast((column.x >> 5) + coordinate_limit / tile_side);
-            const z: u64 = @intCast((column.z >> 5) + coordinate_limit / tile_side);
-            return @as(u64, column.world) << 34 | x << 17 | z;
+        /// The tile so many tiles away, if anything of it is reached.
+        pub fn beside(self: *const Self, tile: *const Tile, x: i32, z: i32) ?*Tile {
+            const at = columnAt(tile, 0, 0);
+            return self.tileOf(.{ .world = at.world, .x = at.x + x * tile_side, .z = at.z + z * tile_side });
+        }
+
+        inline fn lineOf(at: i32) usize {
+            return @intCast(at & (tile_side - 1));
         }
 
         inline fn cellOf(column: Column) usize {
-            return @as(usize, @intCast(column.z & 31)) << 5 | @as(usize, @intCast(column.x & 31));
+            return lineOf(column.x) * tile_side + lineOf(column.z);
         }
 
-        fn lowerBound(self: *const Self, key: u64) usize {
-            var base: usize = 0;
-            var len = self.tile_count;
-            while (len > 1) {
-                const half = len / 2;
-                base += @intFromBool(self.keys[base + half - 1] < key) * half;
-                len -= half;
-            }
-            return base + @intFromBool(len == 1 and self.keys[base] < key);
+        fn columnAt(tile: *const Tile, line: usize, z: usize) Column {
+            const at = [2]i32{ @intCast(tile.key >> 17 & 0x1ffff), @intCast(tile.key & 0x1ffff) };
+            return .{ .world = @intCast(tile.key >> 34), .x = (at[0] - tile_limit) * tile_side + @as(i32, @intCast(line)), .z = (at[1] - tile_limit) * tile_side + @as(i32, @intCast(z)) };
         }
 
-        inline fn tileOf(self: *Self, key: u64) u32 {
-            if (key == self.last_key) return self.last_tile;
+        /// In order by world, x and z, null past where the worlds end.
+        inline fn keyOf(world: u32, tile_x: i32, tile_z: i32) ?u64 {
+            for ([_]i32{ tile_x, tile_z }) |at| if (at < -tile_limit or at >= tile_limit) return null;
+            return @as(u64, world) << 34 | @as(u64, @intCast(tile_x + tile_limit)) << 17 | @as(u64, @intCast(tile_z + tile_limit));
+        }
+
+        inline fn tileOf(self: *const Self, column: Column) ?*Tile {
+            return self.tileAt(keyOf(column.world, column.x >> 5, column.z >> 5) orelse return null);
+        }
+
+        inline fn tileAt(self: *const Self, key: u64) ?*Tile {
+            if (self.last_tile) |tile| if (tile.key == key) return tile;
             return self.search(key);
         }
 
-        noinline fn search(self: *Self, key: u64) u32 {
-            const at = self.lowerBound(key);
-            if (at == self.tile_count or self.keys[at] != key) return none;
-            self.last_key = key;
-            self.last_tile = self.order[at];
-            return self.last_tile;
-        }
-
-        fn addTile(self: *Self, key: u64) u32 {
-            const at = self.lowerBound(key);
-            // The sources and what is forced are bounded, so there is always a tile: the last given
-            // back, else the lowest never used, which is empty from now on. One given back is empty.
-            assert(self.vacant_count <= self.tiles_used and self.tiles_used <= self.tiles.len);
-            const tile: u32 = if (self.vacant_count > 0) vacant: {
-                self.vacant_count -= 1;
-                break :vacant self.vacant[self.vacant_count];
-            } else fresh: {
-                assert(self.tiles_used < self.tiles.len);
-                self.tiles[self.tiles_used] = .{ .rows = @splat(none), .used = 0 };
-                self.tiles_used += 1;
-                break :fresh @intCast(self.tiles_used - 1);
-            };
-            assert(self.tiles[tile].used == 0);
-            @memmove(self.keys[at + 1 .. self.tile_count + 1], self.keys[at..self.tile_count]);
-            @memmove(self.order[at + 1 .. self.tile_count + 1], self.order[at..self.tile_count]);
-            self.keys[at] = key;
-            self.order[at] = tile;
-            self.tile_count += 1;
+        noinline fn search(self: *const Self, key: u64) ?*Tile {
+            const tile = &self.tiles[(self.index.get(key) orelse return null).*];
+            @constCast(self).last_tile = tile;
             return tile;
         }
 
-        fn removeTile(self: *Self, key: u64, tile: u32) void {
-            const at = self.lowerBound(key);
-            assert(self.keys[at] == key and self.order[at] == tile);
-            @memmove(self.keys[at .. self.tile_count - 1], self.keys[at + 1 .. self.tile_count]);
-            @memmove(self.order[at .. self.tile_count - 1], self.order[at + 1 .. self.tile_count]);
-            self.tile_count -= 1;
-            assert(self.vacant_count < self.tiles_used);
-            self.vacant[self.vacant_count] = tile;
-            self.vacant_count += 1;
-            self.last_key = std.math.maxInt(u64);
-            self.last_tile = none;
+        fn addTile(self: *Self, key: u64) *Tile {
+            const number = self.tile_numbers.give();
+            // The pool has room for every tile there may be.
+            (self.index.getOrAdd(key) catch unreachable).value.* = number;
+            self.tiles[number] = .{ .key = key };
+            return &self.tiles[number];
         }
 
-        /// The rows reached, by column, for whoever walks them all.
+        /// The rows reached, by row, for whoever walks them all.
         pub const Iterator = struct {
             area: *const Self,
             level: Level,
             row: usize = 0,
 
             pub fn next(self: *Iterator) ?Change {
-                while (self.row < self.area.rows_used) {
+                while (self.row < self.area.row_numbers.used) {
                     defer self.row += 1;
                     const row = &self.area.rows[self.row];
                     if (row.sources[@backingInt(self.level)] != 0) return .{ .column = row.column, .row = @intCast(self.row) };
@@ -455,64 +522,116 @@ pub fn Area(comptime Level: type) type {
     };
 }
 
-test "what is reached is what some source or forced column covers, and changes tell of all of it" {
+pub fn any(bits: *const Bits) bool {
+    var all: u32 = 0;
+    for (bits) |line| all |= line;
+    return all != 0;
+}
+
+/// The first level at which a source reaches a column, `levels` if it does not.
+fn firstLevel(source: ?Source, column: Column, levels: usize) usize {
+    const from = source orelse return levels;
+    if (from.world != column.world) return levels;
+    const distance = @max(@abs(column.x - from.x), @abs(column.z - from.z));
+    const level: usize = @min(distance -| @abs(from.radius), levels);
+    return if (distance <= from.last) @min(level, levels - 1) else level;
+}
+
+test "what is reached, begins and stops is what the sources cover, column by column in order" {
     const Rings = enum(u2) { near, middle, far };
-    const A = Area(Rings);
-    for (0..4) |seed| {
+    const A = Area(Rings, 0, 1);
+    const testing = std.testing;
+    for (0..8) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
-        var area = try A.init(std.testing.allocator, .{ .sources = 6, .maximum_radius = 8, .forced = 3 });
-        defer area.deinit(std.testing.allocator);
-        // What the changes say is reached, a level, by row.
-        var told: [3]std.AutoHashMapUnmanaged(Column, u32) = @splat(.empty);
-        defer for (&told) |*map| map.deinit(std.testing.allocator);
+        // Around where tiles meet, and at the edge of the world.
+        const middle: i32 = if (seed % 4 == 3) coordinate_limit - 20 else 0;
+        const last: i32 = if (seed % 2 == 0) 0 else 7;
+        var area = try A.init(testing.allocator, .{ .sources = 6, .maximum_radius = 8, .maximum_last = last, .forced_last = @divFloor(last, 2), .forced = 3 });
+        defer area.deinit(testing.allocator);
+        var rows: std.AutoHashMapUnmanaged(Column, u32) = .empty;
+        defer rows.deinit(testing.allocator);
+        // Those forced count as sources too, in places of their own.
+        var before: [9]?Source = @splat(null);
         for (0..100) |_| {
+            var after = before;
             for (0..1 + random.uintLessThan(usize, 4)) |_| {
                 const slot = random.uintLessThan(usize, 6);
-                const from = area.next_sources[slot];
-                area.move(slot, switch (random.uintLessThan(u8, 8)) {
+                after[slot] = switch (random.uintLessThan(u8, 8)) {
                     0 => null,
-                    1, 2 => .{ .world = random.uintLessThan(u32, 2), .x = random.intRangeAtMost(i32, -14, 14), .z = random.intRangeAtMost(i32, -14, 14), .radius = random.intRangeAtMost(i32, 0, 4) },
-                    else => if (from) |at| .{ .world = at.world, .x = at.x + random.intRangeAtMost(i32, -1, 1), .z = at.z + random.intRangeAtMost(i32, -1, 1), .radius = at.radius } else null,
-                });
+                    1, 2 => .{ .world = random.uintLessThan(u32, 2), .x = middle + random.intRangeAtMost(i32, -14, 14), .z = middle + random.intRangeAtMost(i32, -14, 14), .radius = random.intRangeAtMost(i32, 0, 8), .last = last },
+                    else => if (after[slot]) |at| .{ .world = at.world, .x = at.x + random.intRangeAtMost(i32, -1, 1), .z = at.z + random.intRangeAtMost(i32, -1, 1), .radius = at.radius, .last = last } else null,
+                };
+                area.move(slot, after[slot]);
             }
-            const column: Column = .{ .world = random.uintLessThan(u32, 2), .x = random.intRangeAtMost(i32, -3, 3), .z = random.intRangeAtMost(i32, -3, 3) };
-            if (random.uintLessThan(u8, 3) == 0) area.force(column) catch |err| try std.testing.expect(err == error.AlreadyForced or err == error.ForcedCapacity);
-            if (random.boolean() and area.forced_count > 0) area.unforce(area.forced[random.uintLessThan(usize, area.forced_count)].column) catch |err| try std.testing.expectEqual(error.NotForced, err);
-            area.update();
-            for (&told, 0..) |*map, level| {
-                for (area.stopped(@as(Rings, @fromBackingInt(@intCast(level))))) |change| {
-                    try std.testing.expectEqual(change.row, map.get(change.column).?);
-                    try std.testing.expect(map.remove(change.column));
+            const slot = 6 + random.uintLessThan(usize, 3);
+            if (after[slot]) |held| {
+                if (random.boolean()) {
+                    try area.unforce(.{ .world = held.world, .x = held.x, .z = held.z });
+                    after[slot] = null;
                 }
-                for (area.started(@as(Rings, @fromBackingInt(@intCast(level))))) |change| {
-                    try std.testing.expect(!map.contains(change.column));
-                    try map.put(std.testing.allocator, change.column, change.row);
-                }
+            } else {
+                const column: Column = .{ .world = random.uintLessThan(u32, 2), .x = middle + random.intRangeAtMost(i32, -3, 3), .z = middle + random.intRangeAtMost(i32, -3, 3) };
+                if (area.force(column)) |_| {
+                    after[slot] = area.alone(column);
+                } else |err| try testing.expectEqual(error.AlreadyForced, err);
             }
-            var reached: [3]usize = @splat(0);
-            for (0..2) |world| for (0..60) |j| for (0..60) |i| {
-                const at: Column = .{ .world = @intCast(world), .x = @as(i32, @intCast(i)) - 30, .z = @as(i32, @intCast(j)) - 30 };
+            area.follow();
+
+            var lists = [2][3][]const A.Change{ undefined, undefined };
+            for (std.enums.values(Rings), 0..) |level, at| {
+                lists[0][at] = area.stopped(level);
+                lists[1][at] = area.started(level);
+            }
+            // A row is its column's from where it began to where it stopped.
+            for (lists[0]) |list| for (list) |change| try testing.expectEqual(rows.get(change.column).?, change.row);
+            for (lists[0][2]) |change| _ = rows.remove(change.column);
+            for (lists[1][2]) |change| try rows.putNoClobber(testing.allocator, change.column, change.row);
+            try testing.expectEqual(rows.count(), area.count());
+            for (0..2) |world| for (0..70) |x| for (0..70) |z| {
+                const at: Column = .{ .world = @intCast(world), .x = middle + @as(i32, @intCast(x)) - 35, .z = middle + @as(i32, @intCast(z)) - 35 };
+                if (@max(at.x, at.z) >= coordinate_limit) continue;
                 const row = area.find(at);
+                try testing.expectEqual(rows.get(at) orelse none, row);
                 for (0..3) |level| {
-                    var covered: u16 = 0;
-                    for (area.sources) |source| if (source) |from| {
-                        covered += @intFromBool(A.firstLevel(from, at) <= level);
+                    var covered = [2]u16{ 0, 0 };
+                    var kept = false;
+                    for (before, after) |from, to| {
+                        const reaches = [2]bool{ firstLevel(from, at, 3) <= level, firstLevel(to, at, 3) <= level };
+                        for (&covered, reaches) |*total, each| total.* += @intFromBool(each);
+                        // One forced again elsewhere, or a source that moved on, holds what it covers still.
+                        kept = kept or (reaches[0] and reaches[1]);
+                    }
+                    // What nothing held throughout stops if it was reached, and starts if it is.
+                    for (&lists, covered) |*list, total| if (!kept and total > 0) {
+                        try testing.expectEqual(at, list[level][0].column);
+                        list[level] = list[level][1..];
                     };
-                    for (area.forced[0..area.forced_count]) |held| covered += @intFromBool(A.firstLevel(area.alone(held.column), at) <= level);
-                    try std.testing.expectEqual(covered != 0, told[level].contains(at));
-                    try std.testing.expectEqual(covered != 0, area.reached(at, @as(Rings, @fromBackingInt(@intCast(level)))));
-                    reached[level] += @intFromBool(covered != 0);
-                    if (row != none) {
-                        try std.testing.expectEqual(covered, area.rows[row].sources[level]);
-                        try std.testing.expectEqual(at, area.rows[row].column);
-                    } else try std.testing.expectEqual(0, covered);
-                    if (covered != 0) try std.testing.expectEqual(row, told[level].get(at).?);
+                    try testing.expectEqual(covered[1] != 0, area.has(level, at));
+                    if (row != none) try testing.expectEqual(covered[1], area.rows[row].sources[level]);
                 }
             };
-            try std.testing.expectEqual(reached[2], area.count());
-            try std.testing.expectEqual(area.tiles_used, area.tile_count + area.vacant_count);
-            try std.testing.expectEqual(area.rows_used, area.count() + area.free_count);
+            for (lists) |list| for (list) |changes| try testing.expectEqual(0, changes.len);
+
+            // Columns with all around them, against each looked at.
+            for (area.touched[0..area.touched_count]) |tile| for (&tile.marks[0], tile.sets[2].now) |*line, reached| {
+                line.* = reached & (random.int(u32) | random.int(u32) | random.int(u32) | random.int(u32));
+            };
+            for (area.touched[0..area.touched_count]) |tile| inline for (.{ 1, 2 }) |reach| {
+                const bits = area.around(0, tile, reach);
+                for (0..tile_side) |line| for (0..tile_side) |z| {
+                    const at = A.columnAt(tile, line, z);
+                    var all = true;
+                    for (0..2 * reach + 1) |dx| for (0..2 * reach + 1) |dz| {
+                        const near: Column = .{ .world = at.world, .x = at.x + @as(i32, @intCast(dx)) - reach, .z = at.z + @as(i32, @intCast(dz)) - reach };
+                        all = all and if (area.tileOf(near)) |other| A.hasBit(&other.marks[0], near) else false;
+                    };
+                    try testing.expectEqual(all, A.hasBit(&bits, at));
+                };
+            };
+            area.settle();
+            try testing.expectEqual(area.tile_numbers.used, area.index.len + area.tile_numbers.free_count);
+            before = after;
         }
     }
 }

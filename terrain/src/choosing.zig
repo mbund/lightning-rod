@@ -15,7 +15,7 @@ const Changed = @import("repair.zig").Changed;
 const assert = std.debug.assert;
 const Position = chunk_horizon.Position;
 const Reserved = lightning_rod.system.Reserved;
-const View = area.Area(enum { held });
+const View = area.Area(enum { held }, 0, 0);
 const Column = area.Column;
 const none = area.none;
 

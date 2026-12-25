@@ -36,8 +36,8 @@ pub const Domains = struct {
         forced: usize = 256,
     };
     pub const Dependencies = struct { players: *Players };
-    pub const Simulation = area.Area(Simulated);
-    pub const View = area.Area(Viewed);
+    pub const Simulation = area.Area(Simulated, waits_for.len, there + 1);
+    pub const View = area.Area(Viewed, 0, 0);
     pub const Change = Simulation.Change;
     /// What runs in a column, and the columns around it, each way, that must be there.
     pub const Run = enum(u1) { entities, blocks };
@@ -45,13 +45,10 @@ pub const Domains = struct {
     /// Columns past where entities tick that ticks may read.
     const reads_beyond: i32 = @typeInfo(Simulated).@"enum".field_names.len - 1;
 
-    const Running = struct {
-        rows: std.DynamicBitSetUnmanaged,
-        started: []Change,
-        started_count: usize = 0,
-        stopped: []Change,
-        stopped_count: usize = 0,
-    };
+    /// Past the levels, the sets of columns where each run runs.
+    const running_sets = @typeInfo(Simulated).@"enum".field_names.len;
+    /// Marked in a column: each thing it waits for that came, then that it is there.
+    const there = @bitSizeOf(Needs);
 
     deps: Dependencies,
     simulation: Simulation,
@@ -59,21 +56,8 @@ pub const Domains = struct {
     before_moving: ?BeforeMoving = null,
     /// Players in a world, and those that were until the domains heard they left.
     followed: IndexSet,
-    running: [2]Running,
-    /// Whether columns wait for their blocks, by row whether they are there, and how many of those
-    /// around a column are, at each distance waited for.
-    waiting: bool = false,
-    /// What columns wait for, a bit each: blocks, then light. A column is there once all came.
+    /// What columns wait for, a bit each: blocks, light, then rows. A column is there once all came.
     needs: Needs = 0,
-    arrived: []Needs,
-    there: std.DynamicBitSetUnmanaged,
-    around: [][2]u8,
-    /// Rows whose blocks came since the last tick, and those to look at again this one.
-    came: []Change,
-    came_count: usize = 0,
-    look: IndexSet,
-    /// Rows given to columns by the update under way: what was counted for the last column is not theirs.
-    fresh: IndexSet,
     /// Rises whenever a column began or stopped being simulated.
     revision: u64 = 0,
 
@@ -88,24 +72,7 @@ pub const Domains = struct {
             .simulation = try .init(allocator, .{ .sources = sources, .maximum_radius = players.simulation_distance, .forced = config.forced }),
             .view = try .init(allocator, .{ .sources = sources, .maximum_radius = players.render_distance, .maximum_last = players.simulation_distance + reads_beyond, .forced_last = reads_beyond, .forced = config.forced }),
             .followed = try .init(allocator, sources),
-            .running = undefined,
-            .there = undefined,
-            .arrived = undefined,
-            .around = undefined,
-            .came = undefined,
-            .look = undefined,
-            .fresh = undefined,
         };
-        const rows = self.simulation.capacity();
-        for (&self.running) |*running| running.* = .{ .rows = try .initEmpty(allocator, rows), .started = try allocator.alloc(Change, rows), .stopped = try allocator.alloc(Change, rows) };
-        self.there = try .initEmpty(allocator, rows);
-        self.arrived = try allocator.alloc(Needs, rows);
-        @memset(self.arrived, 0);
-        self.around = try allocator.alloc([2]u8, rows);
-        @memset(self.around, @splat(0));
-        self.came = try allocator.alloc(Change, rows);
-        self.look = try .init(allocator, rows);
-        self.fresh = try .init(allocator, rows);
         return self;
     }
 
@@ -126,7 +93,6 @@ pub const Domains = struct {
     /// From now on columns wait for their blocks, which whoever brings them in tells of. Startup only.
     pub fn waitForBlocks(self: *Domains) void {
         assert(self.simulation.count() == 0 and self.needs & blocks_bit == 0);
-        self.waiting = true;
         self.needs |= blocks_bit;
     }
 
@@ -134,7 +100,6 @@ pub const Domains = struct {
     /// which whoever lights them tells of. Startup only.
     pub fn waitForLight(self: *Domains) void {
         assert(self.simulation.count() == 0 and self.needs & light_bit == 0);
-        self.waiting = true;
         self.needs |= light_bit;
     }
 
@@ -142,7 +107,6 @@ pub const Domains = struct {
     /// Startup only.
     pub fn waitForRows(self: *Domains) void {
         assert(self.simulation.count() == 0 and self.needs & rows_bit == 0);
-        self.waiting = true;
         self.needs |= rows_bit;
     }
 
@@ -167,34 +131,28 @@ pub const Domains = struct {
     }
 
     fn arrive(self: *Domains, row: u32, bit: Needs) void {
-        assert(self.waiting);
-        if (self.needs & bit == 0 or self.arrived[row] & bit != 0) return;
-        self.arrived[row] |= bit;
-        if (self.arrived[row] != self.needs) return;
-        self.came[self.came_count] = .{ .column = self.simulation.columnOf(row), .row = row };
-        self.came_count += 1;
+        assert(self.needs != 0);
+        if (self.needs & bit == 0) return;
+        self.simulation.mark(@ctz(bit), self.simulation.columnOf(row));
     }
 
     /// The columns in which something began running this tick, in order.
     pub fn started(self: *const Domains, run: Run) []const Change {
-        const running = &self.running[@backingInt(run)];
-        return running.started[0..running.started_count];
+        return self.simulation.changes(running_sets + @backingInt(run), .starting);
     }
 
     /// Those in which it stopped, which are to be taken first.
     pub fn stopped(self: *const Domains, run: Run) []const Change {
-        const running = &self.running[@backingInt(run)];
-        return running.stopped[0..running.stopped_count];
+        return self.simulation.changes(running_sets + @backingInt(run), .stopping);
     }
 
     /// The columns in which something runs.
     pub fn runs(self: *const Domains, run: Run, row: u32) bool {
-        return self.running[@backingInt(run)].rows.isSet(row);
+        return self.simulation.reachedRow(row, .readable) and self.runsIn(run, self.simulation.columnOf(row));
     }
 
     fn runsIn(self: *const Domains, run: Run, column: Column) bool {
-        const row = self.simulation.find(column);
-        return row != none and self.runs(run, row);
+        return self.simulation.has(running_sets + @backingInt(run), column);
     }
 
     /// Whether entities tick in a column this tick, and blocks tick randomly.
@@ -210,8 +168,7 @@ pub const Domains = struct {
 
     /// Columns that ticking systems may read.
     pub fn readable(self: *const Domains, column: Column) bool {
-        const row = self.simulation.find(column);
-        return row != none and (!self.waiting or self.there.isSet(row));
+        return self.simulation.marked(there, column);
     }
 
     /// Whether a column's entities are in memory.
@@ -255,111 +212,68 @@ pub const Domains = struct {
 
     pub fn update(self: *Domains) void {
         if (self.before_moving) |before| before.run(before.context);
-        self.simulation.update();
+        self.simulation.follow();
         self.view.update();
         self.follow();
+        self.simulation.settle();
     }
 
-    /// Takes what the areas reach, and the blocks that came, to what runs.
+    /// Takes what the simulation reaches, and what came for columns, to what runs, a tile at a time.
     fn follow(self: *Domains) void {
-        const before = self.revision;
-        for (&self.running, [_]Simulated{ .entities, .blocks }) |*running, level| {
-            running.started_count = 0;
-            running.stopped_count = 0;
-            for (self.simulation.stopped(level)) |change| if (running.rows.isSet(change.row)) {
-                running.rows.unset(change.row);
-                running.stopped[running.stopped_count] = change;
-                running.stopped_count += 1;
-            };
+        const simulation = &self.simulation;
+        var changed = simulation.started(.readable).len + simulation.stopped(.readable).len > 0;
+        for (0..simulation.touched_count) |index| {
+            const tile = simulation.touched[index];
+            const reached = &tile.sets[@backingInt(Simulated.readable)];
+            var turned: u32 = 0;
+            for (&tile.marks[there], reached.now, reached.stopping, 0..) |*held, now, left, line| {
+                var came = now;
+                // A column that went waits for everything again, also if it came back at once.
+                for (tile.marks[0..there], 0..) |*arrived, need| {
+                    arrived[line] &= ~left;
+                    if (self.needs >> @intCast(need) & 1 != 0) came &= arrived[line];
+                }
+                turned |= held.* ^ came;
+                held.* = came;
+            }
+            if (turned == 0) continue;
+            changed = true;
+            for ([_]i32{ -1, 0, 1 }) |x| for ([_]i32{ -1, 0, 1 }) |z| if (simulation.beside(tile, x, z)) |other| simulation.touch(other);
         }
-        for (self.simulation.started(.readable)) |change| self.fresh.insert(change.row);
-        for (self.simulation.stopped(.readable)) |change| {
-            if (self.there.isSet(change.row)) self.count(change.column, -1);
-            self.there.unset(change.row);
-            self.arrived[change.row] = 0;
-            self.revision += 1;
-        }
-        for (self.simulation.started(.readable)) |change| {
-            self.around[change.row] = @splat(0);
-            self.arrived[change.row] = 0;
-            if (self.waiting) self.eachAround(change.column, change.row, 0);
-            self.look.insert(change.row);
-            self.revision += 1;
-        }
-        for ([_]Simulated{ .entities, .blocks }) |level| for (self.simulation.started(level)) |change| self.look.insert(change.row);
-        // Counted for each column around, those new among them. Its own column may have gone since it
-        // came, and even come back, to wait for its blocks again.
-        for (self.came[0..self.came_count]) |*came| {
-            if (self.fresh.contains(came.row) or self.simulation.find(came.column) != came.row) came.row = none;
-        }
-        while (self.fresh.count > 0) self.fresh.remove(self.fresh.indices[self.fresh.count - 1]);
-        for (self.came[0..self.came_count]) |came| {
-            if (came.row == none) continue;
-            assert(!self.there.isSet(came.row));
-            self.there.set(came.row);
-            self.count(came.column, 1);
-            self.revision += 1;
-        }
-        self.came_count = 0;
-        while (self.look.count > 0) {
-            const row: u32 = @intCast(self.look.indices[self.look.count - 1]);
-            self.look.remove(row);
-            const column = self.simulation.columnOf(row);
-            for (&self.running, [_]Simulated{ .entities, .blocks }, 0..) |*running, level, which| {
-                const full = (2 * waits_for[which] + 1) * (2 * waits_for[which] + 1);
-                const should = self.simulation.reachedRow(row, level) and (!self.waiting or self.around[row][which] == full);
-                if (should == running.rows.isSet(row)) continue;
-                running.rows.setValue(row, should);
-                if (should) {
-                    running.started[running.started_count] = .{ .column = column, .row = row };
-                    running.started_count += 1;
-                } else {
-                    running.stopped[running.stopped_count] = .{ .column = column, .row = row };
-                    running.stopped_count += 1;
+        inline for ([_]Simulated{ .entities, .blocks }, waits_for, running_sets..) |level, reach, set| {
+            for (simulation.touched[0..simulation.touched_count]) |tile| {
+                const reached = &tile.sets[@backingInt(level)];
+                const running = &tile.sets[set];
+                for (0..reached.now.len, simulation.around(there, tile, reach)) |line, all| {
+                    const should = reached.now[line] & all;
+                    const kept = running.now[line] & ~reached.stopping[line];
+                    running.starting[line] = should & ~kept;
+                    running.stopping[line] = running.now[line] & ~(kept & should);
+                    running.now[line] = should;
                 }
             }
-        }
-        for (&self.running) |*running| {
-            std.sort.pdq(Change, running.started[0..running.started_count], {}, changeBefore);
-            std.sort.pdq(Change, running.stopped[0..running.stopped_count], {}, changeBefore);
-            if (running.started_count + running.stopped_count > 0) self.revision += 1;
-        }
-        if (self.revision != before) self.revision = before + 1;
-    }
-
-    /// A column came or went, as each of those around it counts.
-    fn count(self: *Domains, column: Column, by: i8) void {
-        self.eachAround(column, none, by);
-    }
-
-    /// Counts a column for each of those around it, or, for a row of its own, those around it that
-    /// are there.
-    fn eachAround(self: *Domains, column: Column, own: u32, by: i8) void {
-        var z: i32 = -waits_for[0];
-        while (z <= waits_for[0]) : (z += 1) {
-            var x: i32 = -waits_for[0];
-            while (x <= waits_for[0]) : (x += 1) {
-                const row = self.simulation.find(.{ .world = column.world, .x = column.x +| x, .z = column.z +| z });
-                if (row == none or (own == none and self.fresh.contains(row))) continue;
-                for (waits_for, 0..) |reach, which| {
-                    if (@abs(x) > reach or @abs(z) > reach) continue;
-                    if (own != none) {
-                        self.around[own][which] += @intFromBool(self.there.isSet(row));
-                    } else self.around[row][which] = @intCast(@as(i16, self.around[row][which]) + by);
-                }
-                if (own == none) self.look.insert(row);
+            simulation.tell(set, .starting);
+            simulation.tell(set, .stopping);
+            // One no longer reached may be again with another row: the one it had is as the area told.
+            var left = simulation.stopped(level);
+            for (simulation.changes(set, .stopping)) |*change| {
+                while (left.len > 0 and columnBefore(left[0].column, change.column)) left = left[1..];
+                if (left.len > 0 and std.meta.eql(left[0].column, change.column)) change.* = left[0];
             }
+            changed = changed or simulation.changes(set, .starting).len + simulation.changes(set, .stopping).len > 0;
         }
-    }
-
-    fn changeBefore(_: void, a: Change, b: Change) bool {
-        if (a.column.world != b.column.world) return a.column.world < b.column.world;
-        if (a.column.x != b.column.x) return a.column.x < b.column.x;
-        return a.column.z < b.column.z;
+        self.revision += @intFromBool(changed);
     }
 };
+
 fn playerColumn(player: Players.Player) [2]i32 {
     return .{ @intFromFloat(@floor(player.position.x / 16)), @intFromFloat(@floor(player.position.z / 16)) };
+}
+
+fn columnBefore(a: Column, b: Column) bool {
+    if (a.world != b.world) return a.world < b.world;
+    if (a.x != b.x) return a.x < b.x;
+    return a.z < b.z;
 }
 
 test "columns run while reached and the columns around them are there, however they come and go" {
@@ -410,11 +324,16 @@ test "columns run while reached and the columns around them are there, however t
             var changed = false;
             for (std.enums.values(Domains.Run)) |run| {
                 const told = &running[@backingInt(run)];
+                // In order, and told of wherever the area stopped, also one that runs again at once.
+                for ([_][]const Domains.Change{ domains.stopped(run), domains.started(run) }) |changes| {
+                    if (changes.len > 0) for (changes[0 .. changes.len - 1], changes[1..]) |a, b| try testing.expect(columnBefore(a.column, b.column));
+                }
                 for (domains.stopped(run)) |change| {
                     try testing.expectEqual(change.row, told.get(change.column).?);
                     _ = told.remove(change.column);
                     changed = true;
                 }
+                for (domains.simulation.stopped(@fromBackingInt(@backingInt(run)))) |change| try testing.expect(!told.contains(change.column));
                 for (domains.started(run)) |change| {
                     try testing.expect(!told.contains(change.column));
                     try told.put(allocator, change.column, change.row);
