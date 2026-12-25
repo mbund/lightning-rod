@@ -1,5 +1,5 @@
 //! Entities follow the domains. Those of every column loaded are in memory: a column coming in has
-//! them read from the store, and one leaving has them written there. Those of the columns in view
+//! them read as its rows come from the store, and one leaving has them written there. Those of the columns in view
 //! are in the tick order, and take their turns where columns are simulated. Columns change only as
 //! the domains move, before any entity ticks.
 
@@ -7,17 +7,18 @@ const std = @import("std");
 const entities = @import("entities");
 const domains_module = @import("domains.zig");
 
+const Columns = @import("columns.zig").Columns;
 const Domains = domains_module.Domains;
 
 pub const EntityColumns = struct {
     pub const id = "lightning_rod:entity_columns";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { domains: *Domains, entities: *entities.Entities };
+    pub const Dependencies = struct { domains: *Domains, columns: *Columns, entities: *entities.Entities };
 
     deps: Dependencies,
     /// Columns made in the space as of the last look for entities outside the loaded domain.
     columns_seen: u64 = 0,
-    /// A run of changed columns, as columnsChanged hands them on.
+    /// A run of columns left, as they are handed on.
     run: [256]entities.Column = undefined,
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*EntityColumns {
@@ -40,26 +41,29 @@ pub const EntityColumns = struct {
             try places.simulateColumns(&.{change.column}, false);
         }
         for (view.stopped(.ordered)) |change| try places.orderColumns(&.{change.column}, false);
-        try self.columnsChanged(view.stopped(.loaded), false);
+        try self.leave(view.stopped(.loaded));
         // Whatever kinds a column holds, its entities join together, once all are there.
         places.arriving = true;
-        try self.columnsChanged(view.started(.loaded), true);
+        const came = self.deps.columns.came();
+        try self.deps.entities.columnsChanged(came, &.{});
         places.arriving = false;
+        for (came) |column| {
+            if (view.reached(column, .ordered)) try places.orderColumns(&.{column}, true);
+        }
         for (view.started(.ordered)) |change| try places.orderColumns(&.{change.column}, true);
         for (self.deps.domains.started(.entities)) |change| try places.simulateColumns(&.{change.column}, true);
         try self.sweep();
     }
 
-    /// The columns of `changes`, a run at a time, to every kind at once: each kind reads a run's
-    /// columns from the store together.
-    fn columnsChanged(self: *EntityColumns, changes: []const Domains.View.Change, entered: bool) !void {
+    /// The entities of columns that left go to the store, a run of columns at a time.
+    fn leave(self: *EntityColumns, changes: []const Domains.View.Change) !void {
         const columns = &self.run;
         var start: usize = 0;
         while (start < changes.len) {
             const some = changes[start..@min(changes.len, start + columns.len)];
             start += some.len;
             for (some, columns[0..some.len]) |change, *column| column.* = change.column;
-            if (entered) try self.deps.entities.columnsChanged(columns[0..some.len], &.{}) else try self.deps.entities.columnsChanged(&.{}, columns[0..some.len]);
+            try self.deps.entities.columnsChanged(&.{}, columns[0..some.len]);
         }
     }
 

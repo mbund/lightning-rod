@@ -562,13 +562,14 @@ test "a tick replayed asks for rows where the recorded one did, and has those of
     const live = &worlds[0];
     var inputs: Inputs = .{ .keep = true };
     inputs.reserveSession(live.service.recordBytes());
+    inputs.reserve(1);
     try inputs.allocate(live.arena.allocator(), deterministic.io());
 
     const handle = try live.join(0, 7);
     var kept: [2][]const u8 = undefined;
     for (&kept, 1..) |*record, tick| {
-        live.workspaces.players.take();
         inputs.begin(tick, 0);
+        try inputs.takeRows(.player_rows, &live.workspaces.players);
         live.service.beginRecorded(&inputs);
         try testing.expectEqual(tick - 1, live.service.input_events.len);
         if (tick == 2) try live.expectRow(7, "seven");
@@ -581,7 +582,7 @@ test "a tick replayed asks for rows where the recorded one did, and has those of
     // The first tick's record says whom it asked for, and the second's who joins.
     for (kept, 1..) |record, tick| {
         try inputs.load(record);
-        worlds[1].workspaces.players.take();
+        try inputs.takeRows(.player_rows, &worlds[1].workspaces.players);
         worlds[1].service.beginRecorded(&inputs);
         try testing.expectEqual(tick - 1, worlds[1].service.input_events.len);
         if (tick == 2) {

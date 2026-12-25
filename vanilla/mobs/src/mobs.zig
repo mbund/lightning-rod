@@ -225,7 +225,10 @@ pub const Mobs = struct {
     effects: world_effects.Effects,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
+    /// While a column's mobs come: their effects, as far as they were read.
+    effects_ahead: ?records.Arrivals.Rows = null,
     /// Whether every kept mob was brought in at once, where nothing follows the loaded domain.
     air_state: u16,
     /// The working memory of path searches, one at a time on the simulation thread.
@@ -369,7 +372,7 @@ pub const Mobs = struct {
         // Mobs take their turns in the one tick order, as many as fill a pass's run, each species'
         // kind added as it registers.
         try deps.entities.addTicker(.init(Mobs, self, .{}, entities.Entities.run_max));
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try deps.record_workspaces.columns.bring(self.table, .column, &.{ record_prefix, effects_prefix });
         try deps.entities.addColumnHolder(.init(Mobs, self, loadColumns, unloadColumns));
         if (deps.effect_commands) |effect_commands| try effect_commands.useOthers(mob_effects.commandTargets(self));
         try deps.collisions.registerRule(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
@@ -2230,7 +2233,7 @@ pub const Mobs = struct {
         const saved = try decode(entity, record);
         var state = saved.state;
         state.entity.species = self.speciesOfType(saved.entity_type) orelse return error.UnknownSpecies;
-        if (state.rare.effects != null) state.rare.effects = try self.loadEffects(state.entity.uuid);
+        if (state.rare.effects != null) state.rare.effects = try self.loadEffects(state.entity.id);
         // What it holds, by kind, from the stacks the inventories keep for it.
         for (&state.gear.kinds, 0..) |*kind, at| {
             if (kind.* == 0) continue;
@@ -2257,7 +2260,7 @@ pub const Mobs = struct {
     /// moment ago and is still going stays; a record left behind by a mob since gone elsewhere is
     /// passed over.
     fn loadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, Mobs, self, loadColumn);
+        try Kept.load(self.rows_here, columns, Mobs, self, loadColumn);
     }
 
     fn unloadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
@@ -2265,7 +2268,9 @@ pub const Mobs = struct {
     }
 
     fn loadColumn(self: *Mobs, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        self.effects_ahead = self.rows_here.rows(records.Arrivals.column(column.world, column.x, column.z), 1);
         while (try reader.next()) |found| try self.loadRow(column, found.id, found.record);
+        self.effects_ahead = null;
     }
 
     fn loadRow(self: *Mobs, column: entities.Column, entity: u64, record: *const Kept.Record) !void {
@@ -2319,46 +2324,49 @@ pub const Mobs = struct {
 
     /// A mob's rows put under the column it stands in, the ones it left behind removed.
     fn save(self: *Mobs, writer: *Kept.Writer, index: u32, state: *const MobState) !void {
-        try self.saveEffects(index, state);
         const here = entities.space.columnOf(state.motion.world, state.motion.position);
+        try self.saveEffects(index, state, here);
         try writer.save(state.entity.id, self.deps.entities.stored(index), here, &encode(state, self.traits(state.entity.species).entity_type));
     }
 
-    /// A mob's effects are kept apart from its record, by its uuid, as long as it has any: they
-    /// count down every tick, so they are written at every save.
+    /// A mob's effects are kept apart from its record, under its column as it is, as long as it has
+    /// any: they count down every tick, so they are written at every save.
     const effects_prefix = 4;
 
-    fn effectsKey(uuid: u128) [17]u8 {
-        var key: [17]u8 = undefined;
-        key[0] = effects_prefix;
-        std.mem.writeInt(u128, key[1..17], uuid, .big);
-        return key;
+    fn effectsKey(column: entities.Column, entity: u64) entities.durable.Key {
+        return entities.durable.key(effects_prefix, column, entity, .rest);
     }
 
-    fn saveEffects(self: *Mobs, index: u32, state: *const MobState) !void {
+    /// Before its record is saved, whose column they were last kept under.
+    fn saveEffects(self: *Mobs, index: u32, state: *const MobState, here: entities.Column) !void {
         const stored = self.trackingOf(index);
         const part = state.rare.effects orelse {
             if (stored.effects_kept) try self.forgetEffects(index);
             return;
         };
-        const key = effectsKey(state.entity.uuid);
+        if (stored.effects_kept and !std.meta.eql(self.deps.entities.stored(index).column.?, here)) try self.forgetEffects(index);
+        const key = effectsKey(here, state.entity.id);
         try self.table.putBatch(&.{.{ .key = &key, .value = mob_effects.encodeRow(self, part, self.effect_row) }});
         stored.effects_kept = true;
     }
 
     fn forgetEffects(self: *Mobs, index: u32) !void {
         const stored = self.trackingOf(index);
-        const key = effectsKey(self.rows.ref(index).field("entity").uuid);
+        const key = effectsKey(self.deps.entities.stored(index).column.?, self.rows.ref(index).field("entity").id);
         try self.table.putBatch(&.{.{ .key = &key, .value = null }});
         stored.effects_kept = false;
     }
 
-    /// The effects a mob's record says it has, read back into the store.
-    fn loadEffects(self: *Mobs, uuid: u128) !mob_state.Effects {
-        const key = effectsKey(uuid);
-        var length: [1]?usize = undefined;
-        try self.table.getBatch(&.{.{ .key = &key, .destination = self.effect_row }}, &length);
-        return mob_effects.decodeRow(self, self.effect_row[0..(length[0] orelse return error.CorruptMob)]);
+    /// The effects a mob's record says it has, among those that came with its column: in the order
+    /// of the mobs, some of which are in memory and passed over.
+    fn loadEffects(self: *Mobs, entity: u64) !mob_state.Effects {
+        const rows = &self.effects_ahead.?;
+        while (rows.next()) |row| {
+            const of = entities.durable.idOf(row.key);
+            if (of == entity) return mob_effects.decodeRow(self, row.value);
+            if (of > entity) break;
+        }
+        return error.CorruptMob;
     }
 
     /// A removed mob's rows go from the store, if it has any.
@@ -2379,6 +2387,7 @@ pub const Mobs = struct {
             var current = try self.copyAt(@intCast(index));
             if (current.entity.removed) {
                 if (current.entity.unloaded) continue;
+                if (self.trackingOf(@intCast(index)).effects_kept) try self.forgetEffects(@intCast(index));
                 try writer.forget(current.entity.id, self.deps.entities.stored(@intCast(index)));
                 continue;
             }

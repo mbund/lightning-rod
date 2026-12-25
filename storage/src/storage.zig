@@ -2160,7 +2160,7 @@ pub const Store = struct {
     /// closed header is synced: nothing written after it may reach the disk before it.
     fn writeHeader(self: *Store, metadata: format.Metadata, header: Header) Error!void {
         var marked = metadata;
-        marked.sequence = @intFromEnum(header);
+        marked.sequence = @backingInt(header);
         marked.boot = self.boot;
         const page = marked.encode();
         try self.writeDisposable(&.{0}, &.{0}, &.{&page});

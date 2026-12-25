@@ -260,7 +260,8 @@ pub const Experience = struct {
     random: std.Random.DefaultPrng,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     deaths: []Death,
     sounds: []Sound,
     /// Orbs gone since their records were last let go.
@@ -336,7 +337,7 @@ pub const Experience = struct {
             .client = .{ .unpredictable = .{ .update_interval = 20 } },
         });
         try deps.entities.addTicker(.init(Experience, self, kinds, entities.Entities.whole_blocks));
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
         try self.orbs.register(self.deps.entities);
         self.orbs.core.owing = .init(Experience, self, owe);
@@ -900,7 +901,7 @@ pub const Experience = struct {
     }
 
     fn loadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, Experience, self, loadColumn);
+        try Kept.load(self.rows_here, columns, Experience, self, loadColumn);
     }
 
     fn unloadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {

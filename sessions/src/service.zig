@@ -148,9 +148,7 @@ pub const Service = struct {
     joining_count: usize = 0,
     /// How many of them, from the first, were asked for.
     joining_asked: usize = 0,
-    /// The asks answered by who joined or left while it waited, and those a replayed tick makes as
-    /// it ends, borrowed from its record.
-    joining_taken: u64 = 0,
+    /// Those a replayed tick asks for as it ends, borrowed from its record.
     replayed_asks: []align(1) const u128 = &.{},
     input_events: []const Event = &.{},
     tick_active: bool = false,
@@ -1183,7 +1181,6 @@ pub const Service = struct {
             const joining = &self.joining[self.joining_order[self.joining_first]];
             if (!self.arrivals.?.arrived(joining.number)) break;
             const waited = joining.*;
-            self.joining_taken = waited.number + 1;
             const handle = waited.event.?.joined.handle;
             joining.* = .{};
             self.joining_first = (self.joining_first + 1) % self.joining_order.len;
@@ -1270,18 +1267,6 @@ pub const Service = struct {
         self.arrivals.?.send() catch {};
     }
 
-    /// A tick replayed has the rows of those who join in it before it runs: only a replay whose
-    /// keeper lags waits for them.
-    fn awaitJoined(self: *Service, inputs: *Inputs, taken: u64) !void {
-        if (taken == 0) return;
-        const arrivals = self.arrivals orelse return error.CorruptInputs;
-        const since = inputs.waitStart();
-        while (!arrivals.arrived(taken - 1)) {
-            try inputs.wait(since);
-            arrivals.take();
-        }
-    }
-
     /// The simulation's boundary: a tick run live takes what was admitted and records it, with the
     /// profile the game reads of each player joining or ready. A tick replayed takes the events its
     /// record holds instead, and nothing the connections sent.
@@ -1292,7 +1277,6 @@ pub const Service = struct {
         inputs.session_len = 0;
         if (!inputs.keep) return;
         var writer: std.Io.Writer = .fixed(inputs.session);
-        writer.writeInt(u64, self.joining_taken, .little) catch unreachable;
         writer.writeInt(u32, @intCast(self.joining_count - self.joining_asked), .little) catch unreachable;
         for (self.joining_asked..self.joining_count) |at| writer.writeInt(u128, self.joining[self.joining_order[(self.joining_first + at) % self.joining_order.len]].event.?.joined.uuid, .little) catch unreachable;
         for (self.input_events) |event| self.recordEvent(&writer, event) catch unreachable;
@@ -1305,7 +1289,7 @@ pub const Service = struct {
         // A slot joins at most once a tick, as it frees only as a tick ends, and is ready at most once:
         // two profiles a slot. Each packet is framed again with its length, a varint of at most five
         // bytes.
-        return 8 + 4 + 16 * self.joining.len + self.batch.len * event_record_bytes + 2 * self.profiles.len * @sizeOf(PlayerProfile) + admitted.bytes + 5 * admitted.operations;
+        return 4 + 16 * self.joining.len + self.batch.len * event_record_bytes + 2 * self.profiles.len * @sizeOf(PlayerProfile) + admitted.bytes + 5 * admitted.operations;
     }
 
     const event_record_bytes = 1 + 8 + 4 + 16 + 16 + 3 + 4;
@@ -1359,7 +1343,6 @@ pub const Service = struct {
         self.tick_active = true;
         self.replayed = true;
         var reader: std.Io.Reader = .fixed(inputs.session[0..inputs.session_len]);
-        const taken = try reader.takeInt(u64, .little);
         self.replayed_asks = @ptrCast(try reader.take(16 * @as(usize, try reader.takeInt(u32, .little))));
         var count: usize = 0;
         while (reader.seek < reader.end) : (count += 1) {
@@ -1392,7 +1375,6 @@ pub const Service = struct {
             };
         }
         self.input_events = self.batch[0..count];
-        try self.awaitJoined(inputs, taken);
     }
 
     fn appendInput(self: *Service, index: usize) void {

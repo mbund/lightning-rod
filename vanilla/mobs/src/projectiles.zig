@@ -294,7 +294,8 @@ pub const Projectiles = struct {
     restart_count: usize = 0,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     /// A projectile as memory keeps it, `Stored` past it.
     record_bytes: usize,
     /// How many projectiles there are.
@@ -420,7 +421,7 @@ pub const Projectiles = struct {
             // A client flies an arrow as the server does, from its spawn's rounded velocity.
             .client = .{ .simulates = .{} },
         });
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         self.records.kinds = self.kinds;
         try self.records.register(self.deps.entities);
@@ -451,7 +452,7 @@ pub const Projectiles = struct {
     /// A column came into memory: its projectiles come back from the store, in id order, as each
     /// joined when shot. One still in memory, its record left behind, is passed over.
     fn loadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, Projectiles, self, loadColumn);
+        try Kept.load(self.rows_here, columns, Projectiles, self, loadColumn);
     }
 
     fn unloadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
@@ -593,7 +594,7 @@ pub const Projectiles = struct {
     pub fn loadAgain(self: *Projectiles) !void {
         const columns = self.restart_columns[0..self.restart_count];
         std.sort.pdq(entities.Column, columns, {}, columnBefore);
-        try self.loadColumns(columns);
+        try Kept.loadAgain(self.table, columns, Projectiles, self, loadColumn);
     }
 
     fn columnBefore(_: void, a: entities.Column, b: entities.Column) bool {

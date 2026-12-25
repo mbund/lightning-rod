@@ -159,7 +159,8 @@ pub const ItemEntities = struct {
     /// The store: each item kept under its column.
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     /// Items read, for measuring what each system looks at.
     reads: u64 = 0,
     /// Room for the columns holding any, for a restart to load again.
@@ -290,7 +291,7 @@ pub const ItemEntities = struct {
         };
         try deps.digests.register(.init(ItemEntities, self, id, ItemEntities.digest));
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16, .half_width = shape.half_width });
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register(self.deps.entities);
         // An item stirred, or starting or stopping its turns, has its rows written again.
@@ -328,7 +329,7 @@ pub const ItemEntities = struct {
         for (stacks[0..requests.len], limits[0..requests.len]) |stack, limit| self.limits[std.hash.Wyhash.hash(0, std.mem.asBytes(&stack.item)) % limit_slots] = .{ .item = stack.item, .maximum = limit };
         errdefer self.deps.storage.fail();
         var edits: [128]inventories.Edit = undefined;
-        const first = self.deps.entities.next_id;
+        const first = try self.deps.entities.reserveIds(requests.len);
         for (requests, 0..) |request, index| {
             const entity = first + index;
             const body: entities.Body = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | entity, .world = request.world, .position = request.position, .velocity = request.velocity };
@@ -339,8 +340,7 @@ pub const ItemEntities = struct {
         for (requests, output, 0..) |request, *entity, index| {
             const body: entities.Body = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | (first + index), .world = request.world, .position = request.position, .velocity = request.velocity };
             if (!entities.valid(body)) return error.InvalidEntity;
-            entity.* = try self.deps.entities.reserveIds(1);
-            assert(entity.* == first + index);
+            entity.* = first + index;
             // Made in a ticking chunk, it ticks from the next tick on.
             _ = try self.items.enter(self.deps.entities, entity.*, shape, .{ .body = body, .item = .{ .metadata = request.metadata } });
             self.markDirty(self.items.slotOf(entity.*).?);
@@ -635,13 +635,13 @@ pub const ItemEntities = struct {
         while (start < held) {
             const taken = @min(run.len, held - start);
             for (run[0..taken], start..) |*column, at| column.* = self.restart_columns.at(at).*;
-            try self.loadColumns(run[0..taken]);
+            try Kept.loadAgain(self.table, run[0..taken], ItemEntities, self, loadColumn);
             start += taken;
         }
     }
 
     fn loadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, ItemEntities, self, loadColumn);
+        try Kept.load(self.rows_here, columns, ItemEntities, self, loadColumn);
     }
 
     fn unloadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {

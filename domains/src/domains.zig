@@ -2,7 +2,8 @@
 //! Simulation: within simulation distance of a player entities and random ticks run, one column
 //! further scheduled ticks and block entities, and one more those may read and write. View: within
 //! the view distance entities are in the tick order, and one column further in memory. Both are
-//! squares around the player's column, and reach forced columns too. A player counts from the
+//! squares around the player's column, and reach forced columns too. What the simulation reads is
+//! in memory whatever the view distance, as vanilla has every chunk loaded that a ticket reaches. A player counts from the
 //! moment they are placed in a world, as vanilla adds the player ticket then. What a client shows is
 //! a circle, as vanilla measures it.
 //!
@@ -41,6 +42,8 @@ pub const Domains = struct {
     /// What runs in a column, and the columns around it, each way, that must be there.
     pub const Run = enum(u1) { entities, blocks };
     const waits_for = [_]i32{ 2, 1 };
+    /// Columns past where entities tick that ticks may read.
+    const reads_beyond: i32 = @typeInfo(Simulated).@"enum".field_names.len - 1;
 
     const Running = struct {
         rows: std.DynamicBitSetUnmanaged,
@@ -61,8 +64,8 @@ pub const Domains = struct {
     /// around a column are, at each distance waited for.
     waiting: bool = false,
     /// What columns wait for, a bit each: blocks, then light. A column is there once all came.
-    needs: u2 = 0,
-    arrived: []u2,
+    needs: Needs = 0,
+    arrived: []Needs,
     there: std.DynamicBitSetUnmanaged,
     around: [][2]u8,
     /// Rows whose blocks came since the last tick, and those to look at again this one.
@@ -83,7 +86,7 @@ pub const Domains = struct {
         self.* = .{
             .deps = deps,
             .simulation = try .init(allocator, .{ .sources = sources, .maximum_radius = players.simulation_distance, .forced = config.forced }),
-            .view = try .init(allocator, .{ .sources = sources, .maximum_radius = players.render_distance, .forced = config.forced }),
+            .view = try .init(allocator, .{ .sources = sources, .maximum_radius = players.render_distance, .maximum_last = players.simulation_distance + reads_beyond, .forced_last = reads_beyond, .forced = config.forced }),
             .followed = try .init(allocator, sources),
             .running = undefined,
             .there = undefined,
@@ -96,7 +99,7 @@ pub const Domains = struct {
         const rows = self.simulation.capacity();
         for (&self.running) |*running| running.* = .{ .rows = try .initEmpty(allocator, rows), .started = try allocator.alloc(Change, rows), .stopped = try allocator.alloc(Change, rows) };
         self.there = try .initEmpty(allocator, rows);
-        self.arrived = try allocator.alloc(u2, rows);
+        self.arrived = try allocator.alloc(Needs, rows);
         @memset(self.arrived, 0);
         self.around = try allocator.alloc([2]u8, rows);
         @memset(self.around, @splat(0));
@@ -135,8 +138,18 @@ pub const Domains = struct {
         self.needs |= light_bit;
     }
 
-    const blocks_bit: u2 = 1;
-    const light_bit: u2 = 2;
+    /// From now on columns wait for their rows of the store too, which whoever reads them tells of.
+    /// Startup only.
+    pub fn waitForRows(self: *Domains) void {
+        assert(self.simulation.count() == 0 and self.needs & rows_bit == 0);
+        self.waiting = true;
+        self.needs |= rows_bit;
+    }
+
+    const Needs = u3;
+    const blocks_bit: Needs = 1;
+    const light_bit: Needs = 2;
+    const rows_bit: Needs = 4;
 
     /// A column's blocks are there, from the next tick on once what else it waits for is.
     pub fn blocksCame(self: *Domains, row: u32) void {
@@ -148,7 +161,12 @@ pub const Domains = struct {
         self.arrive(row, light_bit);
     }
 
-    fn arrive(self: *Domains, row: u32, bit: u2) void {
+    /// A column's rows are there, as for its blocks.
+    pub fn rowsCame(self: *Domains, row: u32) void {
+        self.arrive(row, rows_bit);
+    }
+
+    fn arrive(self: *Domains, row: u32, bit: Needs) void {
         assert(self.waiting);
         if (self.needs & bit == 0 or self.arrived[row] & bit != 0) return;
         self.arrived[row] |= bit;
@@ -222,7 +240,7 @@ pub const Domains = struct {
             }
             const center = playerColumn(player.*);
             self.simulation.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.simulation_distance });
-            self.view.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.render_distance });
+            self.view.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.render_distance, .last = players.config.simulation_distance + reads_beyond });
             at += 1;
         }
         self.update();

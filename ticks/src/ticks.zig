@@ -1,13 +1,15 @@
 //! Scheduled block ticks: systems schedule an event at a block for a later game tick, and their
-//! handler runs then, in vanilla's order. A column's are in memory with its row of the domains, and
-//! run where the domains say blocks tick. Times are ticks of one clock: what came due while a column
-//! did not run is run when it does. Only while vanilla would have the column unloaded do its delays
-//! stand still, so a column that leaves memory is saved with the tick it was unloaded at, or as
-//! still loaded, when that follows as it leaves the view.
+//! handler runs then, in vanilla's order. A column's are in memory from when
+//! its rows came until it is loaded no more, by its row of the view, and run where the domains say
+//! blocks tick. Times are ticks of one clock: what came due while a column did not run is run when it
+//! does. Only while the column is not loaded do its delays stand still, as vanilla's do, so one that
+//! leaves is saved with the tick it left at. What is scheduled in a column not in memory is kept as a
+//! row of its own behind the column's, unread, which joins the rest as the column comes.
 
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
+const Columns = @import("domains").columns.Columns;
 const Domains = @import("domains").domains.Domains;
 const queue = @import("queue.zig");
 const lightning_rod = @import("lightning_rod");
@@ -41,6 +43,7 @@ pub const Ticks = struct {
 
     pub const Dependencies = struct {
         domains: *Domains,
+        columns: *Columns,
         record_workspaces: *records.Workspaces,
         storage: storage.Space,
         inputs: *lightning_rod.Inputs,
@@ -76,6 +79,8 @@ pub const Ticks = struct {
     const kinds_key = "kinds";
     const run_key = "run";
     const names_max = 64 * 64;
+    /// Rows read at once as the server starts.
+    const probe_max = records.Table.read_batch_size;
 
     deps: Dependencies,
     config: Configuration,
@@ -91,8 +96,6 @@ pub const Ticks = struct {
     names_length: usize = 0,
     names_dirty: bool = false,
     pool: queue.Pages.Pool,
-    /// Columns saved as still loaded, as they are in view but no more in memory.
-    away: system.Sorted(queue.Pages, u96, void),
     /// This run of the server, the tick it began at, and whether that is saved. A run that saves
     /// nothing has no number: what is saved stands still from the end of the run that saved it,
     /// which is where the next run began.
@@ -101,6 +104,8 @@ pub const Ticks = struct {
     /// When each run before this one ended, by its number, all read as the server starts.
     ends: []u64 = &.{},
     run_saved: bool = false,
+    /// Rows of columns, which come with them.
+    rows: records.Arriving = undefined,
     due: []Event,
     record: []u8,
     pending: []queue.Pending,
@@ -154,7 +159,6 @@ pub const Ticks = struct {
             .config = config,
             .queue = undefined,
             .pool = undefined,
-            .away = undefined,
             .kinds = try allocator.alloc(KindEntry, config.kinds),
             .saved_kinds = try allocator.alloc(?Kind, config.kinds),
             .due = try allocator.alloc(Event, config.per_tick),
@@ -171,9 +175,9 @@ pub const Ticks = struct {
         const most = @min(queue.Queue.most(&self.pool), queue.column_cells * @as(usize, config.kinds));
         self.record = try system.Reserved(u8).places(allocator, header_bytes + most * entry_bytes);
         self.pending = try system.Reserved(queue.Pending).places(allocator, most);
-        self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
+        self.queue = try .init(allocator, &self.pool, deps.domains.view.capacity());
         self.queue.resumeAt(deps.inputs.tick);
-        self.away = try .init(allocator, &self.pool);
+        self.rows = try deps.record_workspaces.columns.bring(self.table(), .column, &.{null});
         return self;
     }
 
@@ -217,10 +221,9 @@ pub const Ticks = struct {
 
     /// The row a column's ticks are in memory under. The domains may have moved on since.
     fn rowOf(self: *const Ticks, column: Column) ?u32 {
-        const row = self.deps.domains.simulation.find(.{ .world = column.world, .x = column.x, .z = column.z });
-        if (row == std.math.maxInt(u32)) return null;
-        const state = &self.queue.rows[row];
-        return if (state.live and std.meta.eql(state.column, column)) row else null;
+        const row = self.deps.domains.view.find(.{ .world = column.world, .x = column.x, .z = column.z });
+        if (row == std.math.maxInt(u32) or !self.queue.isOpen(row)) return null;
+        return if (std.meta.eql(self.queue.rows.at(row).column, column)) row else null;
     }
 
     pub fn now(self: *const Ticks) u64 {
@@ -230,56 +233,14 @@ pub const Ticks = struct {
     /// Columns that went are saved, those that came bring theirs, and those that run are told apart.
     fn followDomains(self: *Ticks) !void {
         const domains = self.deps.domains;
-        for (domains.stopped(.blocks)) |change| if (self.queue.rows[change.row].live) self.queue.setRunning(change.row, false);
-        for (domains.simulation.stopped(.readable)) |change| if (self.queue.rows[change.row].live) try self.leave(change.row, domains.view.reached(change.column, .loaded));
-        for (domains.view.stopped(.loaded)) |change| {
-            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            if (self.away.remove(awayKey(column)) != null) try self.unloaded(column);
-        }
-        // Most columns have no record: which do is asked for a run of columns at once.
-        var recorded: [probe_max]bool = undefined;
-        var columns: [probe_max]Column = undefined;
-        const coming = domains.simulation.started(.readable);
-        var start: usize = 0;
-        while (start < coming.len) {
-            const some = coming[start..@min(coming.len, start + probe_max)];
-            start += some.len;
-            for (some, columns[0..some.len]) |change, *column| column.* = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            try self.probe(columns[0..some.len], recorded[0..some.len]);
-            for (some, columns[0..some.len], recorded[0..some.len]) |change, column, held| {
-                self.queue.open(change.row, column);
-                const was_away = self.away.remove(awayKey(column)) != null;
-                if (held) try self.load(change.row, column, was_away);
-            }
-        }
-        const seen = domains.view.started(.loaded);
-        start = 0;
-        while (start < seen.len) {
-            const some = seen[start..@min(seen.len, start + probe_max)];
-            start += some.len;
-            for (some, columns[0..some.len]) |change, *column| column.* = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            try self.probe(columns[0..some.len], recorded[0..some.len]);
-            for (some, columns[0..some.len], recorded[0..some.len]) |_, column, held| {
-                if (held and self.rowOf(column) == null) try self.entered(column);
-            }
-        }
-        for (domains.started(.blocks)) |change| self.queue.setRunning(change.row, true);
+        for (domains.view.stopped(.loaded)) |change| if (self.queue.isOpen(change.row)) try self.leave(change.row);
+        for (domains.stopped(.blocks)) |change| if (self.rowOf(tickColumn(change.column))) |row| self.queue.setRunning(row, false);
+        for (self.deps.columns.came()) |column| try self.load(domains.view.find(column), tickColumn(column));
+        for (domains.started(.blocks)) |change| self.queue.setRunning(self.rowOf(tickColumn(change.column)).?, true);
     }
 
-    const probe_max = 192;
-
-    /// Whether each column has a record, in one read of the store.
-    fn probe(self: *Ticks, columns: []const Column, recorded: []bool) !void {
-        assert(columns.len == recorded.len and columns.len <= probe_max);
-        var keys: [probe_max][12]u8 = undefined;
-        var requests: [probe_max]records.Get = undefined;
-        var lengths: [probe_max]?usize = undefined;
-        for (columns, keys[0..columns.len], requests[0..columns.len]) |column, *row_key, *request| {
-            row_key.* = columnKey(column);
-            request.* = .{ .key = row_key, .destination = &.{} };
-        }
-        try self.table().prefixesBatch(requests[0..columns.len], lengths[0..columns.len]);
-        for (lengths[0..columns.len], recorded) |length, *held| held.* = length != null;
+    fn tickColumn(column: @import("domains").domains.Column) Column {
+        return .{ .world = column.world, .x = column.x, .z = column.z };
     }
 
     /// Ticks after Domains, so they are current, and before what reacts to block changes.
@@ -300,17 +261,23 @@ pub const Ticks = struct {
         return records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
     }
 
-    /// A column's saved ticks come into memory, moved on by as long as it was unloaded.
-    fn load(self: *Ticks, row: u32, column: Column, was_away: bool) !void {
+    /// A column's saved ticks come into memory, moved on by as long as it was not loaded: its record's,
+    /// then those scheduled while it was away. One of a kind at a block is kept, the first.
+    fn load(self: *Ticks, row: u32, column: Column) !void {
         try self.resolveNames();
-        const count = try self.read(column);
-        for (self.pending[0..count]) |found| self.queue.restore(row, found.event, found.trigger, found.order) catch {
-            self.dropped += 1;
-            return error.TickCapacity;
-        };
-        // What is saved says it left, or is of an earlier run, unless it was only out of memory.
-        self.queue.rows[row].dirty = count > 0 and !was_away;
-        if (self.queue.rows[row].dirty) self.queue.any_dirty = true;
+        self.queue.open(row, column);
+        var rows = self.rows.rows(records.Arrivals.column(column.world, column.x, column.z), 0);
+        while (rows.next()) |found| {
+            var saved: Saved = try .init(self, found.value);
+            const still = try self.stoodStill(saved.left, saved.run);
+            while (try saved.next(column)) |held| self.queue.restore(row, held.event, held.trigger + still, held.order) catch {
+                self.dropped += 1;
+                return error.TickCapacity;
+            };
+            if (found.key.len > column_key_bytes) try self.table().put(found.key, null);
+            // What is saved says it left, or is of an earlier run: it is written as it is now.
+            self.queue.dirty.insert(row);
+        }
     }
 
     /// How long a column's delays stood still, saved as unloaded at a tick or as loaded by a run.
@@ -364,59 +331,24 @@ pub const Ticks = struct {
         }
     };
 
-    /// A column leaves memory. Vanilla has it loaded as long as it is in view.
-    fn leave(self: *Ticks, row: u32, in_view: bool) !void {
-        const state = &self.queue.rows[row];
-        const column = state.column;
-        if (state.dirty or state.count > 0) try self.save(row, if (in_view) still_loaded else self.queue.now);
-        if (in_view and state.count > 0) _ = try self.away.add(awayKey(column), {});
+    /// A column is loaded no more: its delays stand still from now.
+    fn leave(self: *Ticks, row: u32) !void {
+        if (self.queue.dirty.contains(row) or self.queue.rows.at(row).count > 0) try self.save(row, self.queue.now);
         self.queue.close(row);
     }
 
-    /// A column in view but not in memory left the view: its delays stand still from now.
-    fn unloaded(self: *Ticks, column: Column) !void {
-        const key = columnKey(column);
-        const length = try self.table().get(&key, self.record) orelse return;
-        if (length < header_bytes or self.record[0] != record_version) return error.CorruptTicks;
-        std.mem.writeInt(u64, self.record[1..9], self.queue.now, .little);
-        try self.table().put(&key, self.record[0..length]);
-    }
-
-    /// A column came into view and not into memory: its delays run on from now, as vanilla has it
-    /// loaded.
-    fn entered(self: *Ticks, column: Column) !void {
-        try self.resolveNames();
-        const count = try self.read(column);
-        if (count == 0) return;
-        try self.write(column, self.pending[0..count], still_loaded);
-        _ = try self.away.add(awayKey(column), {});
-    }
-
-    /// A column's saved ticks, moved on by as long as it was unloaded, in `pending`.
-    fn read(self: *Ticks, column: Column) !usize {
-        const length = try self.table().get(&columnKey(column), self.record) orelse return 0;
-        var saved: Saved = try .init(self, self.record[0..length]);
-        const still = try self.stoodStill(saved.left, saved.run);
-        var count: usize = 0;
-        while (try saved.next(column)) |found| : (count += 1) {
-            if (count == self.pending.len) return error.CorruptTicks;
-            self.pending[count] = found;
-            self.pending[count].trigger += still;
-        }
-        return count;
-    }
-
-    /// Schedules in a column that is not in memory, in its record.
+    /// Schedules in a column that is not in memory, in a row of its own behind the column's: nothing
+    /// is read. Its delay runs from when the column comes.
     fn scheduleAway(self: *Ticks, event: Event, delay: u32) !void {
         try self.resolveNames();
-        const column = Column.of(event.world, event.position);
-        const count = try self.read(column);
-        for (self.pending[0..count]) |held| if (held.event.kind == event.kind and std.meta.eql(held.event.position, event.position)) return;
-        if (count == self.pending.len) return error.TickCapacity;
-        self.pending[count] = .{ .event = event, .trigger = self.queue.now + delay, .order = self.queue.takeOrder() };
-        const in_view = self.deps.domains.view.reached(.{ .world = column.world, .x = column.x, .z = column.z }, .loaded);
-        if (in_view) _ = try self.away.add(awayKey(column), {});
-        try self.write(column, self.pending[0 .. count + 1], if (in_view) still_loaded else self.queue.now);
+        const order = self.queue.takeOrder();
+        var key: [column_key_bytes + 8]u8 = undefined;
+        key[0..column_key_bytes].* = columnKey(Column.of(event.world, event.position));
+        std.mem.writeInt(u64, key[column_key_bytes..], order, .big);
+        var saved: [header_bytes + entry_bytes]u8 = undefined;
+        encodeHeader(saved[0..header_bytes], self.queue.now, self.run, 1);
+        encodeEntry(saved[header_bytes..], event.position, self.kinds[event.kind].saved.?, event.priority, self.queue.now + delay, order);
+        try self.table().put(&key, &saved);
     }
 
     /// Gives each registered kind its saved index once, when every kind is registered.
@@ -459,12 +391,7 @@ pub const Ticks = struct {
             try self.table().put(kinds_key, self.names[0..self.names_length]);
             self.names_dirty = false;
         }
-        if (!self.queue.any_dirty) return;
-        var kept = false;
-        for (self.queue.rows, 0..) |*state, row| if (state.dirty) {
-            if (state.live) try self.save(@intCast(row), still_loaded) else kept = true;
-        };
-        self.queue.any_dirty = kept;
+        while (self.queue.dirty.count > 0) try self.save(@intCast(self.queue.dirty.values()[self.queue.dirty.count - 1]), still_loaded);
     }
 
     /// Once a run, as it first saves: the run before ended where this one began.
@@ -484,8 +411,8 @@ pub const Ticks = struct {
     fn save(self: *Ticks, row: u32, left: u64) !void {
         const count = self.queue.pending(row, self.pending);
         assert(count <= self.pending.len);
-        try self.write(self.queue.rows[row].column, self.pending[0..count], left);
-        self.queue.rows[row].dirty = false;
+        try self.write(self.queue.rows.at(row).column, self.pending[0..count], left);
+        self.queue.dirty.remove(row);
     }
 
     /// Writes a column's record, or takes it out if nothing is scheduled there.
@@ -593,11 +520,9 @@ pub const Ticks = struct {
         return key;
     }
 
-    fn columnKey(column: Column) [12]u8 {
-        var key: [12]u8 = undefined;
-        std.mem.writeInt(u32, key[0..4], column.world, .big);
-        std.mem.writeInt(i32, key[4..8], column.x, .big);
-        std.mem.writeInt(i32, key[8..12], column.z, .big);
-        return key;
+    const column_key_bytes = 12;
+
+    fn columnKey(column: Column) [column_key_bytes]u8 {
+        return records.Arrivals.columnKey(column.world, column.x, column.z);
     }
 };

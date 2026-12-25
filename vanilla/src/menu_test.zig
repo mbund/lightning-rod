@@ -1,5 +1,6 @@
 const std = @import("std");
 const Domains = @import("domains").domains.Domains;
+const Columns = @import("domains").columns.Columns;
 const EntityColumns = @import("domains").entity_columns.EntityColumns;
 const storage = @import("storage");
 const test_levels = @import("test_levels.zig");
@@ -143,10 +144,11 @@ const BlockScene = struct {
 };
 
 fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*BlockScene {
-    const resources = try records.Workspaces.init(allocator, store.io, .{});
+    const resources = fixture.workspaces;
     const terrain = try chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 128, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
     const domains = try Domains.init(allocator, .{}, .{ .players = fixture.players });
-    const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = fixture.bodies });
+    const columns = try Columns.init(allocator, .{}, .{ .domains = domains, .record_workspaces = resources, .inputs = try test_levels.inputs(allocator) });
+    const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .columns = columns, .entities = fixture.bodies });
     // Orbs make sounds, which go to the players near them.
     const sender = try packets.Packets.init(allocator, .{ .sessions = fixture.service });
     fixture.players.deps.packets = sender;
@@ -172,8 +174,14 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .syncs = try EntitySyncs.init(allocator, .{}, .{ .players = fixture.players, .sessions = fixture.service, .packets = sender, .entities = fixture.bodies }),
     });
     // Orbs hear of the columns that load, and of those that tick, from the first tick on.
-    domains.tick();
-    try entity_columns.tick();
+    // Their rows are asked for in one tick and here in the next, and what runs starts after it.
+    for (0..3) |_| {
+        domains.tick();
+        try columns.tick();
+        try entity_columns.tick();
+        try columns.checkpoint(try store.openSpace(Columns.id));
+        resources.release();
+    }
     const world_blocks = physics.deps.levels.deps.world_blocks;
     const actions = try BlockActions.init(allocator, .{});
     const base = try Containers.init(allocator, .{}, .{
@@ -197,7 +205,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
             .definitions = fixture.definitions.blocks,
             .actions = actions,
             .world_blocks = world_blocks,
-            .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks"), .inputs = try test_levels.inputs(allocator) }),
+            .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .columns = columns, .record_workspaces = resources, .storage = try store.openSpace("ticks"), .inputs = try test_levels.inputs(allocator) }),
             .players = fixture.players,
             .player_states = fixture.player_states,
         }),

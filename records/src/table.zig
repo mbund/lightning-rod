@@ -524,6 +524,9 @@ pub const Resources = struct {
     navigation_branches_decoded: metrics.Counter = .{},
     navigation_reused: metrics.Counter = .{},
     locations_reused: metrics.Counter = .{},
+    /// What arrives with each player and with each column: both hear of rows written while theirs
+    /// are on the way.
+    arrivals: [2]?*Arrivals = @splat(null),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration) !*Resources {
         if (config.readers == 0 or config.readers > 64 or config.writers == 0 or config.writers > 64 or config.navigation_pages == 0) return error.InvalidArgument;
@@ -601,21 +604,40 @@ pub const Resources = struct {
 
 pub const Workspaces = struct {
     pub const id = "lightning_rod:record_workspaces";
-    pub const Configuration = struct { shared: ?*Resources = null, readers: usize = 2, writers: usize = 1, navigation_pages: usize = 64, cached_locations: usize = 4096, metrics: ?*metrics.Registry = null };
+    pub const Configuration = struct { readers: usize = 2, writers: usize = 1, navigation_pages: usize = 64, cached_locations: usize = 4096, metrics: ?*metrics.Registry = null };
     /// Players on their way into the game at once, and the bytes of their rows.
     const joining = 4096;
     const joining_bytes = 16 * 1024 * 1024;
+    /// Columns on their way into memory at once, and the bytes of theirs.
+    const coming = 16 * 1024;
+    const coming_bytes = 64 * 1024 * 1024;
     resources: *Resources,
-    /// What arrives with each player.
+    /// What arrives with each player, and with each column.
     players: Arrivals,
+    columns: Arrivals,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration) !*Workspaces {
         const self = try allocator.create(Workspaces);
         errdefer allocator.destroy(self);
         var players = try Arrivals.init(allocator, joining, joining_bytes);
         errdefer players.deinit();
-        self.* = .{ .players = players, .resources = config.shared orelse try Resources.init(allocator, io, .{ .readers = config.readers, .writers = config.writers, .navigation_pages = config.navigation_pages, .cached_locations = config.cached_locations, .metrics = config.metrics }) };
+        var columns = try Arrivals.init(allocator, coming, coming_bytes);
+        errdefer columns.deinit();
+        self.* = .{ .players = players, .columns = columns, .resources = try Resources.init(allocator, io, .{ .readers = config.readers, .writers = config.writers, .navigation_pages = config.navigation_pages, .cached_locations = config.cached_locations, .metrics = config.metrics }) };
+        self.resources.arrivals = .{ &self.players, &self.columns };
         return self;
+    }
+
+    /// The tick ends: the room of what arrived is the keeper's again.
+    pub fn release(self: *Workspaces) void {
+        self.players.release();
+        self.columns.release();
+    }
+
+    /// The keeper answers no more, as their memory goes. Only as a server stops.
+    pub fn closeArrivals(self: *Workspaces) void {
+        self.players.close();
+        self.columns.close();
     }
 };
 
@@ -991,8 +1013,15 @@ pub const Table = struct {
     pub fn put(self: Table, key: []const u8, value: ?[]const u8) storage.Error!void {
         try self.putBatch(&.{.{ .key = key, .value = value }});
     }
+    /// What is on its way to a tick is told of rows written since. In a frame of its own, as writes
+    /// happen on small stacks.
+    noinline fn tellArrivals(self: Table, writes: []const Write) storage.Error!void {
+        for (self.resources.arrivals) |arrivals| if (arrivals) |arriving| try arriving.wrote(self, writes);
+    }
     pub fn putBatch(self: Table, writes: []const Write) storage.Error!void {
         if (writes.len == 0) return;
+        // Only the tick's rows are news to it, not what the keeper puts in, handed over or its own.
+        if (Keeper.of(self) != null or self.space.store.journal == null) try self.tellArrivals(writes);
         if (Keeper.writerOf(self)) |keeper| return keeper.put(self, writes);
         const mutation = self.space.mutate();
         defer mutation.end();

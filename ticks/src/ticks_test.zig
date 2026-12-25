@@ -2,6 +2,7 @@ const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
 const Players = @import("players").players.Players;
+const Columns = @import("domains").columns.Columns;
 const Domains = @import("domains").domains.Domains;
 const lightning_rod = @import("lightning_rod");
 const Inputs = lightning_rod.Inputs;
@@ -25,6 +26,9 @@ const World = struct {
     player_records: [1]Players.Player,
     plugin: Players,
     domains: *Domains,
+    columns: *Columns,
+    workspaces: *records.Workspaces,
+    space: storage.Space,
     ticks: *Ticks,
     recorder: Recorder = .{},
     kind: ticks.Kind,
@@ -37,28 +41,47 @@ const World = struct {
 
     /// Registers a kind named `before` ahead of the marking kind, as a server whose plugins changed.
     fn initNamed(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8) !void {
-        return self.initKinds(allocator, store, memory, before, (Ticks.Configuration{}).kinds);
+        return self.initWith(allocator, store, memory, before, .{});
     }
 
-    /// As `initNamed`, with room for `kinds` kinds of tick.
-    fn initKinds(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8, kinds: u16) !void {
+    const Options = struct {
+        /// How far is in view, or as far as ticks read where that is further.
+        view: i32 = 2,
+        kinds: u16 = (Ticks.Configuration{}).kinds,
+    };
+
+    fn initWith(self: *World, allocator: std.mem.Allocator, store: *storage.Store, memory: ?*lightning_rod.Memory, before: ?[]const u8, options: Options) !void {
         self.player_records = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .position = .{ .x = 8, .y = 64, .z = 8 } }};
-        self.plugin = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 2 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
+        self.plugin = .{ .deps = undefined, .config = .{ .render_distance = options.view, .simulation_distance = 2 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.plugin.initIndexes(allocator);
         try self.plugin.rebuildIndexes();
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
-        const workspaces = try records.Workspaces.init(allocator, store.io, .{});
+        self.workspaces = try records.Workspaces.init(allocator, store.io, .{});
         self.inputs = .{ .tick = store.lastTick() };
-        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64, .kinds = kinds }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs, .memory = memory });
+        self.space = try store.openSpace(Ticks.id);
+        self.columns = try Columns.init(allocator, .{}, .{ .domains = self.domains, .record_workspaces = self.workspaces, .inputs = &self.inputs });
+        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64, .kinds = options.kinds }, .{ .domains = self.domains, .columns = self.columns, .record_workspaces = self.workspaces, .storage = self.space, .inputs = &self.inputs, .memory = memory });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
     }
 
     fn step(self: *World) !void {
+        try self.move();
+        try self.tick();
+    }
+
+    fn move(self: *World) !void {
         self.domains.tick();
+        try self.columns.tick();
+    }
+
+    /// After the columns moved. Rows are asked for as it ends and here in the next.
+    fn tick(self: *World) !void {
         self.inputs.tick += 1;
         try self.ticks.tick();
+        try self.columns.checkpoint(self.space);
+        self.workspaces.release();
     }
 
     fn away(self: *World) void {
@@ -163,13 +186,8 @@ test "delays run on while a column is in view and stand still while it is not, a
         var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
         var world: World = undefined;
-        try world.init(arena.allocator(), &store);
         // In view much further than blocks tick.
-        world.plugin.config = .{ .render_distance = 8, .simulation_distance = 2 };
-        world.domains = try Domains.init(arena.allocator(), .{}, .{ .players = &world.plugin });
-        world.ticks.deps.domains = world.domains;
-        world.ticks.queue.rows = try arena.allocator().alloc(@TypeOf(world.ticks.queue.rows[0]), world.domains.simulation.capacity());
-        @memset(world.ticks.queue.rows, .{});
+        try world.initWith(arena.allocator(), &store, null, null, .{ .view = 8 });
         var ran: Ran = .{};
         defer ran.runs.deinit(std.testing.allocator);
         world.ticks.kinds[world.kind].handler = .init(Ran, &ran, Ran.run);
@@ -188,13 +206,14 @@ test "delays run on while a column is in view and stand still while it is not, a
                 if (!held) try model.append(std.testing.allocator, .{ .x = x, .z = z, .priority = priority, .trigger = now + delay, .order = order });
                 order += 1;
             }
-            world.domains.tick();
+            try world.move();
             var expected: std.ArrayList(Expected) = .empty;
             defer expected.deinit(std.testing.allocator);
             var at: usize = 0;
             while (at < model.items.len) {
                 const item = &model.items[at];
-                if (!world.domains.view.reached(item.column(), .loaded)) {
+                // One coming is loaded once its rows are here: its delays stand still until then.
+                if (!world.columns.loaded(item.column())) {
                     item.trigger += 1;
                     stood += 1;
                 }
@@ -205,8 +224,7 @@ test "delays run on while a column is in view and stand still while it is not, a
             }
             std.mem.sort(Expected, expected.items, {}, Expected.before);
             ran.runs.clearRetainingCapacity();
-            world.inputs.tick += 1;
-            try world.ticks.tick();
+            try world.tick();
             now += 1;
             try std.testing.expectEqual(now, world.ticks.now());
             std.mem.sort(ticks.Event, ran.runs.items, {}, Ran.before);
@@ -305,10 +323,10 @@ test "a column keeps room for one tick of each kind at each of its blocks, howev
     // Pages for more ticks than a column of one kind can hold.
     memory.budget = 256 * 1024 * 1024;
     var world: World = undefined;
-    try world.initKinds(arena.allocator(), &store, &memory, null, 1);
+    try world.initWith(arena.allocator(), &store, &memory, null, .{ .kinds = 1 });
     try std.testing.expect(queue.Queue.mostIn(memory.budget.?) > queue.column_cells);
     try std.testing.expectEqual(queue.column_cells, world.ticks.pending.len);
-    try world.step();
+    for (0..2) |_| try world.step();
     for (0..queue.column_cells) |cell| {
         const position: ticks.Position = .{ .x = @intCast(cell % 16), .z = @intCast(cell / 16 % 16), .y = @as(i32, @intCast(cell / 256)) + queue.y_min };
         try world.ticks.schedule(.{ .world = 0, .position = position, .kind = world.kind }, 1000);
@@ -318,7 +336,7 @@ test "a column keeps room for one tick of each kind at each of its blocks, howev
     try world.step();
     try std.testing.expectEqual(@as(u32, 0), world.ticks.queue.used);
     world.player_records[0].position = .{ .x = 8, .y = 64, .z = 8 };
-    try world.step();
+    for (0..2) |_| try world.step();
     try std.testing.expectEqual(@as(u32, queue.column_cells), world.ticks.queue.used);
     for ([_]i32{ queue.y_min, queue.y_end - 1 }) |y| try std.testing.expect(world.ticks.scheduled(.{ .world = 0, .position = .{ .x = 15, .y = y, .z = 15 }, .kind = world.kind }));
 }

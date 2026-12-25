@@ -181,7 +181,8 @@ pub const Tnt = struct {
     scratch: []entities.Id,
     seeds: std.Random.DefaultPrng,
     table: records.Table,
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
     /// Hits on primed TNT, which projectiles bounce off, all told.
@@ -247,7 +248,7 @@ pub const Tnt = struct {
             .client = .{ .unpredictable = .{ .update_interval = 10 } },
         });
         try deps.entities.addTicker(.init(Tnt, self, kinds, 1));
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
         try self.primed.register(deps.entities);
         // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
@@ -797,7 +798,7 @@ pub const Tnt = struct {
     }
 
     fn loadColumns(self: *Tnt, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, Tnt, self, loadColumn);
+        try Kept.load(self.rows_here, columns, Tnt, self, loadColumn);
     }
 
     fn unloadColumns(self: *Tnt, columns: []const entities.Column) anyerror!void {

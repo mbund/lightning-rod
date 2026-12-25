@@ -198,7 +198,8 @@ pub fn Simulation(comptime Selections: type) type {
                 .inputs = self.inputs,
                 .wall_time = @as(*const WallTime, &self.wall_time),
             }, environment));
-            // Every plugin reserved what a tick of it records.
+            // Every plugin reserved what a tick of it records, and players' rows are one more.
+            self.inputs.reserve(1);
             try self.inputs.allocate(self.permanent.allocator(), self.io);
             self.metrics.seal();
             self.permanent.seal();
@@ -238,7 +239,7 @@ pub fn Simulation(comptime Selections: type) type {
             const next_tick = try std.math.add(u64, self.completed_tick, 1);
 
             self.temporary.reset();
-            if (self.arrivals()) |arriving| arriving.take();
+            if (self.workspaces()) |tables| try self.inputs.takeRows(.player_rows, &tables.players);
             if (self.boundary) |boundary| boundary.begin(boundary.context, self.inputs);
             var tick_finished = false;
             defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
@@ -250,17 +251,17 @@ pub fn Simulation(comptime Selections: type) type {
             // took. Scoped simulations stage theirs, which their owner commits together.
             if (self.scope == null) try self.checkpoint(next_tick, .tick, true) else try self.serialize(next_tick, .tick);
             if (self.boundary) |boundary| boundary.end(boundary.context, true);
-            if (self.arrivals()) |arriving| arriving.release();
+            if (self.workspaces()) |tables| tables.release();
             tick_finished = true;
             self.temporary.reset();
             self.state = .ready;
             assert((if (self.scope) |scope| scope.tick else self.storage.lastTick()) == self.completed_tick);
         }
 
-        /// What the store reads of players on their way in, where tables are kept.
-        fn arrivals(self: *Self) ?*records.Arrivals {
+        /// What tables share, where they are kept.
+        fn workspaces(self: *Self) ?*records.Workspaces {
             if (comptime plugin.indexOfId(Selections, records.Workspaces.id) == null) return null;
-            return &self.get(records.Workspaces).players;
+            return self.get(records.Workspaces);
         }
 
         /// One hash of all the state plugins hash, which two runs given the same inputs agree on.
@@ -375,7 +376,7 @@ pub fn Simulation(comptime Selections: type) type {
                 self.state = .closing;
                 self.closing = lifecycle.Closing.init(self.io, deadline, &self.closing_slots);
                 const hooks_started = self.close_hooks.start();
-                if (self.instances.initialized == count) if (self.arrivals()) |arriving| arriving.close();
+                if (self.instances.initialized == count) if (self.workspaces()) |tables| tables.closeArrivals();
                 runtime.close(&self.instances, self.io, &self.closing);
                 hooks_started.end();
             }

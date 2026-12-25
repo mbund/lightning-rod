@@ -225,7 +225,8 @@ pub const FallingBlocks = struct {
     seeds: std.Random.DefaultPrng,
     sound_seeds: std.Random.DefaultPrng,
     table: records.Table,
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
     /// What clients are sent of falling blocks.
@@ -299,7 +300,7 @@ pub const FallingBlocks = struct {
             .client = .{ .unpredictable = .{ .update_interval = 20 } },
         });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));
         try self.falling.register(deps.entities);
         // FallingBlockEntity.isPickable: what projectiles hit, and where no boat is placed.
@@ -985,7 +986,7 @@ pub const FallingBlocks = struct {
     }
 
     fn loadColumns(self: *FallingBlocks, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, FallingBlocks, self, loadColumn);
+        try Kept.load(self.rows_here, columns, FallingBlocks, self, loadColumn);
     }
 
     fn unloadColumns(self: *FallingBlocks, columns: []const entities.Column) anyerror!void {

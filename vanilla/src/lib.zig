@@ -6,6 +6,7 @@ const records = @import("records");
 const commands = @import("commands");
 const Chunks = @import("chunks").Chunks;
 pub const Entities = @import("entities").Entities;
+pub const Columns = @import("domains").columns.Columns;
 pub const EntityColumns = @import("domains").entity_columns.EntityColumns;
 pub const EntityTicks = @import("entities").EntityTicks;
 const Inventories = @import("inventories").Inventories;
@@ -233,6 +234,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Domains, Domains.Configuration{}),
     // The blocks of what the domains reach, in memory before anything ticks in them.
     lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .blocks_of = game_data.registry.block_state_to_block }),
+    // What the store keeps of a column, for whoever keeps something by column, all of whom follow.
+    lightning_rod.plugin.configured(Columns, .{}),
     lightning_rod.plugin.configured(EntityColumns, .{}),
     lightning_rod.plugin.configured(Ticks, Ticks.Configuration{}),
     lightning_rod.plugin.configured(RandomTicks.Registry, RandomTicks.Registry.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),

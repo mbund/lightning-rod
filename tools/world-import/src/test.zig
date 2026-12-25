@@ -543,6 +543,7 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expect(sign.waxed and sign.front.glowing and sign.front.color == .blue and !sign.back.hasMessage());
     const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id), .digests = digests });
     // The imported item comes into memory with its column, as near a player.
+    try native.workspace.columns.now(records.Arrivals.column(world, -1, -1));
     try native.entities.columnsChanged(&.{.{ .world = world, .x = -1, .z = -1 }}, &.{});
     const metadata = try dropped.get(1);
     try std.testing.expectEqual(@as(?u128, mapped), metadata.owner);

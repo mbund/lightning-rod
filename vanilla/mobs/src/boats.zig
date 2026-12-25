@@ -246,7 +246,8 @@ pub const Boats = struct {
     seeds: std.Random.DefaultPrng,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *Kept.Prefetch = undefined,
+    /// Rows of its table, which come with their column.
+    rows_here: records.Arriving = undefined,
     /// Boats gone since their records were last let go.
     retired: []entities.Id,
     retired_count: usize = 0,
@@ -318,7 +319,7 @@ pub const Boats = struct {
         // A player riding a boat is paired with the boat's passengers.
         try deps.replication.addVehicles(.{ .context = self, .carrying = carrying });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
-        self.column_reads = try allocator.create(Kept.Prefetch);
+        self.rows_here = try Kept.bring(deps.record_workspaces, self.table);
         try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
         try self.boats.register(deps.entities);
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
@@ -1402,7 +1403,7 @@ pub const Boats = struct {
     }
 
     fn loadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, columns, Boats, self, loadColumn);
+        try Kept.load(self.rows_here, columns, Boats, self, loadColumn);
     }
 
     fn unloadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {

@@ -19,11 +19,15 @@ fn columnBefore(_: void, a: Column, b: Column) bool {
 pub const none = std.math.maxInt(u32);
 
 /// What reaches columns: the first level's square, the others a column wider each.
-pub const Source = struct { world: u32, x: i32, z: i32, radius: i32 };
+/// The last level reaches `last` at least, however narrow the first is.
+pub const Source = struct { world: u32, x: i32, z: i32, radius: i32, last: i32 = 0 };
 
 pub const Configuration = struct {
     sources: usize,
     maximum_radius: i32,
+    /// The furthest a source has the last level reach on its own account, and how far one forced does.
+    maximum_last: i32 = 0,
+    forced_last: i32 = 0,
     /// Columns forced at once.
     forced: usize,
 };
@@ -91,6 +95,8 @@ pub fn Area(comptime Level: type) type {
         forced: []Forced,
         forced_count: usize = 0,
         maximum_radius: i32,
+        maximum_last: i32,
+        forced_last: i32,
 
         changes: [levels]struct { started: []Change, started_count: usize = 0, stopped: []Change, stopped_count: usize = 0 },
 
@@ -98,10 +104,13 @@ pub fn Area(comptime Level: type) type {
             if (config.sources == 0 or config.sources + config.forced > std.math.maxInt(u16)) return error.InvalidConfiguration;
             if (config.maximum_radius < 0 or config.maximum_radius > 64) return error.InvalidConfiguration;
             const widest: usize = @intCast(config.maximum_radius);
-            const forced_side = 2 * (levels - 1) + 1;
+            assert(config.maximum_last >= 0 and config.maximum_last <= 64 + levels and config.forced_last >= 0);
+            const last: usize = @max(widest + levels - 1, @as(usize, @intCast(config.maximum_last)));
+            const forced_side = 2 * @max(levels - 1, @as(usize, @intCast(config.forced_last))) + 1;
             // A square this wide crosses at most so many tiles each way.
-            const across = (2 * (widest + levels - 1) + tile_side - 1) / tile_side + 1;
+            const across = (2 * last + tile_side - 1) / tile_side + 1;
             const tile_room = config.sources * across * across + config.forced * 4;
+            assert(forced_side <= tile_side);
             var self: Self = .{
                 .keys = try Reserved(u64).places(allocator, tile_room),
                 .order = try Reserved(u32).places(allocator, tile_room),
@@ -115,10 +124,12 @@ pub fn Area(comptime Level: type) type {
                 .is_told = try allocator.alloc(bool, config.sources),
                 .forced = try allocator.alloc(Forced, config.forced),
                 .maximum_radius = config.maximum_radius,
+                .maximum_last = config.maximum_last,
+                .forced_last = config.forced_last,
                 .changes = undefined,
             };
             for (0..levels) |level| {
-                const side = 2 * (widest + level) + 1;
+                const side = 2 * (if (level + 1 == levels) last else widest + level) + 1;
                 const room = config.sources * side * side + config.forced * forced_side * forced_side;
                 // Nothing is reached twice at once, so no more stop, or start, than there is room for.
                 self.changes[level] = .{ .started = try Reserved(Change).places(allocator, room), .stopped = try Reserved(Change).places(allocator, room) };
@@ -182,7 +193,7 @@ pub fn Area(comptime Level: type) type {
 
         /// Where a source is from the next update on. Null reaches nothing.
         pub fn move(self: *Self, source: usize, to: ?Source) void {
-            if (to) |place| assert(place.radius >= 0 and place.radius <= self.maximum_radius);
+            if (to) |place| assert(place.radius >= 0 and place.radius <= self.maximum_radius and place.last >= 0 and place.last <= self.maximum_last);
             self.next_sources[source] = to;
             if (self.is_told[source] or std.meta.eql(self.sources[source], to)) return;
             self.is_told[source] = true;
@@ -222,7 +233,7 @@ pub fn Area(comptime Level: type) type {
             for (self.told[0..self.told_count]) |source| self.sweep(self.sources[source], self.next_sources[source], .leave);
             var kept: usize = 0;
             for (self.forced[0..self.forced_count]) |held| {
-                if (held.entered and !held.wanted) self.sweep(alone(held.column), null, .leave);
+                if (held.entered and !held.wanted) self.sweep(self.alone(held.column), null, .leave);
                 if (!held.wanted) continue;
                 self.forced[kept] = held;
                 kept += 1;
@@ -234,7 +245,7 @@ pub fn Area(comptime Level: type) type {
                 self.is_told[source] = false;
             }
             for (self.forced[0..self.forced_count]) |*held| {
-                if (!held.entered) self.sweep(alone(held.column), null, .enter);
+                if (!held.entered) self.sweep(self.alone(held.column), null, .enter);
                 held.entered = true;
             }
             self.told_count = 0;
@@ -256,14 +267,14 @@ pub fn Area(comptime Level: type) type {
 
         const Direction = enum { enter, leave };
 
-        fn alone(column: Column) Source {
-            return .{ .world = column.world, .x = column.x, .z = column.z, .radius = 0 };
+        fn alone(self: *const Self, column: Column) Source {
+            return .{ .world = column.world, .x = column.x, .z = column.z, .radius = 0, .last = self.forced_last };
         }
 
         /// Every column of `source` that `other` does not cover at the same level.
         fn sweep(self: *Self, source: ?Source, other: ?Source, direction: Direction) void {
             const from = source orelse return;
-            const reach = from.radius + @as(i32, levels - 1);
+            const reach = @max(from.radius + @as(i32, levels - 1), from.last);
             var z = from.z - reach;
             while (z <= from.z + reach) : (z += 1) {
                 var x = from.x - reach;
@@ -285,7 +296,8 @@ pub fn Area(comptime Level: type) type {
             if (source.world != column.world) return levels;
             const distance = @max(@abs(@as(i64, column.x) - source.x), @abs(@as(i64, column.z) - source.z));
             const radius: u64 = @intCast(source.radius);
-            return @intCast(@min(distance -| radius, levels));
+            const level: usize = @intCast(@min(distance -| radius, levels));
+            return if (distance <= source.last) @min(level, levels - 1) else level;
         }
 
         fn enter(self: *Self, column: Column, first: usize, end: usize, distance: u16) void {
@@ -487,7 +499,7 @@ test "what is reached is what some source or forced column covers, and changes t
                     for (area.sources) |source| if (source) |from| {
                         covered += @intFromBool(A.firstLevel(from, at) <= level);
                     };
-                    for (area.forced[0..area.forced_count]) |held| covered += @intFromBool(A.firstLevel(A.alone(held.column), at) <= level);
+                    for (area.forced[0..area.forced_count]) |held| covered += @intFromBool(A.firstLevel(area.alone(held.column), at) <= level);
                     try std.testing.expectEqual(covered != 0, told[level].contains(at));
                     try std.testing.expectEqual(covered != 0, area.reached(at, @as(Rings, @fromBackingInt(@intCast(level)))));
                     reached[level] += @intFromBool(covered != 0);

@@ -41,6 +41,7 @@ pub const InventoryFixture = struct {
     creative: *CreativeInventory,
     bodies: *entities.Entities,
     dropped: *ItemEntities,
+    workspaces: *records.Workspaces,
     furnace_menu: *const FurnaceMenu,
 
     /// The menus the tests click in.
@@ -147,9 +148,14 @@ pub const InventoryFixture = struct {
         });
         const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .player_ticks = turns });
         // Items kept near the player come back into memory, as the item tick would bring them.
-        for (0..5) |x| for (0..5) |z| try bodies.columnsChanged(&.{.{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 }}, &.{});
+        for (0..5) |x| for (0..5) |z| {
+            const column: entities.Column = .{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 };
+            try workspaces.columns.now(records.Arrivals.column(column.world, column.x, column.z));
+            try bodies.columnsChanged(&.{column}, &.{});
+            workspaces.columns.release();
+        };
         const furnace_menu = try allocator.create(FurnaceMenu);
         furnace_menu.* = .{ .furnaces = gameplay_definitions_kinds.furnaces };
-        return .{ .definitions = gameplay_definitions, .kinds = gameplay_definitions_kinds, .furnace_menu = furnace_menu, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };
+        return .{ .workspaces = workspaces, .definitions = gameplay_definitions, .kinds = gameplay_definitions_kinds, .furnace_menu = furnace_menu, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };
     }
 };

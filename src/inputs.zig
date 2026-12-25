@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const system = @import("storage").system;
+const Arrivals = @import("records").Arrivals;
 
 const assert = std.debug.assert;
 
@@ -25,6 +26,9 @@ pub const Inputs = struct {
         topology,
         /// A player whose terrain was ready to place it: its slot.
         teleport,
+        /// Rows read for players and for columns: how many asks were answered in all.
+        player_rows,
+        column_rows,
     };
     const kinds = @typeInfo(Kind).@"enum".field_names.len;
 
@@ -210,6 +214,23 @@ pub const Inputs = struct {
         self.arrival_count += 1;
     }
 
+    /// What a tick reads of tables comes in here and nowhere else: live all that was answered, and
+    /// replayed as much as the tick it repeats took. Both ask at the same place in the same tick, so
+    /// a replay whose threads take the same turns never waits.
+    pub fn takeRows(self: *Inputs, kind: Kind, arrivals: *Arrivals) !void {
+        if (self.mode != .replay) {
+            const before = arrivals.taken;
+            arrivals.take();
+            if (arrivals.taken != before) self.note(.{ .kind = kind, .sequence = arrivals.taken });
+            return;
+        }
+        const until = (self.take(kind) orelse return).sequence;
+        if (until <= arrivals.taken or until > arrivals.nextNumber()) return error.CorruptInputs;
+        const since = self.waitStart();
+        while (!arrivals.answeredUntil(until)) try self.wait(since);
+        arrivals.takeUntil(until);
+    }
+
     /// Every client was told an entity is gone: its slot is free from the next tick on, or at once
     /// with no simulation ticking.
     pub fn released(self: *Inputs, slot: u32) void {
@@ -227,7 +248,7 @@ pub const Inputs = struct {
     /// A replayed tick's next arrival of a kind, in the order the tick it records took them.
     pub fn take(self: *Inputs, kind: Kind) ?Arrival {
         assert(self.mode == .replay);
-        const cursor = &self.cursors[@intFromEnum(kind)];
+        const cursor = &self.cursors[@backingInt(kind)];
         while (cursor.* < self.arrival_count) {
             const arrival = self.arrivals[cursor.*];
             cursor.* += 1;
@@ -265,7 +286,7 @@ pub const Inputs = struct {
         switch (self.mode) {
             .idle => {},
             .replay => {
-                for ([_]Kind{ .blocks, .light, .topology }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
+                for ([_]Kind{ .blocks, .light, .topology, .player_rows, .column_rows }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
             },
             // Unkept, nothing was noted or written to encode.
             .record => if (self.keep) self.encode() else assert(self.arrival_count == 0 and self.session_len == 0),
@@ -289,7 +310,7 @@ pub const Inputs = struct {
         var at: usize = header_bytes;
         for (self.arrivals[0..self.arrival_count]) |arrival| {
             const bytes = out[at..][0..arrival_bytes];
-            bytes[0] = @intFromEnum(arrival.kind);
+            bytes[0] = @backingInt(arrival.kind);
             std.mem.writeInt(u32, bytes[1..5], arrival.world, .little);
             std.mem.writeInt(i32, bytes[5..9], arrival.x, .little);
             std.mem.writeInt(i32, bytes[9..13], arrival.z, .little);

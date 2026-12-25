@@ -29,6 +29,7 @@ const World = struct {
         const allocator = self.arena.allocator();
         self.arrivals = try .init(allocator, 256, bytes);
         const resources = try records.Resources.init(allocator, io, .{});
+        resources.arrivals[0] = &self.arrivals;
         self.plain = .init(try self.store.openSpace("plain"), resources);
         self.led = .init(try self.store.openSpace("led"), resources);
         self.rows = try self.arrivals.bring(self.plain, .uuid_big, &.{null});
@@ -70,35 +71,15 @@ fn ledKey(lead: u8, subject: u128) [17]u8 {
     return key;
 }
 
-/// What a row was at a time, none for one that is not there: its length and the byte it is made of.
+/// What a row is: its length and the byte it is made of.
 const Value = struct { length: usize, byte: u8 };
-const History = struct {
-    values: std.ArrayList(struct { time: usize, value: ?Value }) = .empty,
-
-    fn add(self: *History, allocator: std.mem.Allocator, time: usize, value: ?Value) !void {
-        try self.values.append(allocator, .{ .time = time, .value = value });
-    }
-
-    /// Whether the row was this at some time since `from`.
-    fn was(self: *const History, value: ?Value, from: usize) bool {
-        var index = self.values.items.len;
-        while (index > 0) {
-            index -= 1;
-            const then = self.values.items[index];
-            if (std.meta.eql(then.value, value)) return true;
-            if (then.time <= from) return false;
-        }
-        return value == null;
-    }
-};
-
 fn valueOf(bytes: []const u8) !Value {
     const byte = if (bytes.len == 0) 0 else bytes[0];
     try std.testing.expect(std.mem.allEqual(u8, bytes, byte));
     return .{ .length = bytes.len, .byte = byte };
 }
 
-test "what arrives holds all that was written before the ask, whatever is written, asked and let go of meanwhile" {
+test "what arrives is what the table holds as it is taken, whatever is written, asked and let go of meanwhile" {
     for (0..24) |seed| {
         var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed });
         defer deterministic.deinit();
@@ -113,14 +94,14 @@ test "what arrives holds all that was written before the ask, whatever is writte
 
         const subjects = 24;
         const lasts = 40;
-        var model: [subjects][lasts]History = @splat(@splat(.{}));
-        var led: [subjects][2]History = @splat(@splat(.{}));
-        const Asked = struct { number: u64, subject: usize, time: usize };
+        var model: [subjects][lasts]?Value = @splat(@splat(null));
+        var led: [subjects][2]?Value = @splat(@splat(null));
+        const Asked = struct { number: u64, subject: usize };
         var asked: std.ArrayList(Asked) = .empty;
         const allocator = world.arena.allocator();
         const bytes = try allocator.alloc(u8, 9000);
         var next: usize = 0;
-        for (1..400) |time| {
+        for (0..400) |_| {
             for (0..random.uintLessThan(usize, 12)) |_| {
                 const subject = random.uintLessThan(usize, subjects);
                 const last = random.uintLessThan(usize, lasts);
@@ -129,23 +110,23 @@ test "what arrives holds all that was written before the ask, whatever is writte
                 if (random.uintLessThan(u8, 4) == 0) {
                     const lead = random.uintLessThan(usize, 2);
                     const byte = random.int(u8);
-                    try led[subject][lead].add(allocator, time, .{ .length = 1, .byte = byte });
+                    led[subject][lead] = .{ .length = 1, .byte = byte };
                     try world.led.put(&ledKey(([2]u8{ 1, 7 })[lead], uuid), &.{byte});
                 } else if (random.uintLessThan(u8, 5) == 0) {
-                    try model[subject][last].add(allocator, time, null);
+                    model[subject][last] = null;
                     try world.plain.put(&plainKey(uuid, @intCast(last)), null);
                 } else {
                     // Some past what a page holds, kept in pages of their own.
                     const length = if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, bytes.len) else random.uintLessThan(usize, 60);
                     @memset(bytes[0..length], random.int(u8));
-                    try model[subject][last].add(allocator, time, try valueOf(bytes[0..length]));
+                    model[subject][last] = try valueOf(bytes[0..length]);
                     try world.plain.put(&plainKey(uuid, @intCast(last)), bytes[0..length]);
                 }
             }
             for (0..random.uintLessThan(usize, 4)) |_| {
                 const subject = random.uintLessThan(usize, subjects);
                 const number = world.arrivals.ask(subject + 1) orelse break;
-                try asked.append(allocator, .{ .number = number, .subject = subject, .time = time });
+                try asked.append(allocator, .{ .number = number, .subject = subject });
             }
             try world.arrivals.send();
             for (0..random.uintLessThan(usize, 20)) |_| _ = world.keeper.?.step(1);
@@ -154,24 +135,20 @@ test "what arrives holds all that was written before the ask, whatever is writte
             world.arrivals.take();
             const first = next;
             while (next < asked.items.len and world.arrivals.arrived(asked.items[next].number)) next += 1;
-            // The last ask for a subject is the one read.
-            for (asked.items[first..next], first..) |expected, at| {
-                const later = for (asked.items[at + 1 .. next]) |other| {
-                    if (other.subject == expected.subject) break true;
-                } else false;
-                if (later) continue;
+            for (asked.items[first..next]) |expected| {
                 const uuid: u128 = expected.subject + 1;
                 var rows = world.rows.rows(uuid, 0);
                 var row = rows.next();
-                for (&model[expected.subject], 0..) |*history, last| {
-                    const here = if (row) |found| std.mem.eql(u8, found.key, &plainKey(uuid, @intCast(last))) else false;
-                    try std.testing.expect(history.was(if (here) try valueOf(row.?.value) else null, expected.time));
-                    if (here) row = rows.next();
+                for (model[expected.subject], 0..) |value, last| {
+                    const wanted = value orelse continue;
+                    try std.testing.expectEqualSlices(u8, &plainKey(uuid, @intCast(last)), row.?.key);
+                    try std.testing.expectEqual(wanted, try valueOf(row.?.value));
+                    row = rows.next();
                 }
                 try std.testing.expectEqual(null, row);
-                for (&led[expected.subject], 0..) |*history, lead| {
+                for (led[expected.subject], 0..) |value, lead| {
                     const found = world.led_rows.row(uuid, lead);
-                    try std.testing.expect(history.was(if (found) |value| try valueOf(value) else null, expected.time));
+                    try std.testing.expectEqual(value, if (found) |held| try valueOf(held) else null);
                 }
             }
             world.arrivals.release();
@@ -260,4 +237,94 @@ test "a subject with more rows than there is room for stops the server" {
     world.arrivals.release();
     std.testing.log_level = .err;
     try std.testing.expectError(error.NoSpace, world.arrivals.now(5));
+}
+
+fn expectLateRowsStayBehind(world: *World, arriving: records.Arriving, subject: u128, keys: [3][]const u8) !void {
+    // The keeper has taken none of it as the last is written: it puts each older row in with the
+    // newer one already known to the answer on its way.
+    try world.plain.put(keys[0], "older");
+    try world.plain.put(keys[1], "older");
+    try world.plain.put(keys[2], null);
+    const number = world.arrivals.ask(subject).?;
+    try world.arrivals.send();
+    try world.plain.put(keys[0], "newer");
+    try world.plain.put(keys[1], null);
+    try world.plain.put(keys[2], "newer");
+    // Taken as soon as it is answered, when the keeper has put in the older rows and not the newer.
+    while (true) {
+        try std.testing.expect(world.keeper.?.step(1));
+        try world.keeper.?.check();
+        world.arrivals.take();
+        if (world.arrivals.arrived(number)) break;
+        world.arrivals.release();
+    }
+    var rows = arriving.rows(subject, 0);
+    for ([_][]const u8{ keys[0], keys[2] }) |key| {
+        const row = rows.next().?;
+        try std.testing.expectEqualSlices(u8, key, row.key);
+        try std.testing.expectEqualStrings("newer", row.value);
+    }
+    try std.testing.expectEqual(null, rows.next());
+    world.arrivals.release();
+}
+
+test "a player's row the keeper puts in late never covers one written after it" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    try world.init(io, 64 * 1024);
+    defer world.deinit();
+    try world.start(io);
+    try expectLateRowsStayBehind(&world, world.rows, 5, .{ &plainKey(5, 0), &plainKey(5, 1), &plainKey(5, 2) });
+}
+
+test "a column's row the keeper puts in late never covers one written after it" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    try world.init(io, 64 * 1024);
+    defer world.deinit();
+    const columns = try world.arrivals.bring(world.plain, .column, &.{null});
+    try world.start(io);
+    const key = Arrivals.columnKey(1, -3, 5);
+    try expectLateRowsStayBehind(&world, columns, Arrivals.column(1, -3, 5), .{ &(key ++ .{0}), &(key ++ .{1}), &(key ++ .{2}) });
+}
+
+test "a column written every tick while it is asked for comes as soon as a quiet one, with the last of it" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 3 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var world: World = undefined;
+    try world.init(io, 64 * 1024);
+    defer world.deinit();
+    const columns = try world.arrivals.bring(world.plain, .column, &.{null});
+    try world.start(io);
+    const at = Arrivals.column(1, -3, 5);
+    const quiet = Arrivals.column(1, -3, 6);
+    _ = world.arrivals.ask(at).?;
+    const last = world.arrivals.ask(quiet).?;
+    try world.arrivals.send();
+    try std.testing.expect(world.arrivals.coming(at) and !world.arrivals.coming(Arrivals.column(1, 5, -3)));
+    for (0..200) |tick| {
+        world.arrivals.take();
+        try std.testing.expect(!world.arrivals.arrived(last));
+        world.arrivals.release();
+        // Its own rows, one of them removed again, and those of a column nobody asked for.
+        for ([_][12]u8{ Arrivals.columnKey(1, -3, 5), Arrivals.columnKey(1, 5, -3) }) |column| {
+            try world.plain.put(&(column ++ .{1}), &.{@intCast(tick)});
+            try world.plain.put(&(column ++ .{2}), &.{9});
+            try world.plain.put(&(column ++ .{2}), null);
+        }
+    }
+    try world.step();
+    world.arrivals.take();
+    try std.testing.expect(world.arrivals.arrived(last) and !world.arrivals.coming(at));
+    try std.testing.expectEqual(@as(@TypeOf(world.arrivals.columnOf(last)), .{ .world = 1, .x = -3, .z = 6 }), world.arrivals.columnOf(last));
+    var rows = columns.rows(at, 0);
+    try std.testing.expectEqualSlices(u8, &.{199}, rows.next().?.value);
+    try std.testing.expectEqual(null, rows.next());
+    var none = columns.rows(quiet, 0);
+    try std.testing.expectEqual(null, none.next());
 }

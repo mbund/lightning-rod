@@ -82,12 +82,13 @@ pub const Queue = struct {
         /// Its events are in memory.
         live: bool = false,
         running: bool = false,
-        /// They changed since it was read or saved.
-        dirty: bool = false,
         count: u32 = 0,
     };
 
-    rows: []Row,
+    /// Known up to the end of the last row ever open.
+    rows: system.Reserved(Row),
+    /// Rows whose events changed since they were read or saved, in the order they first did.
+    dirty: system.IndexSet,
     slots: Pages.Array(Slot),
     free: u32 = none,
     used: u32 = 0,
@@ -103,9 +104,6 @@ pub const Queue = struct {
     /// The place the next event scheduled takes: the tick and a count within it, so that places only
     /// rise though none is saved but with what took it.
     next_order: u64 = 0,
-    /// Some row may be dirty: set with any row's mark, cleared once a checkpoint saved them all, so an
-    /// idle tick's checkpoint looks at no row.
-    any_dirty: bool = false,
 
     const Run = struct { at: u32, end: u32 };
 
@@ -122,33 +120,39 @@ pub const Queue = struct {
 
     pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, rows: usize) !Queue {
         if (rows == 0 or rows > 1 << 24) return error.InvalidConfiguration;
-        const self: Queue = .{
-            .rows = try allocator.alloc(Row, rows),
+        return .{
+            .rows = try .init(allocator, rows),
+            .dirty = try .init(allocator, rows),
             .slots = try .init(allocator, pool),
             .places = try .init(allocator, pool),
             .heaps = .{ try .init(allocator, pool), try .init(allocator, pool) },
             .due = try .init(allocator, pool),
             .runs = try .init(allocator, pool),
         };
-        @memset(self.rows, .{});
-        return self;
+    }
+
+    /// Whether a row's events are in memory.
+    pub fn isOpen(self: *const Queue, row: u32) bool {
+        return row < self.rows.high and self.rows.at(row).live;
     }
 
     /// A column's events are kept from now on, none yet.
     pub fn open(self: *Queue, row: u32, column: Column) void {
-        assert(!self.rows[row].live);
-        self.rows[row] = .{ .column = column, .live = true };
+        assert(!self.isOpen(row));
+        self.rows.fillTo(@as(usize, row) + 1, .{}) catch unreachable;
+        self.rows.at(row).* = .{ .column = column, .live = true };
     }
 
     /// They go from memory, as once they are saved.
     pub fn close(self: *Queue, row: u32) void {
-        assert(self.rows[row].live);
+        assert(self.rows.at(row).live);
         while (self.places.first(rowKey(row))) |found| {
             if (found.key >= rowKey(row + 1)) break;
             self.remove(found.value);
         }
-        assert(self.rows[row].count == 0);
-        self.rows[row] = .{};
+        assert(self.rows.at(row).count == 0);
+        self.rows.at(row).* = .{};
+        self.dirty.remove(row);
     }
 
     /// Whether an event of its kind is scheduled at its block, and not taken to be run.
@@ -161,13 +165,12 @@ pub const Queue = struct {
     pub fn schedule(self: *Queue, row: u32, event: Event, delay: u64) !void {
         try self.restore(row, event, self.now + delay, self.next_order);
         _ = self.takeOrder();
-        self.rows[row].dirty = true;
-        self.any_dirty = true;
+        self.dirty.insert(row);
     }
 
     /// As `schedule`, for an event read back, at its time and place.
     pub fn restore(self: *Queue, row: u32, event: Event, trigger: u64, order: u64) !void {
-        const state = &self.rows[row];
+        const state = self.rows.at(row);
         assert(state.live and std.meta.eql(state.column, Column.of(event.world, event.position)));
         const key = keyOf(row, event);
         if (self.places.get(key) != null) return;
@@ -193,7 +196,7 @@ pub const Queue = struct {
 
     /// Whether a column runs. What came due while it did not is run when it does.
     pub fn setRunning(self: *Queue, row: u32, running: bool) void {
-        const state = &self.rows[row];
+        const state = self.rows.at(row);
         assert(state.live);
         if (state.running == running) return;
         state.running = running;
@@ -322,7 +325,7 @@ pub const Queue = struct {
     /// A column's events, in the order they were scheduled. How many there are, which may be more
     /// than `output` holds.
     pub fn pending(self: *Queue, row: u32, output: []Pending) usize {
-        const state = &self.rows[row];
+        const state = self.rows.at(row);
         if (state.count > output.len) return state.count;
         var count: usize = 0;
         var walk = self.places.range(rowKey(row), rowKey(row + 1));
@@ -340,7 +343,7 @@ pub const Queue = struct {
     }
 
     fn eventOf(self: *const Queue, slot: *const Slot) Event {
-        const column = self.rows[slot.row].column;
+        const column = self.rows.at(slot.row).column;
         return .{
             .world = column.world,
             .position = .{ .x = column.x * 16 + @as(i32, slot.cell & 15), .y = @as(i32, slot.cell >> 8) - y_offset, .z = column.z * 16 + @as(i32, slot.cell >> 4 & 15) },
@@ -359,11 +362,10 @@ pub const Queue = struct {
     fn remove(self: *Queue, index: u32) void {
         const slot = self.slots.at(index);
         if (slot.heap != none) self.heapRemove(slot.scheduler, slot.heap);
-        const state = &self.rows[slot.row];
+        const state = self.rows.at(slot.row);
         assert(self.places.remove(keyOf(slot.row, self.eventOf(slot))).? == index);
         state.count -= 1;
-        state.dirty = true;
-        self.any_dirty = true;
+        self.dirty.insert(slot.row);
         slot.heap = self.free;
         self.free = index;
         self.used -= 1;
@@ -595,7 +597,7 @@ const Driven = struct {
                     try testing.expectEqual(count, queue.takeDue(scheduler, got[0..limit]));
                     try testing.expectEqualSlices(Event, expected[0..count], got[0..count]);
                     self.limited += @intFromBool(count == limit and limit > 0);
-                    for (got[0..count]) |event| for (model.live, 0..) |_, at| if (queue.rows[at].live and std.meta.eql(queue.rows[at].column, Column.of(event.world, event.position))) {
+                    for (got[0..count]) |event| for (model.live, 0..) |_, at| if (queue.isOpen(@intCast(at)) and std.meta.eql(queue.rows.at(at).column, Column.of(event.world, event.position))) {
                         try testing.expect(!queue.scheduled(@intCast(at), event));
                     };
                 }
