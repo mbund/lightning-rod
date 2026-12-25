@@ -23,7 +23,6 @@ pub const occupancy = @import("occupancy.zig");
 
 const Cache = records.CacheFor(Backend);
 const Backend = struct {
-    pub const write_batch_size = records.Table.write_batch_size;
     store: ChunkStore,
 
     pub fn putBatch(self: *Backend, writes: []const records.Write) !void {
@@ -500,7 +499,7 @@ pub const Chunks = struct {
             .clients = try allocator.alloc(ClientState, configuration.clients),
             .budgeted = configuration.edit_sections + configuration.simulation_sections,
             .edit_sections = configuration.edit_sections,
-            .cache = try Cache.init(allocator, io, .{ .store = try ChunkStore.allocate(allocator, io, deps.storage, configuration.cache_groups, deps.metrics, deps.record_workspaces.resources, .{
+            .cache = try Cache.init(allocator, .{ .store = try ChunkStore.allocate(allocator, io, deps.storage, configuration.cache_groups, deps.metrics, deps.record_workspaces.resources, .{
                 .side = configuration.storage_group_side,
             }) }, .{
                 .metrics = deps.metrics,
@@ -508,7 +507,6 @@ pub const Chunks = struct {
                 .slots = configuration.cache_sections,
                 .key_bytes = 16,
                 .value_bytes = std.mem.alignForward(usize, encoding.maximum_decoded_bytes, 64),
-                .codec = .{ .encode = encoding.encode },
             }),
             .observers = try allocator.alloc(Observer, configuration.observers),
             .ready_observers = try allocator.alloc(*Bell, configuration.observers),
@@ -910,7 +908,7 @@ pub const Chunks = struct {
             }
             while (true) {
                 var victims: [batch]Cache.Lease = undefined;
-                const reservation = try self.cache.reserveMany(slices[0..count], cached[0..count], &victims, self.cache.entries.len);
+                const reservation = try self.cache.reserveMany(slices[0..count], cached[0..count], &victims);
                 switch (reservation) {
                     // Every lease and every section generated for a preparation counts against a
                     // budget, and budgets fit the cache.
@@ -1531,7 +1529,7 @@ pub const Chunks = struct {
         defer state.held -= fresh;
         while (true) {
             var victims: [192]Cache.Lease = undefined;
-            switch (try self.cache.reserveMany(slices[0..count], leases[0..count], &victims, self.cache.entries.len)) {
+            switch (try self.cache.reserveMany(slices[0..count], leases[0..count], &victims)) {
                 // Budgets fit the cache, so only loads and generation in flight block.
                 // The batch returns and tries again on the next wake.
                 .blocked => {

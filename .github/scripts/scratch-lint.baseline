@@ -60,7 +60,6 @@ protocol_encoding/src/scan.zig	var frames: [128]Frame = undefined;
 protocol_encoding/src/scan.zig	var variables: [256]Variable = undefined;
 protocols/src/lib.zig	var canonical_buffer: [128]u8 = undefined;
 protocols/src/lib.zig	var wire_buffer: [128]u8 = undefined;
-records/src/cache.zig	var victims: [192]Lease = undefined;
 reload/src/fields.zig	var buffer: [128]u8 = undefined;
 replication/src/region_debug.zig	var nbt: [243]u8 = undefined;
 replication/src/region_debug.zig	var text: [240]u8 = undefined;

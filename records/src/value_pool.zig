@@ -1,34 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-pub const Fixed = struct {
-    pub fn slots(capacity: usize) !usize {
-        return capacity;
-    }
-
-    pub fn bytes(capacity: usize, maximum: usize) !usize {
-        return std.math.mul(usize, capacity, maximum);
-    }
-
-    pub fn init(_: std.mem.Allocator, _: usize, _: usize) !Fixed {
-        return .{};
-    }
-
-    pub fn deinit(_: *Fixed, _: std.mem.Allocator) void {}
-
-    pub fn reserve(_: *Fixed, _: usize, _: usize) bool {
-        return true;
-    }
-
-    pub fn release(_: *Fixed, _: usize) void {}
-
-    pub fn shrink(_: *Fixed, _: usize, _: usize) void {}
-
-    pub fn buffer(_: *const Fixed, storage: []u8, maximum: usize, index: usize) []u8 {
-        return storage[index * maximum ..][0..maximum];
-    }
-};
-
 pub const Pool = struct {
     const leaves = 16;
     const levels = std.math.log2_int(usize, leaves) + 1;
@@ -40,7 +12,6 @@ pub const Pool = struct {
     available_roots: []usize,
     root_bytes: usize,
     used_bytes: usize = 0,
-    peak_bytes: usize = 0,
 
     pub fn slots(capacity: usize) !usize {
         return std.math.mul(usize, capacity, leaves);
@@ -69,12 +40,6 @@ pub const Pool = struct {
         return .{ .nodes = nodes, .blocks = blocks, .available_roots = available_roots, .root_bytes = root_bytes };
     }
 
-    pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
-        allocator.free(self.nodes);
-        allocator.free(self.blocks);
-        allocator.free(self.available_roots);
-    }
-
     pub fn reserve(self: *Pool, index: usize, minimum: usize) bool {
         assert(minimum <= self.root_bytes);
         if (self.blocks[index] != absent) {
@@ -95,7 +60,6 @@ pub const Pool = struct {
             self.nodes[node] = .used;
             self.blocks[index] = node;
             self.used_bytes += self.blockBytes(node);
-            self.peak_bytes = @max(self.peak_bytes, self.used_bytes);
             self.updateRoot(root);
             return true;
         }
