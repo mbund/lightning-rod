@@ -117,7 +117,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
     });
     const Network = sessions.Network(protocol_set.Endpoint, @TypeOf(routing), IslandRouter);
     var endpoint_configurations: [plugins.len]Network.EndpointConfiguration = undefined;
-    for (&endpoint_configurations, 0..) |*endpoint, index| endpoint.* = .{ .id = @fromBackingInt(@intCast(index)), .connections = config.connections, .page_bytes = 128 * 1024, .output = &endpoints[index] };
+    for (&endpoint_configurations, 0..) |*endpoint, index| endpoint.* = .{ .id = @fromBackingInt(@intCast(index)), .connections = config.connections, .output = &endpoints[index] };
     var network_registry = try lightning_rod.metrics.Registry.init(allocator, init.io, .{});
     defer network_registry.deinit();
     const network = try Network.init(init.io, .{
