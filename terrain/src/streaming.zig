@@ -610,20 +610,25 @@ pub const Streaming = struct {
         choosing.ask_count = 0;
     }
 
+    fn sendColumns(self: *Streaming) !void {
+        const choices = self.choosing.list(self.batch_max);
+        if (choices.len == 0) return;
+        self.askForLight(choices);
+        try self.repairBehind(choices);
+        for (self.sendChosen(choices)) |*line| self.followLight(line);
+    }
+
     /// What each may be sent of what is here. Without room for it nothing is marked sent, and it all
     /// goes in a tick to come.
-    fn sendColumns(self: *Streaming) !void {
+    fn sendChosen(self: *Streaming, choices: []const Choice) []const Line {
         const choosing = &self.choosing;
         const service = self.deps.sessions;
-        const choices = choosing.list(self.batch_max);
-        if (choices.len == 0) return;
-        try self.repairBehind(choices);
         const going, const playing = self.chooseGoing(choices);
-        if (going.len == 0) return;
+        if (going.len == 0) return &.{};
         defer for (self.batch_players[0..playing]) |player| {
             self.batch_sizes[player] = 0;
         };
-        if (!service.hasRoomFor(batchContent(going.len, playing))) return;
+        if (!service.hasRoomFor(batchContent(going.len, playing))) return &.{};
         const lines = self.gatherLines(going);
         const out = service.beginChunks();
         defer out.end();
@@ -648,15 +653,47 @@ pub const Streaming = struct {
             choosing.senders[player].sent(size);
         }
         self.counts.columns.add(going.len);
+        return lines;
     }
 
-    /// Of what was chosen, what is current. How many each player gets is counted.
+    /// Light that changed since a frame was read follows it in the same tick, to whoever was sent it.
+    /// It is in memory (`askForLight`).
+    fn followLight(self: *Streaming, line: *const Line) void {
+        const entry = &self.choosing.slots[line.slot];
+        const column = entry.column;
+        const sections = entry.changed.light;
+        if (sections[0] | sections[1] == 0) return;
+        var count: usize = 0;
+        var going = line.first;
+        while (going != none) : (going = self.next_recipient[going]) {
+            // Every section its client now holds light of, seen or not.
+            self.light_targets[count] = .{ .player = self.going[going].player, .occluded = ~line.chunk.light.disclosure };
+            count += 1;
+        }
+        const targets = self.light_targets[0..count];
+        var light: memory_light.Sections = undefined;
+        assert(self.deps.lighting.storedLight(column.world, column.x, column.z, &light));
+        self.sendLight(column, sections, self.preparing.frames[line.slot].count + 2, &light, targets);
+    }
+
+    /// Columns whose light changed since and is not in memory are read again with it, as nothing could
+    /// follow them.
+    fn askForLight(self: *Streaming, choices: []const Choice) void {
+        for (choices) |choice| {
+            const entry = &self.choosing.slots[choice.slot];
+            if (!entry.landed or entry.changed.light[0] | entry.changed.light[1] == 0) continue;
+            var light: memory_light.Sections = undefined;
+            if (!self.deps.lighting.storedLight(entry.column.world, entry.column.x, entry.column.z, &light)) self.askAgain(choice.slot, true);
+        }
+    }
+
+    /// Of what was chosen, what can go. How many each player gets is counted.
     fn chooseGoing(self: *Streaming, choices: []const Choice) struct { []Choice, usize } {
         var count: usize = 0;
         var playing: usize = 0;
         for (choices) |choice| {
             const entry = &self.choosing.slots[choice.slot];
-            if (!entry.landed or !entry.changed.current()) continue;
+            if (!entry.landed or entry.changed.stale()) continue;
             if (self.batch_sizes[choice.player] == 0) {
                 self.batch_players[playing] = choice.player;
                 playing += 1;
@@ -821,14 +858,14 @@ pub const Streaming = struct {
 
     // Frames that landed behind.
 
-    /// Makes current the frames about to go that the tick changed since, whoever waited longest
+    /// Makes again the frames about to go whose blocks the tick changed since, whoever waited longest
     /// first, as many as a tick has time for. The others go in a tick to come.
     fn repairBehind(self: *Streaming, choices: []const Choice) !void {
         const choosing = &self.choosing;
         var count: usize = 0;
         for (choices) |choice| {
             const entry = &choosing.slots[choice.slot];
-            if (entry.changed.current() or entry.seen == choosing.tick) continue;
+            if (!entry.changed.stale() or entry.seen == choosing.tick) continue;
             entry.seen = choosing.tick;
             self.behind[count] = choice.slot;
             count += 1;
@@ -858,24 +895,20 @@ pub const Streaming = struct {
         return choosing.slots[a].asked < choosing.slots[b].asked;
     }
 
-    /// Makes a slot's frame again of the blocks and light in memory. What is not in memory has it
-    /// read again. False without room for it in the block.
+    /// Makes a slot's frame again of the blocks and light in memory. The light is there
+    /// (`askForLight`), and blocks that are not have it read again. False without room for it in the
+    /// block.
     fn repairSlot(self: *Streaming, slot: u32, block: *parcel.Block, room: *usize) !bool {
         const entry = &self.choosing.slots[slot];
         const frame = &self.preparing.frames[slot];
         const column = entry.column;
-        const relit = entry.changed.light[0] | entry.changed.light[1] != 0;
         var blocks: repairing.Blocks = .{};
         if (!self.blocksOf(column, frame.count, &blocks)) {
-            // The frame kept may have its light behind for good, as nothing makes it again unasked.
-            self.askAgain(slot, entry.lit or relit);
+            self.askAgain(slot, entry.lit);
             return true;
         }
         var light: memory_light.Sections = undefined;
-        if (relit and !self.deps.lighting.storedLight(column.world, column.x, column.z, &light)) {
-            self.askAgain(slot, true);
-            return true;
-        }
+        if (entry.changed.light[0] | entry.changed.light[1] != 0) assert(self.deps.lighting.storedLight(column.world, column.x, column.z, &light));
         const frames = &self.deps.sessions.log.frames;
         const bytes = try self.repair.make(frames.whole(frame.bytes, self.frame_bytes), entry.changed, &blocks, &light);
         const view = try self.reader.decode(bytes);
@@ -904,7 +937,6 @@ pub const Streaming = struct {
         frame.light_version = null;
         frame.light = data.masks;
         frame.light_top = data.fullSkyTop();
-        frame.trailing = false;
         entry.changed = .{};
         self.dropFrame(slot);
         frame.block = block;
@@ -1175,11 +1207,7 @@ pub const Streaming = struct {
         while (first < targets.len) {
             var end = first + 1;
             while (end < targets.len and targets[end].occluded == targets[first].occluded) end += 1;
-            self.sendLight(at, sections, count, &light, targets[first..end]) catch |err| {
-                // They are sent all of it with the column.
-                std.log.warn("event=light_update_failed world={d} x={d} z={d} reason={t}", .{ world, x, z, err });
-                for (targets[first..end]) |target| self.owe(target.player, at);
-            };
+            self.sendLight(column, sections, count, &light, targets[first..end]);
             first = end;
         }
     }
@@ -1188,8 +1216,17 @@ pub const Streaming = struct {
         return if (a.occluded != b.occluded) a.occluded < b.occluded else a.player < b.player;
     }
 
-    /// Sections of a column's light to players the same of its sections are hidden from.
-    fn sendLight(self: *Streaming, at: Position, sections: [2]u32, count: usize, light: *const memory_light.Sections, to: []const LightTarget) !void {
+    /// Sections of a column's light to players the same of its sections are hidden from. Without room
+    /// for it they are owed it, and are sent all of it with the column.
+    fn sendLight(self: *Streaming, column: Column, sections: [2]u32, count: usize, light: *const memory_light.Sections, to: []const LightTarget) void {
+        const at: Position = .{ .x = column.x, .z = column.z };
+        self.writeLight(at, sections, count, light, to) catch |err| {
+            if (err != error.NoRoom) std.log.warn("event=light_update_failed world={d} x={d} z={d} reason={t}", .{ column.world, at.x, at.z, err });
+            for (to) |target| self.owe(target.player, at);
+        };
+    }
+
+    fn writeLight(self: *Streaming, at: Position, sections: [2]u32, count: usize, light: *const memory_light.Sections, to: []const LightTarget) !void {
         const occluded = to[0].occluded;
         const selection = (~occluded << 1 | 1 | @as(u32, 1) << @intCast(count - 1)) & (sections[0] | sections[1]) & ((@as(u32, 1) << @intCast(count)) - 1);
         // All of it is hidden from them. Showing it sends its light.
@@ -1221,7 +1258,11 @@ pub const Streaming = struct {
             selected.* &= ~kept.*;
         }
         data.retained = retained;
-        try self.deps.packets.fanout(lighting.writeUpdate, self.targets[0..to.len], .{ at.x, at.z, data }, light_update_header + data.encodedSize(), self.delivered[0..to.len]);
+        const bytes = light_update_header + data.encodedSize();
+        // One packet for each protocol among them. Whoever it had no room for would be cut off.
+        const written = @min(to.len, protocol_wires.len);
+        if (!self.deps.sessions.hasRoomFor(.{ .packets = written, .recipients = to.len, .bytes = written * bytes })) return error.NoRoom;
+        try self.deps.packets.fanout(lighting.writeUpdate, self.targets[0..to.len], .{ at.x, at.z, data }, bytes, self.delivered[0..to.len]);
         for (to) |target| self.light_receipts.apply(self.choosing.index(target.player, at), update);
     }
 
