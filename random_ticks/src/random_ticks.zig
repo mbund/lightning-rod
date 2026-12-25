@@ -214,10 +214,6 @@ pub const RandomTicks = struct {
     cursor: u64 = 0,
     /// The blocks' pool ran out under a section that came to act: its owner's budget is too small.
     overflow: bool = false,
-    /// By world, the shape of its columns, for the terrain thread counting every column the store
-    /// holds, until it has.
-    saved_shapes: []?chunks.topology.Shape,
-    counting_saved: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*RandomTicks {
         if (config.speed == 0 or config.requests == 0) return error.InvalidConfiguration;
@@ -239,11 +235,7 @@ pub const RandomTicks = struct {
             .recounting = try allocator.alloc(u32, columns),
             .workspace = try allocator.create(layer.Workspace),
             .answer_masks = try allocator.create([sections_max]chunks.topology.Mask),
-            .saved_shapes = try allocator.alloc(?chunks.topology.Shape, deps.worlds.entries.len),
         };
-        // A world imported, or counted under other rules, has no records that hold: every column
-        // of it is counted once in the background, not as players first reach it.
-        try self.topology.countSaved(allocator, self.saved_shapes.len);
         try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         // A tick takes at most every answer asked for.
         deps.inputs.reserve(config.requests);
@@ -400,7 +392,6 @@ pub const RandomTicks = struct {
         try self.deps.world_blocks.write();
         self.followDomains();
         try self.collect();
-        self.allowSaved();
         // Edits since the last tick, by anyone, before the first hit.
         try self.recount();
         const start = self.tick_count * self.config.speed;
@@ -460,21 +451,6 @@ pub const RandomTicks = struct {
         }
         std.mem.copyForwards(u32, self.unasked[0 .. self.unasked_count - begin], self.unasked[begin..self.unasked_count]);
         self.unasked_count -= begin;
-    }
-
-    /// Lets the terrain thread count as many of the store's columns in the background this tick as
-    /// may be asked for at once, so the background never costs it more in a tick than columns
-    /// entering the domain may. Columns asked for go first.
-    fn allowSaved(self: *RandomTicks) void {
-        if (!self.counting_saved) return;
-        @memset(self.saved_shapes, null);
-        for (self.deps.worlds.all()) |world| {
-            if (world.id >= self.saved_shapes.len) continue;
-            const count = world.dimension.sectionCount();
-            if (count == 0 or count > sections_max) continue;
-            self.saved_shapes[world.id] = .{ .minimum = world.dimension.minimumSection(), .count = @intCast(count) };
-        }
-        self.counting_saved = self.topology.allowSaved(self.config.requests, self.saved_shapes);
     }
 
     /// Whether an answer is taken as what acts in its column.

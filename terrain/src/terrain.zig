@@ -16,11 +16,10 @@ pub const Terrain = struct {
 
     /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
     /// the tick: blocks generated, the chunk store's own work, the producer's steps, the frames and
-    /// views the tick asked for, then the columns it asked for read, blocks and light. Last, saved
-    /// columns counted in the background, only in a pass where nothing else had work, so the count
-    /// never stands before a frame. The part takes one at a time, but for the blocks generated, which
-    /// are the workers'. A test may take them all, and run the tick between any two.
-    pub const Step = enum { generate, chunks, copy, solve, publish, prepare, columns, count };
+    /// views the tick asked for, then the columns it asked for read, blocks and light. The part takes
+    /// one at a time, but for the blocks generated, which are the workers'. A test may take them all,
+    /// and run the tick between any two.
+    pub const Step = enum { generate, chunks, copy, solve, publish, prepare, columns };
 
     pub fn start(self: *Terrain) void {
         self.chunks.attach();
@@ -35,11 +34,7 @@ pub const Terrain = struct {
 
     /// A whole pass where workers generate.
     pub fn pass(self: *Terrain) !void {
-        var progressed = false;
-        for (std.enums.values(Step)[1..]) |which| {
-            if (which == .count and progressed) continue;
-            progressed = try self.step(which) or progressed;
-        }
+        for (std.enums.values(Step)[1..]) |which| _ = try self.step(which);
     }
 
     /// One step. Whether it did anything, as what makes the terrain thread run another pass.
@@ -57,7 +52,6 @@ pub const Terrain = struct {
             .publish => try preparing.produce(.publish),
             .prepare => try preparing.prepare(),
             .columns => self.streaming.deps.lighting.readColumns(),
-            .count => try self.chunks.countSaved(),
         };
     }
 
@@ -94,8 +88,7 @@ pub const Terrain = struct {
             self.again = false;
             self.progressed = false;
         }
-        const which = steps[self.next];
-        if (which != .count or !self.progressed) self.progressed = try self.step(which) or self.progressed;
+        self.progressed = try self.step(steps[self.next]) or self.progressed;
         self.next = (self.next + 1) % steps.len;
         // A step may leave work for one before it, so a pass that did anything is followed by another,
         // and none has to ring. What only waits did nothing, and whoever ends the wait rings.

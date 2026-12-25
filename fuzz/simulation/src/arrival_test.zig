@@ -22,9 +22,7 @@ fn tick(running: *Server, index: usize) !usize {
     var passes: usize = 1;
     while (true) : (passes += 1) {
         var progressed = try generation.processBatch(running.io) != 0;
-        for (std.enums.values(@TypeOf(running.terrain).Step)) |step| {
-            if (step != .count) progressed = try running.terrain.step(step) or progressed;
-        }
+        for (std.enums.values(@TypeOf(running.terrain).Step)) |step| progressed = try running.terrain.step(step) or progressed;
         if (!progressed and generation.queued_count == 0) break;
     }
     while (running.keeper.step(64)) {}

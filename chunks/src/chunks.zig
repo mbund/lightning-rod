@@ -1167,39 +1167,6 @@ pub const Chunks = struct {
         return answered;
     }
 
-    /// Terrain thread, in a pass where nothing else had work. A batch of the store's columns for
-    /// each topology, as far as its budget lets. Whether it looked at any, after which
-    /// terrain takes another pass, where everything else goes first again.
-    pub fn countSaved(self: *Chunks) !bool {
-        assert(self.ownsCurrentThread());
-        var counted = false;
-        var cursor = self.topologies;
-        while (cursor) |queue| : (cursor = queue.next) counted = try self.countSavedOf(queue) or counted;
-        return counted;
-    }
-
-    /// Terrain thread. A batch of the columns the store holds, as far as the topology's budget
-    /// lets, counted as asked columns are and saved, unless their records hold. Nothing is
-    /// answered. Whether it looked at any.
-    fn countSavedOf(self: *Chunks, queue: *topology.Topology) !bool {
-        const most = queue.takeSaved(topology.batch_max);
-        if (most == 0) return false;
-        var found: [topology.batch_max]Light.Column = undefined;
-        var cursor: records.ScanCursor = .{ .after = &queue.saved.after, .after_len = queue.saved.after_len };
-        const scanned = try self.cache.backend.store.savedColumns(&cursor, found[0..most]);
-        queue.saved.after_len = cursor.after_len;
-        if (!scanned.more) queue.finishSaved();
-        var columns: [topology.batch_max]topology.Column = undefined;
-        var count: usize = 0;
-        for (found[0..scanned.count]) |column| {
-            const shape = queue.savedShape(column.world) orelse continue;
-            columns[count] = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = shape.minimum, .count = shape.count };
-            count += 1;
-        }
-        if (count != 0) try self.countColumns(queue, columns[0..count], queue.found[0..count]);
-        return scanned.count != 0;
-    }
-
     /// Terrain thread. Answers columns from their layer records, or finds what acts from the
     /// sections around them, and saves that when nothing around them is edited in memory only.
     fn countColumns(self: *Chunks, queue: *topology.Topology, columns: []const topology.Column, answers: []topology.Answer) !void {

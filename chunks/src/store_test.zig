@@ -351,13 +351,6 @@ test "a block changed on a face changes the revision of the column across it, an
     try store.putBatch(&.{.{ .key = &east, .value = sectionWith(7 * 256 + 9 * 16, &buffer) }});
     const facing = try revisionsOf(&store, 0);
     try std.testing.expect(facing[4] != far[4] and facing[5] != far[5]);
-    // Only the two columns written are saved, whatever the writes beside others recorded.
-    var after: [64]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after };
-    var saved: [4]light.Column = undefined;
-    const scanned = try store.savedColumns(&cursor, &saved);
-    try std.testing.expectEqual(@as(usize, 2), scanned.count);
-    try std.testing.expect(!scanned.more);
 }
 
 const count = 12;

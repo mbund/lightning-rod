@@ -209,3 +209,32 @@ test "rows of a run that crashed stand for its still ticks up to the crash and n
     // As old as they were at the crash, though their rows were written before it.
     try comeBack(allocator, io, &counters, &left);
 }
+
+test "a server nobody joins has no work for terrain, however much land it holds" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 4 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var counters: [3]u64 = @splat(0);
+    {
+        // The land around a player is made and kept.
+        var running: Server = undefined;
+        try running.open(allocator, io, setup, 1, .idle, path, .fresh, false);
+        errdefer running.crash();
+        for (0..100) |index| try tick(&running, &counters, index);
+        running.close();
+    }
+    var running: Server = undefined;
+    try running.open(allocator, io, setup, 0, .idle, path, .fresh, false);
+    defer running.close();
+    for (0..20) |index| {
+        try server.advance(running.simulation, running.service, running.handles, running.payloads[index % 2], .idle, &counters[0], &counters[1], &counters[2]);
+        for (std.enums.values(@TypeOf(running.terrain).Step)) |which| {
+            // The first tick begins what a server has begun once.
+            const worked = try running.terrain.step(which);
+            try std.testing.expect(!worked or index == 0);
+        }
+        while (running.keeper.step(64)) {}
+        try running.keeper.check();
+    }
+}
