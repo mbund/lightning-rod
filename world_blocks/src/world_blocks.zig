@@ -20,6 +20,8 @@ const domains_module = @import("domains").domains;
 const Worlds = @import("worlds").Worlds;
 const BlockProperties = @import("block_properties").BlockProperties;
 const world_light = @import("lighting").world_light;
+const EntityData = @import("entity_data.zig").EntityData;
+const Columns = @import("domains").columns.Columns;
 
 const assert = std.debug.assert;
 const Domains = domains_module.Domains;
@@ -151,6 +153,8 @@ pub const WorldBlocks = struct {
         digests: *lightning_rod.Digests,
         /// Columns come from the terrain thread when they come: each tick records which it took.
         inputs: *lightning_rod.Inputs,
+        /// Block entities' data comes into memory with its column. Without it the store is read.
+        columns: ?*Columns = null,
         /// The pages of the process, shared with whatever else draws on them.
         memory: ?*lightning_rod.Memory = null,
     };
@@ -237,6 +241,7 @@ pub const WorldBlocks = struct {
     /// Block entities whose blocks went, whose data goes from the store once the set is done.
     removals: [chunks.Chunks.block_entity_batch_max]Removal = undefined,
     removal_count: usize = 0,
+    entity_data: ?*EntityData = null,
     /// Writing block entity data, of which the store tells this.
     storing: bool = false,
     /// Every block set and every block entity's data written, in order, hashed one after another:
@@ -331,6 +336,7 @@ pub const WorldBlocks = struct {
         // It reads only what is not in memory, where nothing waits to be written.
         self.client.settles = false;
         deps.domains.beforeMoving(.init(WorldBlocks, self, finish));
+        if (deps.columns) |columns| self.entity_data = try .init(allocator, deps.chunks, columns, deps.memory);
         return self;
     }
 
@@ -552,13 +558,37 @@ pub const WorldBlocks = struct {
     }
 
     /// Reads what block entities of a world were last set to send clients, in order, as
-    /// `chunks.Chunks.blockEntities` does: null where a block holds none.
+    /// `chunks.Chunks.blockEntities` does: null where a block holds none. From memory in a column
+    /// loaded.
     pub fn data(self: *WorldBlocks, world: u32, positions: []const chunks.Position, output: *chunks.Chunks.DataRead) !void {
         try self.flushRemovals();
-        for (positions) |position| {
-            if (self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) == null) self.countOutside(.data, world, position);
+        const held = self.entity_data orelse return self.deps.chunks.blockEntities(world, positions, output);
+        output.used = 0;
+        for (positions, output.values, output.complete) |position, *value, *complete| {
+            const room = output.bytes[output.used..];
+            complete.* = true;
+            value.* = switch (held.read(world, position, room)) {
+                .bytes => |bytes| bytes,
+                .none => null,
+                .larger => larger: {
+                    if (output.used == 0) return error.BufferTooSmall;
+                    complete.* = false;
+                    break :larger null;
+                },
+                .away => away: {
+                    self.countOutside(.data, world, position);
+                    var one: [1]?[]const u8 = undefined;
+                    var read_: chunks.Chunks.DataRead = .{ .bytes = room, .values = &one, .complete = complete[0..1] };
+                    self.deps.chunks.blockEntities(world, &.{position}, &read_) catch |err| {
+                        if (err != error.BufferTooSmall or output.used == 0) return err;
+                        complete.* = false;
+                        break :away null;
+                    };
+                    break :away one[0];
+                },
+            };
+            if (value.*) |bytes| output.used += bytes.len;
         }
-        try self.deps.chunks.blockEntities(world, positions, output);
     }
 
     fn removeData(self: *WorldBlocks, world: u32, position: chunks.Position, state: u16) !void {
@@ -598,6 +628,7 @@ pub const WorldBlocks = struct {
         self.storing = true;
         defer self.storing = false;
         try self.deps.chunks.setBlockEntities(world, writes);
+        if (self.entity_data) |held| for (writes) |stored| try held.set(world, stored.position, stored.bytes);
     }
 
     fn hashEdit(self: *WorldBlocks, world: u32, position: chunks.Position, state: u16) void {
@@ -973,6 +1004,7 @@ pub const WorldBlocks = struct {
     pub fn close(self: *WorldBlocks, _: *lightning_rod.Closing) void {
         const outside = self.outside;
         if (outside.reads + outside.edits + outside.data != 0) std.log.warn("event=blocks_outside_total reads={d} edits={d} data={d}", .{ outside.reads, outside.edits, outside.data });
+        if (self.entity_data) |held| held.close();
         self.pool.leave();
     }
 

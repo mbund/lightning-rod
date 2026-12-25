@@ -232,10 +232,10 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(WorldBorder, WorldBorder.Configuration{}),
     lightning_rod.plugin.configured(PlayerStates, PlayerStates.Configuration{}),
     lightning_rod.plugin.configured(Domains, Domains.Configuration{}),
-    // The blocks of what the domains reach, in memory before anything ticks in them.
-    lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .blocks_of = game_data.registry.block_state_to_block }),
     // What the store keeps of a column, for whoever keeps something by column, all of whom follow.
     lightning_rod.plugin.configured(Columns, .{}),
+    // The blocks of what the domains reach, in memory before anything ticks in them.
+    lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .blocks_of = game_data.registry.block_state_to_block }),
     lightning_rod.plugin.configured(EntityColumns, .{}),
     lightning_rod.plugin.configured(Ticks, Ticks.Configuration{}),
     lightning_rod.plugin.configured(RandomTicks.Registry, RandomTicks.Registry.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),
@@ -305,7 +305,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Containers, Containers.Configuration{}),
     // The kinds of container, each registering its menu and how it ticks.
     lightning_rod.plugin.configured(Chests, .{}),
-    lightning_rod.plugin.configured(FurnaceBlocks, FurnaceBlocks.Configuration{}),
+    lightning_rod.plugin.configured(FurnaceBlocks, .{}),
     lightning_rod.plugin.configured(CraftingTables, .{}),
     // Before terrain, which sizes what it reads by what campfires send.
     lightning_rod.plugin.configured(Campfires, Campfires.Configuration{}),

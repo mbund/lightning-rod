@@ -8,7 +8,6 @@ const state_names = @import("vanilla_content").state_names;
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
 const records = @import("records");
-const metrics = @import("metrics");
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -27,6 +26,9 @@ const Experience = @import("vanilla_survival").experience.Experience;
 const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
+const Columns = @import("domains").columns.Columns;
+const Column = @import("domains").domains.Column;
+const Domains = @import("domains").domains.Domains;
 
 const assert = std.debug.assert;
 
@@ -64,7 +66,7 @@ pub const State = struct {
         return self;
     }
 
-    pub fn encode(self: State, bytes: []u8) void {
+    pub fn encode(self: State, bytes: []u8) []const u8 {
         assert(bytes.len >= encoded_bytes and self.burn_left <= self.burn_total and self.cook <= self.duration);
         assert(self.active);
         bytes[0] = 3;
@@ -75,6 +77,49 @@ pub const State = struct {
         std.mem.writeInt(i32, bytes[17..21], self.input, .little);
         std.mem.writeInt(u64, bytes[21..29], @bitCast(self.source), .little);
         @memcpy(bytes[29..61], &self.recipe);
+        return bytes[0..encoded_bytes];
+    }
+};
+
+/// What a furnace cooked by one recipe since its result was last taken, a row of its own: its key
+/// is the furnace's, then what `recipeKey` gives.
+pub const Earned = struct {
+    /// How often, and for how many of those the recipe's own experience counts.
+    count: u32 = 0,
+    declared: u32 = 0,
+    /// The experience of the others.
+    experience: f64 = 0,
+
+    pub const encoded_len = 16;
+
+    pub fn decode(bytes: []const u8) !Earned {
+        if (bytes.len != encoded_len) return error.CorruptFurnace;
+        const self: Earned = .{
+            .count = std.mem.readInt(u32, bytes[0..4], .little),
+            .declared = std.mem.readInt(u32, bytes[4..8], .little),
+            .experience = @bitCast(std.mem.readInt(u64, bytes[8..16], .little)),
+        };
+        if (self.declared > self.count or !std.math.isFinite(self.experience) or self.experience < 0) return error.CorruptFurnace;
+        return self;
+    }
+
+    pub fn encode(self: Earned) [encoded_len]u8 {
+        var bytes: [encoded_len]u8 = undefined;
+        std.mem.writeInt(u32, bytes[0..4], self.count, .little);
+        std.mem.writeInt(u32, bytes[4..8], self.declared, .little);
+        std.mem.writeInt(u64, bytes[8..16], @bitCast(self.experience), .little);
+        return bytes;
+    }
+
+    /// The key of the row, as a number.
+    pub fn key(furnace: Key, recipe: [32]u8) u256 {
+        return @as(u256, furnace.place()) << 128 | std.mem.readInt(u128, recipe[0..16], .big);
+    }
+
+    pub fn keyBytes(number: u256) [32]u8 {
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, number, .big);
+        return bytes;
     }
 };
 
@@ -120,9 +165,7 @@ pub const Menu = struct {
 
 pub const FurnaceBlocks = struct {
     pub const id = "minecraft:furnace_blocks";
-    pub const Configuration = struct {
-        reward_records: usize = 64,
-    };
+    pub const Configuration = struct {};
     pub const Dependencies = struct {
         containers: *Containers,
         furnaces: *Furnaces,
@@ -133,7 +176,7 @@ pub const FurnaceBlocks = struct {
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
         experience: *Experience,
-        metrics: *metrics.Registry,
+        columns: *Columns,
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
     };
@@ -150,21 +193,21 @@ pub const FurnaceBlocks = struct {
     menu: Menu,
     /// The furnace item, which the book shows furnace recipes made at.
     station: u32,
-    /// Lit furnaces' records, by place.
-    table: records.Table,
-    rewards: records.Cache,
+    /// What furnaces of the columns loaded cooked, by furnace, then recipe.
+    earned: lightning_rod.system.Sorted(Containers.Pages, u256, Earned),
+    earned_table: records.Table = undefined,
+    earned_rows: records.Arriving = undefined,
     content_memory: std.heap.ArenaAllocator,
     reward_amounts: []i32,
     reward_ids: [][32]u8,
-    /// The rewards by the id each name hashes to.
-    reward_index: lightning_rod.system.Lookup([32]u8) = .{},
+    /// The rewards by the first half of the id each name hashes to.
+    reward_index: lightning_rod.system.Lookup([16]u8) = .{},
     reward_epoch: u64 = 0,
     /// What a click that was let through does once it is kept.
     pending_wake: bool = false,
     pending_reward: ?Reward = null,
 
-    pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*FurnaceBlocks {
-        if (config.reward_records == 0) return error.InvalidConfiguration;
+    pub fn allocate(allocator: std.mem.Allocator, deps: Dependencies) !*FurnaceBlocks {
         const self = try allocator.create(FurnaceBlocks);
         self.* = .{
             .deps = deps,
@@ -172,15 +215,7 @@ pub const FurnaceBlocks = struct {
             .states = try .init(),
             .menu = .{ .furnaces = deps.furnaces },
             .station = @intCast(game_data.registry.itemId("minecraft:furnace") orelse return error.UnknownItem),
-            .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
-            .rewards = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 16, .resources = deps.record_workspaces.resources }, .{
-                .slots = config.reward_records,
-                .key_bytes = 48,
-                .value_bytes = 16,
-                .scan_batch = 16,
-                .metrics = deps.metrics,
-                .metrics_namespace = "furnaces.rewards",
-            }),
+            .earned = try .init(allocator, &deps.containers.ticking_pool),
             .content_memory = .init(allocator),
             .reward_amounts = &.{},
             .reward_ids = &.{},
@@ -197,36 +232,42 @@ pub const FurnaceBlocks = struct {
                 .commit = commit,
                 .book = .{ .station = self.station, .grid = &.{0}, .width = 1 },
             },
-            .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .forget = forget },
+            .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne },
         });
         try deps.actions.register(&.{"minecraft:furnace"}, .init(self, apply));
         try deps.world_blocks.on(.block_entity_removed, state_names.statesOf("minecraft:furnace") orelse return error.UnknownBlock, .init(FurnaceBlocks, self, removed));
         return self;
     }
 
-    /// Lit furnaces tick again where they were, in the order their records come back.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*FurnaceBlocks {
-        const self = try allocate(allocator, io, config, deps);
+    /// Lit furnaces tick again where they were as their column comes.
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*FurnaceBlocks {
+        const self = try allocate(allocator, deps);
         const persisted = try Persistence.init(deps.storage, deps.record_workspaces);
-        self.table.directory = persisted.states.directory;
-        self.rewards.backend.directory = persisted.rewards.directory;
-        var after: [16]u8 = undefined;
-        var cursor: records.ScanCursor = .{ .after = &after };
-        var keys: [16][16]u8 = undefined;
-        var values: [16][encoded_bytes]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-        while (true) {
-            const batch = try self.table.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                const key = try Key.decode(entry.key[0..entry.key_len]);
-                const state = try State.decode(entry.value[0..entry.value_len]);
-                assert(deps.containers.ticking(key) == null);
-                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state), true) orelse return error.FurnaceMemory;
-            }
-            if (!batch.more) break;
-        }
+        try deps.containers.keep(State, self.kind, persisted.states);
+        self.earned_table = persisted.rewards;
+        self.earned_rows = try deps.columns.arrivals.bring(self.earned_table, .column, &.{null});
+        try deps.columns.follow(.init(FurnaceBlocks, self, left, came));
         return self;
+    }
+
+    fn came(self: *FurnaceBlocks, columns: []const Column) !void {
+        for (columns) |column| {
+            var rows = self.earned_rows.rows(Columns.subject(column), 0);
+            while (rows.next()) |row| {
+                if (row.key.len != 32) return error.CorruptFurnace;
+                assert(try self.earned.add(std.mem.readInt(u256, row.key[0..32], .big), try Earned.decode(row.value)));
+            }
+        }
+    }
+
+    fn left(self: *FurnaceBlocks, changes: []const Domains.View.Change) !void {
+        for (changes) |change| {
+            const from = @as(u256, Columns.subject(change.column)) << 160;
+            while (self.earned.first(from)) |held| {
+                if (held.key >> 160 != from >> 160) break;
+                _ = self.earned.remove(held.key);
+            }
+        }
     }
 
     fn definitionsChanged(self: *FurnaceBlocks) !void {
@@ -240,10 +281,10 @@ pub const FurnaceBlocks = struct {
         const names = self.deps.furnaces.table.cooking_names;
         const amounts = try allocator.alloc(i32, names.len + 1);
         const ids = try allocator.alloc([32]u8, names.len);
-        var index = try lightning_rod.system.Lookup([32]u8).init(allocator, ids.len);
+        var index = try lightning_rod.system.Lookup([16]u8).init(allocator, ids.len);
         for (names, ids, 0..) |name, *identity, at| {
             std.crypto.hash.Blake3.hash(name, identity, .{});
-            index.put(identity.*, @intCast(at));
+            index.put(identity[0..16].*, @intCast(at));
         }
         try index.seal();
         self.content_memory.deinit();
@@ -290,59 +331,39 @@ pub const FurnaceBlocks = struct {
 
     pub fn recordCooking(self: *FurnaceBlocks, key: Key, recipe: u32, experience: ?f32) !void {
         assert(recipe < self.reward_ids.len);
-        var encoded: [48]u8 = undefined;
-        @memcpy(encoded[0..16], &key.encode());
-        @memcpy(encoded[16..48], &self.reward_ids[recipe]);
-        const lease = try self.rewards.acquire(&encoded);
-        defer lease.release();
-        const previous = lease.read();
-        if (previous) |bytes| if (bytes.len != 16) return error.CorruptFurnace;
-        const count = if (previous) |bytes| std.mem.readInt(u32, bytes[0..4], .little) else 0;
-        const declared = if (previous) |bytes| std.mem.readInt(u32, bytes[4..8], .little) else 0;
-        const earned: f64 = if (previous) |bytes| @bitCast(std.mem.readInt(u64, bytes[8..16], .little)) else 0;
-        if (count >= std.math.maxInt(i32) or declared > count or !std.math.isFinite(earned) or earned < 0) return error.FurnaceRecipeCountExhausted;
+        const number = Earned.key(key, self.reward_ids[recipe]);
+        const found = try self.earned.getOrAdd(number);
+        if (!found.existing) found.value.* = .{};
+        const earned = found.value;
+        if (earned.count >= std.math.maxInt(i32)) return error.FurnaceRecipeCountExhausted;
         if (experience) |value| if (!std.math.isFinite(value) or value < 0) return error.InvalidSmeltingPlan;
-        const total = earned + @as(f64, experience orelse 0);
+        const total = earned.experience + @as(f64, experience orelse 0);
         if (!std.math.isFinite(total) or total >= 2147483648) return error.FurnaceExperienceOverflow;
-        const bytes = lease.edit();
-        std.mem.writeInt(u32, bytes[0..4], count + 1, .little);
-        std.mem.writeInt(u32, bytes[4..8], declared + @intFromBool(experience == null), .little);
-        std.mem.writeInt(u64, bytes[8..16], @bitCast(total), .little);
-        lease.commit(16);
+        earned.* = .{ .count = earned.count + 1, .declared = earned.declared + @intFromBool(experience == null), .experience = total };
+        try self.earned_table.put(&Earned.keyBytes(number), &earned.encode());
+    }
+
+    /// What a furnace cooked, by recipe.
+    fn earnedBy(self: *FurnaceBlocks, key: Key) @TypeOf(self.earned).Range {
+        const from = @as(u256, key.place()) << 128;
+        return self.earned.range(from, from + (1 << 128));
     }
 
     fn reward(self: *FurnaceBlocks, key: Key) !Reward {
         self.reward_epoch +%= 1;
         @memset(self.reward_amounts, 0);
         var plan: Reward = .{ .amounts = self.reward_amounts, .random = self.deps.experience.random, .epoch = self.reward_epoch };
-        const prefix = key.encode();
-        var after: [48]u8 = undefined;
-        @memcpy(after[0..16], &prefix);
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 16 };
-        var keys: [16][48]u8 = undefined;
-        var values: [16][16]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *name, *value| entry.* = .{ .key = name, .value = value };
-        scan: while (true) {
-            const batch = try self.rewards.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
-                if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const selected: ?usize = if (self.reward_index.get(entry.key[16..48].*)) |at| at else null;
-                const index = selected orelse self.reward_ids.len;
-                const total_count = std.mem.readInt(u32, entry.value[0..4], .little);
-                const count = std.mem.readInt(u32, entry.value[4..8], .little);
-                const earned: f64 = @bitCast(std.mem.readInt(u64, entry.value[8..16], .little));
-                if (count > total_count or !std.math.isFinite(earned) or earned < 0) return error.CorruptFurnace;
-                const declared: f32 = if (selected) |at| @as(f32, @floatFromInt(count)) * self.deps.furnaces.table.cooking_experience[at] else 0;
-                const value = @as(f64, declared) + earned;
-                if (!std.math.isFinite(value) or value >= 2147483648) return error.FurnaceExperienceOverflow;
-                var amount: i32 = @intFromFloat(@floor(value));
-                const fraction = value - @floor(value);
-                if (fraction != 0 and plan.random.random().float(f64) < fraction) amount += 1;
-                self.reward_amounts[index] = std.math.add(i32, self.reward_amounts[index], amount) catch return error.FurnaceExperienceOverflow;
-            }
-            if (!batch.more) break;
+        var each = self.earnedBy(key);
+        while (each.next()) |entry| {
+            const selected: ?usize = if (self.reward_index.get(Earned.keyBytes(entry.key)[16..32].*)) |at| at else null;
+            const index = selected orelse self.reward_ids.len;
+            const declared: f32 = if (selected) |at| @as(f32, @floatFromInt(entry.value.declared)) * self.deps.furnaces.table.cooking_experience[at] else 0;
+            const value = @as(f64, declared) + entry.value.experience;
+            if (!std.math.isFinite(value) or value >= 2147483648) return error.FurnaceExperienceOverflow;
+            var amount: i32 = @intFromFloat(@floor(value));
+            const fraction = value - @floor(value);
+            if (fraction != 0 and plan.random.random().float(f64) < fraction) amount += 1;
+            self.reward_amounts[index] = std.math.add(i32, self.reward_amounts[index], amount) catch return error.FurnaceExperienceOverflow;
         }
         return plan;
     }
@@ -358,24 +379,11 @@ pub const FurnaceBlocks = struct {
 
     /// The recipes a furnace used, forgotten.
     fn forgetRewards(self: *FurnaceBlocks, key: Key) !void {
-        const prefix = key.encode();
-        var after: [48]u8 = undefined;
-        @memcpy(after[0..16], &prefix);
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 16 };
-        var keys: [16][48]u8 = undefined;
-        var values: [16][16]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *name, *value| entry.* = .{ .key = name, .value = value };
-        scan: while (true) {
-            const batch = try self.rewards.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
-                if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const lease = try self.rewards.acquire(entry.key[0..entry.key_len]);
-                lease.remove();
-                lease.release();
-            }
-            if (!batch.more) break;
+        while (true) {
+            var each = self.earnedBy(key);
+            const entry = each.next() orelse return;
+            try self.earned_table.put(&Earned.keyBytes(entry.key), null);
+            _ = self.earned.remove(entry.key);
         }
     }
 
@@ -482,12 +490,6 @@ pub const FurnaceBlocks = struct {
         return self.states.is(state);
     }
 
-    fn forget(context: *anyopaque, key: Key) !void {
-        const self: *FurnaceBlocks = @ptrCast(@alignCast(context));
-        var encoded = key.encode();
-        try self.table.put(&encoded, null);
-    }
-
     /// AbstractFurnaceBlockEntity.serverTick: it burns, cooks and lights or goes out.
     fn tickOne(context: *anyopaque, tick: *Containers.Tick) !bool {
         const self: *FurnaceBlocks = @ptrCast(@alignCast(context));
@@ -573,29 +575,6 @@ pub const FurnaceBlocks = struct {
             }
         } else if (state.burn_left > 0) state.cook = 0 else state.cook -|= 2;
         return next;
-    }
-
-    pub fn checkpoint(self: *FurnaceBlocks, _: storage.Space) !void {
-        try self.rewards.flush();
-        var keys: [records.Table.write_batch_size][16]u8 = undefined;
-        var values: [records.Table.write_batch_size][encoded_bytes]u8 = undefined;
-        var writes: [records.Table.write_batch_size]records.Write = undefined;
-        var count: usize = 0;
-        errdefer self.deps.storage.fail();
-        const list = &self.deps.containers.active;
-        for (0..list.len) |index| {
-            const entry = list.at(index);
-            if (entry.gone or entry.kind != self.kind or !Containers.unsaved(entry)) continue;
-            keys[count] = entry.key.encode();
-            Containers.stateOf(State, &entry.state).encode(&values[count]);
-            writes[count] = .{ .key = &keys[count], .value = &values[count] };
-            count += 1;
-            if (count == writes.len) {
-                try self.table.putBatch(writes[0..count]);
-                count = 0;
-            }
-        }
-        if (count != 0) try self.table.putBatch(writes[0..count]);
     }
 };
 

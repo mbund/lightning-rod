@@ -6,15 +6,20 @@
 //! one, as ServerChunkCache.tickSpawningChunk adds it. Vanilla visits those columns every tick.
 //! Here a column notes the tick it began to gain and adds what it gained when it stops, so a
 //! player who stands still costs nothing, and one who moves costs only the columns their circle
-//! crossed. Both are rows written in the tick they happen: when a column began to gain, and what
-//! it gained in all once it stops. A column still gaining when the server stopped, or failed,
-//! adds what it gained up to the last tick saved as the next server begins.
+//! crossed. A column's row holds what it gained in all and since when it gains, written in the tick
+//! either changes. It comes with the column and stays in memory while that is loaded. A column that
+//! gained when the server stopped, or failed, gained up to the last tick that server saved, however
+//! many ran since without it: that is added as it comes again.
 
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
 const Domains = @import("domains").domains.Domains;
 const Column = @import("domains").domains.Column;
+const Columns = @import("domains").columns.Columns;
+const Reserved = storage.system.Reserved;
+const Runs = @import("entities").durable.Runs;
+const lightning_rod = @import("lightning_rod");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Time = @import("vanilla_world").time.Time;
@@ -75,6 +80,7 @@ pub const LocalDifficulty = struct {
         players: *Players,
         player_states: *PlayerStates,
         domains: *Domains,
+        columns: *Columns,
         time: *Time,
         difficulty: *Difficulty,
         record_workspaces: *records.Workspaces,
@@ -109,41 +115,69 @@ pub const LocalDifficulty = struct {
         since: ?i64 = null,
     };
 
-    const encoded_size = 9;
-    /// Before the column of the row that says when it began to gain, apart from its total.
-    const since_tag = 's';
+    /// A column's row: what it gained in all until it last stopped, and if it gains, since when.
+    pub const Inhabited = struct {
+        total: i64 = 0,
+        since: ?i64 = null,
+
+        const encoded_size = 17;
+
+        fn encode(self: Inhabited, bytes: *[encoded_size]u8) []const u8 {
+            bytes[0] = 2;
+            std.mem.writeInt(i64, bytes[1..9], self.total, .little);
+            std.mem.writeInt(i64, bytes[9..17], self.since orelse std.math.maxInt(i64), .little);
+            return bytes;
+        }
+
+        fn decode(bytes: []const u8) !Inhabited {
+            if (bytes.len != encoded_size or bytes[0] != 2) return error.CorruptInhabitedTime;
+            const since = std.mem.readInt(i64, bytes[9..17], .little);
+            return .{ .total = std.mem.readInt(i64, bytes[1..9], .little), .since = if (since == std.math.maxInt(i64)) null else since };
+        }
+    };
 
     deps: Dependencies,
+    table: records.Table,
+    rows: records.Arriving = undefined,
+    /// The game times servers began at, which is where the one before each stopped.
+    runs: Runs,
+    /// By the row of the domains' view, what a loaded column gained until it last stopped.
+    totals: []i64,
     views: []View,
     /// The slots counted in `near`, in no order.
     counted: []u32,
     counted_count: usize = 0,
     near: ColumnTable(Near),
-    /// Whether what columns gained up to the last tick saved was added.
-    recovered: bool = false,
     /// Columns whose players or ticking changed this tick.
     dirty: []Column,
     dirty_count: usize = 0,
-    changes: *Changes,
+    writes: *Writes,
 
-    /// It reads the store only as columns come, never as it is made.
-    pub const allocate = init;
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*LocalDifficulty {
+        const self = try allocate(allocator, deps);
+        self.rows = try deps.columns.arrivals.bring(self.table, .column, &.{null});
+        try deps.columns.follow(.init(LocalDifficulty, self, left, came));
+        return self;
+    }
 
-    pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*LocalDifficulty {
-        _ = configuration;
+    pub fn allocate(allocator: std.mem.Allocator, deps: Dependencies) !*LocalDifficulty {
         const self = try allocator.create(LocalDifficulty);
+        const table: records.Table = .init(deps.storage, deps.record_workspaces.resources);
         const slots = deps.players.records.len;
         const circles = slots * circle_columns;
         self.* = .{
             .deps = deps,
+            .table = table,
+            .runs = try .open(allocator, table, @intCast(deps.time.game_time)),
+            .totals = try Reserved(i64).places(allocator, deps.domains.view.capacity()),
             .views = try allocator.alloc(View, slots),
             .counted = try allocator.alloc(u32, slots),
             // A player who moves far is counted into a new circle before leaving the old one.
             .near = try .init(allocator, 2 * circles),
             .dirty = try allocator.alloc(Column, 2 * circles + 2 * deps.domains.simulation.capacity()),
-            .changes = try allocator.create(Changes),
+            .writes = try allocator.create(Writes),
         };
-        self.changes.* = .{};
+        self.writes.* = .{};
         @memset(self.views, .{});
         return self;
     }
@@ -154,16 +188,44 @@ pub const LocalDifficulty = struct {
         const time = self.deps.time;
         const column: Column = .{ .world = world, .x = x >> 4, .z = z >> 4 };
         if (!self.deps.domains.loads(column)) return .of(self.deps.difficulty.level, time.day_time, 0, 0);
-        return .of(self.deps.difficulty.level, time.day_time, try self.inhabited(column), moonBrightness(time.day_time));
+        return .of(self.deps.difficulty.level, time.day_time, self.inhabited(column), moonBrightness(time.day_time));
     }
 
-    /// How long players have spent near a column, as of this tick.
-    pub fn inhabited(self: *LocalDifficulty, column: Column) !i64 {
-        var total = try stored(self.deps.storage, self.deps.record_workspaces.resources, column) orelse 0;
-        if (self.near.get(column)) |near| if (near.since) |since| {
-            total +%= self.deps.time.game_time -% since;
-        };
-        return total;
+    /// How long players have spent near a column, as of this tick: none for one not here.
+    pub fn inhabited(self: *LocalDifficulty, column: Column) i64 {
+        if (!self.deps.columns.loaded(column)) return 0;
+        const total = self.totalOf(column).*;
+        const near = self.near.get(column) orelse return total;
+        return if (near.since) |since| total +% (self.deps.time.game_time -% since) else total;
+    }
+
+    fn totalOf(self: *LocalDifficulty, column: Column) *i64 {
+        return &self.totals[self.deps.domains.view.find(column)];
+    }
+
+    fn came(self: *LocalDifficulty, columns: []const Column) !void {
+        for (columns) |column| {
+            var held: Inhabited = if (self.rows.row(Columns.subject(column), 0)) |bytes| try .decode(bytes) else .{};
+            if (held.since) |since| {
+                // The first tick it gained in is the one after.
+                const last = try self.runs.through(@intCast(since + 1), @intCast(self.runs.opened + 1));
+                held = .{ .total = held.total +% (@as(i64, @intCast(last)) - since) };
+                try self.write(column, held);
+            }
+            self.totalOf(column).* = held.total;
+        }
+        try self.writeAll();
+    }
+
+    /// A column that left stopped with the last tick, before the clock advances.
+    fn left(self: *LocalDifficulty, changes: []const Domains.View.Change) !void {
+        for (changes) |change| {
+            const near = self.near.get(change.column) orelse continue;
+            const since = near.since orelse continue;
+            try self.write(change.column, .{ .total = self.totals[change.row] +% (self.deps.time.game_time - since) });
+            near.since = null;
+        }
+        try self.writeAll();
     }
 
     /// ChunkMap.anyPlayerCloseEnoughForSpawning: a player who is no spectator within 128 blocks of
@@ -191,10 +253,7 @@ pub const LocalDifficulty = struct {
 
     /// After the clock advances, as ServerChunkCache.tickChunks follows ServerLevel.tickTime.
     pub fn tick(self: *LocalDifficulty) !void {
-        if (!self.recovered) {
-            try self.recover();
-            self.recovered = true;
-        }
+        try self.runs.keep(self.table);
         for ([_][]const Domains.Change{ self.deps.domains.stopped(.entities), self.deps.domains.started(.entities) }) |changes| for (changes) |change| {
             if (self.near.get(change.column) != null) self.mark(change.column);
         };
@@ -241,120 +300,50 @@ pub const LocalDifficulty = struct {
             const near = self.near.get(column) orelse continue;
             try self.settle(column, near, near.players > 0 and self.deps.domains.ticks(column), now);
         }
-        try self.writeChanges();
+        try self.writeAll();
         self.dirty_count = 0;
     }
 
     /// A column begins or stops gaining as of tick `now`, which it gains in if it does.
     fn settle(self: *LocalDifficulty, column: Column, near: *Near, gains: bool, now: i64) !void {
-        if (gains and near.since == null) {
-            near.since = now - 1;
-            try self.beganGaining(column, now - 1);
+        if (gains != (near.since != null)) {
+            const total = self.totalOf(column);
+            if (near.since) |since| total.* +%= now - 1 - since;
+            near.since = if (gains) now - 1 else null;
+            try self.write(column, .{ .total = total.*, .since = near.since });
         }
-        if (!gains) if (near.since) |since| {
-            try self.stoppedGaining(column, now - 1 - since);
-            near.since = null;
-        };
         if (near.players == 0) self.near.remove(column);
     }
 
-    /// The rows a tick changes: when columns began to gain, and what those that stopped gained,
-    /// added to their totals with their row of when they began removed. All go in one batch, one
-    /// walk down the store, and live with the plugin, so a tick that changes nothing fills nothing.
-    const Changes = struct {
+    /// Rows to write, a batch at a time.
+    const Writes = struct {
         const room = records.Table.write_batch_size;
-        /// A stopped column takes two writes, and its total is read first.
-        const stopped_room = @min(records.Table.read_batch_size, room / 2);
 
-        began: [room]Column = undefined,
-        since: [room]i64 = undefined,
-        began_count: usize = 0,
-        stopped: [stopped_room]Column = undefined,
-        gained: [stopped_room]i64 = undefined,
-        stopped_count: usize = 0,
-        /// Those that began first, then those that stopped, so each takes one of every kind.
-        since_keys: [room][13]u8 = undefined,
-        values: [room][encoded_size]u8 = undefined,
-        total_keys: [stopped_room][12]u8 = undefined,
-        reads: [stopped_room]records.Get = undefined,
-        lengths: [stopped_room]?usize = undefined,
+        keys: [room][12]u8 = undefined,
+        values: [room][Inhabited.encoded_size]u8 = undefined,
         writes: [room]records.Write = undefined,
+        count: usize = 0,
+
+        fn add(self: *Writes, table: records.Table, column: Column, value: Inhabited) !void {
+            const index = self.count;
+            self.keys[index] = records.Arrivals.columnKey(column.world, column.x, column.z);
+            self.writes[index] = .{ .key = &self.keys[index], .value = value.encode(&self.values[index]) };
+            self.count += 1;
+            if (self.count == room) try self.flush(table);
+        }
+
+        fn flush(self: *Writes, table: records.Table) !void {
+            if (self.count != 0) try table.putBatch(self.writes[0..self.count]);
+            self.count = 0;
+        }
     };
 
-    fn beganGaining(self: *LocalDifficulty, column: Column, since: i64) !void {
-        const changes = self.changes;
-        if (changes.began_count + 2 * changes.stopped_count == Changes.room) try self.writeChanges();
-        changes.began[changes.began_count] = column;
-        changes.since[changes.began_count] = since;
-        changes.began_count += 1;
+    fn write(self: *LocalDifficulty, column: Column, value: Inhabited) !void {
+        try self.writes.add(self.table, column, value);
     }
 
-    fn stoppedGaining(self: *LocalDifficulty, column: Column, gained: i64) !void {
-        assert(gained >= 0);
-        const changes = self.changes;
-        if (changes.stopped_count == Changes.stopped_room or changes.began_count + 2 * changes.stopped_count + 2 > Changes.room) try self.writeChanges();
-        changes.stopped[changes.stopped_count] = column;
-        changes.gained[changes.stopped_count] = gained;
-        changes.stopped_count += 1;
-    }
-
-    /// A column changes at most once a tick, so no key comes twice.
-    fn writeChanges(self: *LocalDifficulty) !void {
-        const changes = self.changes;
-        const began = changes.began_count;
-        const stopped = changes.stopped_count;
-        if (began + stopped == 0) return;
-        assert(began + 2 * stopped <= Changes.room);
-        const table = records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
-        for (changes.stopped[0..stopped], 0..) |column, slot| {
-            changes.reads[slot] = .{ .key = encodeKey(&changes.total_keys[slot], column), .destination = &changes.values[began + slot] };
-        }
-        if (stopped != 0) try table.getBatch(changes.reads[0..stopped], changes.lengths[0..stopped]);
-        var count: usize = 0;
-        for (changes.began[0..began], changes.since[0..began], 0..) |column, since, slot| {
-            encode(&changes.values[slot], since);
-            changes.writes[count] = .{ .key = encodeSinceKey(&changes.since_keys[slot], column), .value = &changes.values[slot] };
-            count += 1;
-        }
-        for (changes.stopped[0..stopped], changes.gained[0..stopped], changes.lengths[0..stopped], 0..) |column, gained, length, slot| {
-            const value = &changes.values[began + slot];
-            const before = if (length) |bytes| try decode(value[0..bytes]) else 0;
-            encode(value, before +% gained);
-            changes.writes[count] = .{ .key = &changes.total_keys[slot], .value = value };
-            changes.writes[count + 1] = .{ .key = encodeSinceKey(&changes.since_keys[began + slot], column), .value = null };
-            count += 2;
-        }
-        try table.putBatch(changes.writes[0..count]);
-        changes.began_count = 0;
-        changes.stopped_count = 0;
-    }
-
-    /// Columns gaining as the last server stopped gained up to the last tick it saved, which is
-    /// the tick this one begins from.
-    fn recover(self: *LocalDifficulty) !void {
-        const table = records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
-        const now = self.deps.time.game_time;
-        // Past the tag alone, so every row of the tag, and before the next tag.
-        var after: [16]u8 = undefined;
-        after[0] = since_tag;
-        const end = [1]u8{since_tag + 1};
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1, .before = &end };
-        var keys: [16][16]u8 = undefined;
-        var values: [16][16]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-        while (true) {
-            const found = try table.scan(&cursor, &entries);
-            for (entries[0..found.count]) |entry| {
-                // A total of a column of world 115 begins as these do, a byte shorter.
-                if (entry.key_len != 13) continue;
-                const column = decodeKey(entry.key[1..13]);
-                const since = try decode(entry.value[0..entry.value_len]);
-                try self.stoppedGaining(column, @max(0, now - since));
-            }
-            if (!found.more) break;
-        }
-        try self.writeChanges();
+    fn writeAll(self: *LocalDifficulty) !void {
+        try self.writes.flush(self.table);
     }
 
     /// Whether a player in a world counts, as ChunkMap.anyPlayerCloseEnoughForSpawning asks.
@@ -420,13 +409,11 @@ pub const LocalDifficulty = struct {
         }
     }
 
-
-    /// What the store holds for a column, as of the last checkpoint.
-    pub fn stored(space: storage.Space, resources: *records.Resources, column: Column) !?i64 {
-        var key: [12]u8 = undefined;
-        var bytes: [encoded_size]u8 = undefined;
-        const length = try records.Table.init(space, resources).get(encodeKey(&key, column), &bytes) orelse return null;
-        return try decode(bytes[0..length]);
+    /// What the store holds for a column.
+    pub fn stored(space: storage.Space, resources: *records.Resources, column: Column) !?Inhabited {
+        var bytes: [Inhabited.encoded_size]u8 = undefined;
+        const length = try records.Table.init(space, resources).get(&records.Arrivals.columnKey(column.world, column.x, column.z), &bytes) orelse return null;
+        return try .decode(bytes[0..length]);
     }
 
     /// Inhabited times as a vanilla world keeps them, for an import to write before any server
@@ -435,19 +422,9 @@ pub const LocalDifficulty = struct {
 
     pub fn save(space: storage.Space, resources: *records.Resources, saved: []const Saved) !void {
         const table = records.Table.init(space, resources);
-        var keys: [records.Table.write_batch_size][12]u8 = undefined;
-        var values: [records.Table.write_batch_size][encoded_size]u8 = undefined;
-        var writes: [records.Table.write_batch_size]records.Write = undefined;
-        var begin: usize = 0;
-        while (begin < saved.len) {
-            const count = @min(writes.len, saved.len - begin);
-            for (saved[begin..][0..count], 0..) |entry, slot| {
-                encode(&values[slot], entry.ticks);
-                writes[slot] = .{ .key = encodeKey(&keys[slot], entry.column), .value = &values[slot] };
-            }
-            try table.putBatch(writes[0..count]);
-            begin += count;
-        }
+        var writes: Writes = .{};
+        for (saved) |entry| try writes.add(table, entry.column, .{ .total = entry.ticks });
+        try writes.flush(table);
     }
 };
 
@@ -471,8 +448,7 @@ fn ColumnTable(comptime Value: type) type {
         }
 
         fn home(self: *const Self, column: Column) usize {
-            var bytes: [12]u8 = undefined;
-            return @intCast(std.hash.Wyhash.hash(0x696e686162697465, encodeKey(&bytes, column)) & (self.slots.len - 1));
+            return @intCast(std.hash.Wyhash.hash(0x696e686162697465, std.mem.asBytes(&Columns.subject(column))) & (self.slots.len - 1));
         }
 
         fn get(self: *Self, column: Column) ?*Value {
@@ -562,33 +538,6 @@ fn distanceSquared(column_x: i32, column_z: i32, x: f64, z: f64) f64 {
     return dx * dx + dz * dz;
 }
 
-fn encodeKey(key: *[12]u8, column: Column) []const u8 {
-    std.mem.writeInt(u32, key[0..4], column.world, .little);
-    std.mem.writeInt(i32, key[4..8], column.x, .little);
-    std.mem.writeInt(i32, key[8..12], column.z, .little);
-    return key;
-}
-
-fn encodeSinceKey(key: *[13]u8, column: Column) []const u8 {
-    key[0] = LocalDifficulty.since_tag;
-    _ = encodeKey(key[1..13], column);
-    return key;
-}
-
-fn decodeKey(key: *const [12]u8) Column {
-    return .{ .world = std.mem.readInt(u32, key[0..4], .little), .x = std.mem.readInt(i32, key[4..8], .little), .z = std.mem.readInt(i32, key[8..12], .little) };
-}
-
-fn encode(bytes: *[LocalDifficulty.encoded_size]u8, ticks: i64) void {
-    bytes[0] = 1;
-    std.mem.writeInt(i64, bytes[1..9], ticks, .little);
-}
-
-fn decode(bytes: []const u8) !i64 {
-    if (bytes.len != LocalDifficulty.encoded_size or bytes[0] != 1) return error.CorruptInhabitedTime;
-    return std.mem.readInt(i64, bytes[1..9], .little);
-}
-
 comptime {
     // A plugin compiles only where referenced, so its tests reference it.
     _ = &LocalDifficulty.init;
@@ -625,7 +574,7 @@ test "local difficulty matches vanilla's DifficultyInstance" {
 
 test "players are counted near the columns a brute force finds" {
     const allocator = std.testing.allocator;
-    var self: LocalDifficulty = .{ .deps = undefined, .views = &.{}, .counted = &.{}, .near = try .init(allocator, 6 * circle_columns), .dirty = try allocator.alloc(Column, 6 * circle_columns), .changes = undefined };
+    var self: LocalDifficulty = .{ .deps = undefined, .table = undefined, .runs = .none(0), .totals = &.{}, .views = &.{}, .counted = &.{}, .near = try .init(allocator, 6 * circle_columns), .dirty = try allocator.alloc(Column, 6 * circle_columns), .writes = undefined };
     defer allocator.free(self.near.slots);
     defer allocator.free(self.dirty);
     var prng = std.Random.DefaultPrng.init(7);
@@ -687,87 +636,105 @@ test "players are counted near the columns a brute force finds" {
     }
 }
 
-test "inhabited time is what columns gained, whenever the server stops and begins again" {
-    const allocator = std.testing.allocator;
+/// A server's part that counts, over a store that outlives it.
+const Counting = struct {
+    arena: std.heap.ArenaAllocator,
+    records: [1]Players.Player,
+    players: Players,
+    inputs: lightning_rod.Inputs,
+    workspaces: *records.Workspaces,
+    domains: *Domains,
+    columns: *Columns,
+    counted: *LocalDifficulty,
+
+    fn begin(self: *Counting, io: std.Io, store: *storage.Store, time: *Time, x: f64) !void {
+        self.arena = .init(std.testing.allocator);
+        const allocator = self.arena.allocator();
+        self.records = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 115, .position = .{ .x = x, .y = 64, .z = 8 } }};
+        self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.records, .dig_handlers = &.{} };
+        try self.players.initIndexes(allocator);
+        try self.players.rebuildIndexes();
+        self.inputs = .{};
+        self.workspaces = try .init(allocator, io, .{});
+        self.domains = try .init(allocator, .{}, .{ .players = &self.players });
+        self.columns = try .init(allocator, .{}, .{ .domains = self.domains, .record_workspaces = self.workspaces, .inputs = &self.inputs });
+        try self.inputs.allocate(allocator, io);
+        self.counted = try .init(allocator, .{ .players = &self.players, .player_states = undefined, .domains = self.domains, .columns = self.columns, .time = time, .difficulty = undefined, .record_workspaces = self.workspaces, .storage = try store.openSpace(LocalDifficulty.id) });
+    }
+};
+
+test "inhabited time is what columns gained, as they come and go and the server stops and begins again" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
     const io = deterministic.io();
-    var store = try storage.Store.init(allocator, io, .{ .path = "inhabited", .io_mode = .standard });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "inhabited", .io_mode = .standard });
     defer store.deinit();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
     var time: Time = .{ .day_time = 0, .daylight_cycle = true };
-    var deps: LocalDifficulty.Dependencies = undefined;
-    deps.storage = try store.openSpace(LocalDifficulty.id);
-    deps.record_workspaces = workspaces;
-    deps.time = &time;
-    // Few columns, so they begin and stop often, two of world 115 whose totals share the tag's byte.
-    const columns = [_]Column{ .{ .world = 0, .x = 0, .z = 0 }, .{ .world = 0, .x = -3, .z = 7 }, .{ .world = 1, .x = 2, .z = 2 }, .{ .world = 115, .x = 1, .z = 0 }, .{ .world = 115, .x = -1, .z = 4 } };
-    var total: [columns.len]i64 = @splat(0);
-    var began: [columns.len]?i64 = @splat(null);
-    var changes: LocalDifficulty.Changes = .{};
-    var self: LocalDifficulty = .{ .deps = deps, .views = &.{}, .counted = &.{}, .near = try .init(allocator, columns.len), .dirty = &.{}, .changes = &changes };
-    defer allocator.free(self.near.slots);
+    // Every other column of a row the player jumps along, so some are always loaded and some never.
+    const count = 12;
+    const Kept = struct { total: i64 = 0, since: ?i64 = null, loaded: bool = false };
+    var kept: [count]Kept = @splat(.{});
+    var place: f64 = 8;
+    var world: Counting = undefined;
+    try world.begin(io, &store, &time, place);
+    defer world.arena.deinit();
     var prng = std.Random.DefaultPrng.init(11);
     const random = prng.random();
     var restarts: usize = 0;
     var stops: usize = 0;
+    var gone: usize = 0;
     for (1..3000) |tick| {
-        const now: i64 = @intCast(tick);
         if (random.uintLessThan(u8, 60) == 0) {
             // The server stops after the last tick, and the next begins from its clock: what was
             // gaining gained through that tick.
-            allocator.free(self.near.slots);
-            self = .{ .deps = deps, .views = &.{}, .counted = &.{}, .near = try .init(allocator, columns.len), .dirty = &.{}, .changes = &changes };
-            try self.recover();
-            // What is left is a total for each column that gained, and nothing else.
-            {
-                var after: [16]u8 = undefined;
-                var cursor: records.ScanCursor = .{ .after = &after };
-                var keys: [8][16]u8 = undefined;
-                var values: [8][16]u8 = undefined;
-                var entries: [8]records.ScanEntry = undefined;
-                for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-                const table = records.Table.init(deps.storage, workspaces.resources);
-                while (true) {
-                    const found = try table.scan(&cursor, &entries);
-                    for (entries[0..found.count]) |entry| {
-                        try std.testing.expectEqual(@as(usize, 12), entry.key_len);
-                        var known = false;
-                        for (columns) |column| known = known or std.meta.eql(column, decodeKey(entry.key[0..12]));
-                        try std.testing.expect(known);
-                    }
-                    if (!found.more) break;
-                }
+            world.arena.deinit();
+            try world.begin(io, &store, &time, place);
+            for (&kept) |*column| {
+                if (column.since) |since| column.total += time.game_time - since;
+                column.since = null;
+                column.loaded = false;
             }
-            for (&total, &began) |*sum, *start| if (start.*) |from| {
-                sum.* += time.game_time - from + 1;
-                start.* = null;
-            };
             restarts += 1;
         }
+        if (random.uintLessThan(u8, 10) == 0) place = @floatFromInt(random.uintLessThan(u16, count * 32));
+        world.records[0].position.x = place;
+        world.domains.tick();
+        try world.columns.tick();
+        const now: i64 = @intCast(tick);
+        for (&kept, 0..) |*model, index| {
+            const loaded = world.columns.loaded(.{ .world = 115, .x = @intCast(index * 2), .z = 0 });
+            if (model.loaded and !loaded) if (model.since) |since| {
+                model.total += now - 1 - since;
+                model.since = null;
+                gone += 1;
+            };
+            model.loaded = loaded;
+        }
         time.game_time = now;
-        for (columns, &total, &began) |column, *sum, *start| {
-            if (random.uintLessThan(u8, 8) != 0) continue;
+        for (&kept, 0..) |*model, index| {
+            if (!model.loaded or random.uintLessThan(u8, 4) != 0) continue;
+            const column: Column = .{ .world = 115, .x = @intCast(index * 2), .z = 0 };
             const gaining = random.boolean();
-            const near = self.near.put(column, .{ .players = 1 });
-            if (!gaining) near.players = 0;
-            try self.settle(column, near, gaining, now);
-            if (gaining and start.* == null) start.* = now;
-            if (!gaining) if (start.*) |from| {
-                sum.* += now - from;
-                start.* = null;
+            const near = world.counted.near.put(column, .{});
+            near.players = @intFromBool(gaining);
+            try world.counted.settle(column, near, gaining, now);
+            if (gaining and model.since == null) model.since = now - 1;
+            if (!gaining) if (model.since) |since| {
+                model.total += now - 1 - since;
+                model.since = null;
                 stops += 1;
             };
         }
-        try self.writeChanges();
-        for (columns, total, began) |column, sum, start| {
-            const expected = sum + if (start) |from| now - from + 1 else 0;
-            try std.testing.expectEqual(expected, try self.inhabited(column));
+        try world.counted.runs.keep(world.counted.table);
+        try world.counted.writeAll();
+        for (kept, 0..) |model, index| {
+            const expected = if (!model.loaded) 0 else model.total + if (model.since) |since| now - since else 0;
+            try std.testing.expectEqual(expected, world.counted.inhabited(.{ .world = 115, .x = @intCast(index * 2), .z = 0 }));
         }
+        try world.columns.checkpoint(world.counted.deps.storage);
+        world.workspaces.release();
     }
-    try std.testing.expect(restarts > 20 and stops > 200);
+    try std.testing.expect(restarts > 20 and stops > 200 and gone > 20);
 }
 
 test "the column table holds what a hash map holds through puts and removes" {

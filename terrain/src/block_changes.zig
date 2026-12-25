@@ -285,7 +285,7 @@ pub const BlockChanges = struct {
     }
 
     fn drainData(self: *BlockChanges, data: *block_entity_data.Reader, targets: []const sessions.Service.Target) !void {
-        while (try data.next(self.deps.world_blocks.deps.chunks)) |found| try self.sendOneData(found, targets);
+        while (try data.next(self.deps.world_blocks)) |found| try self.sendOneData(found, targets);
     }
 
     /// One block entity's data to every target, a release's targets together: each numbers the

@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const module = b.addModule("world_blocks", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     module.addImport("domains", b.dependency("domains", .{ .target = target, .optimize = optimize }).module("domains"));
     module.addImport("chunks", b.dependency("chunks", .{ .target = target, .optimize = optimize }).module("chunks"));
+    module.addImport("entities", b.dependency("entities", .{ .target = target, .optimize = optimize }).module("entities"));
     module.addImport("block_properties", b.dependency("block_properties", .{ .target = target, .optimize = optimize }).module("block_properties"));
     module.addImport("worlds", b.dependency("worlds", .{ .target = target, .optimize = optimize }).module("worlds"));
     module.addImport("lightning_rod", b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod"));

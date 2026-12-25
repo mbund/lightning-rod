@@ -103,7 +103,7 @@ pub const Store = struct {
     bases: records.Table,
     overlays: records.Table,
     revisions: records.Table,
-    /// What clients are sent of block entities, by position: see `blockEntityKey`.
+    /// What clients are sent of block entities, by position: see `records.Arrivals.placeKey`.
     block_entities: records.Table,
     tiles: []Tile,
     tile_bytes: []u8,
@@ -2019,20 +2019,6 @@ pub const Store = struct {
         tile.due = false;
         self.merged.add(1);
         return true;
-    }
-
-    pub const block_entity_key_bytes = 17;
-
-    /// A block entity's key: its column first, so a column's lie together, then its height and
-    /// place in the layer.
-    pub fn blockEntityKey(world: u32, x: i32, y: i32, z: i32) [block_entity_key_bytes]u8 {
-        var key: [block_entity_key_bytes]u8 = undefined;
-        std.mem.writeInt(u32, key[0..4], world, .big);
-        std.mem.writeInt(i32, key[4..8], x >> 4, .big);
-        std.mem.writeInt(i32, key[8..12], z >> 4, .big);
-        std.mem.writeInt(i32, key[12..16], y, .big);
-        key[16] = @intCast((z & 15) << 4 | (x & 15));
-        return key;
     }
 
     /// Writes what clients are sent of block entities, a null value removing it, in order.

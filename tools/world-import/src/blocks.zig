@@ -99,8 +99,7 @@ fn importFurnace(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node,
         state.cook = 0;
     }
     var bytes: [vanilla.furnace_state.encoded_bytes]u8 = undefined;
-    state.encode(&bytes);
-    if (state.burn_left != 0 or state.cook != 0 or (selected.recipe != null and stacks[1] != null)) try owner.furnaces.states.put(&key.encode(), &bytes);
+    if (state.burn_left != 0 or state.cook != 0 or (selected.recipe != null and stacks[1] != null)) try owner.furnaces.states.put(&key.encode(), state.encode(&bytes));
     if (node.childNamed(doc.nodes, "RecipesUsed")) |recipes| {
         var iterator = recipes.childIterator(doc.nodes);
         while (iterator.next()) |recipe| {
@@ -111,15 +110,12 @@ fn importFurnace(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node,
                 try owner.unsupported("furnace recipe", recipe.name);
                 continue;
             }
-            var reward_key: [48]u8 = undefined;
-            @memcpy(reward_key[0..16], &key.encode());
-            std.crypto.hash.Blake3.hash(recipe.name, reward_key[16..48], .{});
+            var recipe_id: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(recipe.name, &recipe_id, .{});
             const count = std.math.cast(u32, try fields.integer(recipe)) orelse return error.InvalidFurnaceRewards;
             if (count > std.math.maxInt(i32)) return error.InvalidFurnaceRewards;
-            var reward: [16]u8 = @splat(0);
-            std.mem.writeInt(u32, reward[0..4], count, .little);
-            std.mem.writeInt(u32, reward[4..8], count, .little);
-            try owner.furnaces.rewards.put(&reward_key, &reward);
+            const Earned = vanilla.furnace_state.Earned;
+            try owner.furnaces.rewards.put(&Earned.keyBytes(Earned.key(key, recipe_id)), &(Earned{ .count = count, .declared = count }).encode());
         }
     }
 }

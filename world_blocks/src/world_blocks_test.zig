@@ -4,7 +4,9 @@ const chunks = @import("chunks");
 const metrics = @import("metrics");
 const records = @import("records");
 const storage = @import("storage");
+const Columns = @import("domains").columns.Columns;
 const Domains = @import("domains").domains.Domains;
+const EntityData = @import("entity_data.zig").EntityData;
 const Players = @import("players").players.Players;
 const Worlds = @import("worlds").Worlds;
 const module = @import("world_blocks.zig");
@@ -65,6 +67,7 @@ pub const Fixture = struct {
     store: storage.Store,
     registry: metrics.Registry,
     source: Source = .{},
+    workspaces: *records.Workspaces,
     terrain: *chunks.Chunks,
     reader: chunks.Chunks.Client,
     players: Players,
@@ -80,14 +83,15 @@ pub const Fixture = struct {
 
     /// With the pages of a process the blocks share, if no memory of their own.
     pub fn initIn(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize, process: ?*lightning_rod.Memory) !void {
-        self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
+        self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .workspaces = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
         self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
         self.registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+        self.workspaces = try .init(allocator, io, .{});
         self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 80 }, .{
             .metrics = &self.registry,
             .storage = try self.store.openSpace(chunks.Chunks.id),
-            .record_workspaces = try records.Workspaces.init(allocator, io, .{}),
+            .record_workspaces = self.workspaces,
         });
         self.terrain.setSource(chunks.Source.init(&self.source, Source.read));
         self.reader = try self.terrain.simulation(1);
@@ -525,9 +529,17 @@ test "blocks read, set and block entity data read where nothing is in memory are
     var fixture: Fixture = undefined;
     try fixture.init(io, "outside", 8 * 1024 * 1024);
     defer fixture.deinit();
+    const columns: *Columns = try .init(fixture.arena.allocator(), .{}, .{ .domains = fixture.domains, .record_workspaces = fixture.workspaces, .inputs = &fixture.inputs });
+    fixture.blocks.entity_data = try .init(fixture.arena.allocator(), fixture.terrain, columns, null);
+    defer fixture.blocks.entity_data.?.close();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    fixture.domains.view.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 2, .last = 3 });
     for (0..64) |_| {
-        try fixture.step();
+        fixture.domains.update();
+        try columns.tick();
+        try fixture.blocks.tick();
+        try columns.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
+        fixture.workspaces.release();
         try fixture.terrainTurn();
     }
     const near: chunks.Position = .{ .x = 3, .y = 5, .z = 7 };
@@ -550,6 +562,22 @@ test "blocks read, set and block entity data read where nothing is in memory are
     // The set reads its block once before and twice after, as LevelChunk.setBlockState and
     // Level.setBlock do.
     try testing.expectEqual(module.WorldBlocks.Outside{ .reads = 5, .edits = 1, .data = 1 }, fixture.blocks.outside);
+    // What fits is read, what does not says so, and the first always fits or the buffer is too small.
+    const beside: chunks.Position = .{ .x = 4, .y = 5, .z = 7 };
+    try fixture.blocks.entity_data.?.set(0, near, "four");
+    try fixture.blocks.entity_data.?.set(0, beside, "fives");
+    found.bytes = stored[0..8];
+    // What block changes send after an edit is read here in a tick, and no table is: a read would
+    // wait for a reader for ever.
+    const readers = &fixture.workspaces.resources.readers;
+    const lent = readers.available;
+    readers.available = 0;
+    defer readers.available = lent;
+    try fixture.blocks.data(0, &.{ near, beside }, &found);
+    try testing.expectEqualStrings("four", values[0].?);
+    try testing.expectEqual([2]bool{ true, false }, complete);
+    found.bytes = stored[0..3];
+    try testing.expectError(error.BufferTooSmall, fixture.blocks.data(0, &.{ near, beside }, &found));
 }
 
 test "all the land wanted comes in one tick once it was read, more columns than are read at once" {

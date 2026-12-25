@@ -467,8 +467,8 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqual(@as(?usize, 3), try records.Value.init(try store.openSpace(vanilla.Difficulty.id), native.workspace.resources).read(&difficulty_bytes));
     try std.testing.expectEqualSlices(u8, &.{ 1, 3, 1 }, &difficulty_bytes);
     const inhabited_space = try store.openSpace(vanilla.LocalDifficulty.id);
-    try std.testing.expectEqual(@as(?i64, 4200), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -1, .z = -1 }));
-    try std.testing.expectEqual(@as(?i64, null), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -2, .z = -1 }));
+    try std.testing.expectEqual(@as(?vanilla.LocalDifficulty.Inhabited, .{ .total = 4200 }), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -1, .z = -1 }));
+    try std.testing.expectEqual(@as(?vanilla.LocalDifficulty.Inhabited, null), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -2, .z = -1 }));
     var book_key: [16]u8 = undefined;
     std.mem.writeInt(u128, &book_key, mapped, .big);
     var book_bytes: [4096]u8 = undefined;

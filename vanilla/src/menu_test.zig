@@ -29,6 +29,7 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const Containers = @import("vanilla_containers").containers.Containers;
 const Chests = @import("vanilla_chests").chests.Chests;
 const FurnaceBlocks = @import("vanilla_furnaces").furnace_blocks.FurnaceBlocks;
+const FurnaceState = @import("vanilla_furnaces").furnace_blocks.State;
 const CraftingTables = @import("vanilla_crafting_tables").crafting_tables.CraftingTables;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -139,7 +140,7 @@ const BlockScene = struct {
 
     /// What the furnaces keep: those lit and what they cooked.
     fn checkpoint(self: *const BlockScene) !void {
-        try self.furnaces.checkpoint(self.furnaces.deps.storage);
+        try self.base.checkpoint(self.furnaces.deps.storage);
     }
 };
 
@@ -173,20 +174,12 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         // Never started: nothing replicates orbs here.
         .syncs = try EntitySyncs.init(allocator, .{}, .{ .players = fixture.players, .sessions = fixture.service, .packets = sender, .entities = fixture.bodies }),
     });
-    // Orbs hear of the columns that load, and of those that tick, from the first tick on.
-    // Their rows are asked for in one tick and here in the next, and what runs starts after it.
-    for (0..3) |_| {
-        domains.tick();
-        try columns.tick();
-        try entity_columns.tick();
-        try columns.checkpoint(try store.openSpace(Columns.id));
-        resources.release();
-    }
     const world_blocks = physics.deps.levels.deps.world_blocks;
     const actions = try BlockActions.init(allocator, .{});
     const base = try Containers.init(allocator, .{}, .{
         .players = fixture.players,
         .domains = domains,
+        .columns = columns,
         .player_states = fixture.player_states,
         .inventory = fixture.menu,
         .inventories = fixture.ownership,
@@ -209,7 +202,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
             .players = fixture.players,
             .player_states = fixture.player_states,
         }),
-        .furnaces = try FurnaceBlocks.init(allocator, store.io, .{}, .{
+        .furnaces = try FurnaceBlocks.init(allocator, .{
             .containers = base,
             .furnaces = fixture.kinds.furnaces,
             .actions = actions,
@@ -219,7 +212,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
             .inventory = fixture.menu,
             .inventories = fixture.ownership,
             .experience = experience,
-            .metrics = registry,
+            .columns = columns,
             .storage = try store.openSpace(FurnaceBlocks.id),
             .record_workspaces = resources,
         }),
@@ -231,6 +224,15 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .levels = physics.deps.levels,
         .resources = resources,
     };
+    // Orbs and furnaces hear of the columns that load, and of those that tick, from the first tick on.
+    // Their rows are asked for in one tick and here in the next, and what runs starts after it.
+    for (0..3) |_| {
+        domains.tick();
+        try columns.tick();
+        try entity_columns.tick();
+        try columns.checkpoint(try store.openSpace(Columns.id));
+        resources.release();
+    }
     return scene;
 }
 
@@ -423,6 +425,73 @@ test "interrupted container saves recover a complete ownership snapshot" {
             try std.testing.expectEqualSlices(u64, &totals, &recovered);
         }
     }
+}
+
+test "furnaces go with their column and come back as they were, with what they cooked" {
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "furnaces", .io_mode = .standard });
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
+    const base = containers.base;
+    const Turn = struct {
+        fn take(scene: *BlockScene, x: f64, space: storage.Space) !void {
+            const player = &scene.base.deps.players.records[0];
+            player.position.x = x;
+            for (0..4) |_| {
+                scene.base.deps.domains.tick();
+                try scene.base.deps.columns.tick();
+                scene.base.compact();
+                try scene.base.checkpoint(space);
+                try scene.base.deps.columns.checkpoint(space);
+                scene.resources.release();
+            }
+        }
+    };
+    const world = fixture.players.records[0].world;
+    // Lit in an order that is not that of their places.
+    const keys = [_]ContainerKey{ .{ .world = world, .position = .{ .x = 9, .y = 5, .z = 0 } }, .{ .world = world, .position = .{ .x = 4, .y = -3, .z = 2 } } };
+    for (keys, 1..) |key, burning| {
+        try std.testing.expect(try containers.furnaces.activate(key));
+        const state = Containers.stateOf(FurnaceState, &base.ticking(key).?.state);
+        state.burn_left = @intCast(burning * 10);
+        state.burn_total = 100;
+    }
+    for (0..3) |_| try containers.furnaces.recordCooking(keys[0], 0, null);
+    try containers.furnaces.recordCooking(keys[0], 1, 0.5);
+    const space = containers.furnaces.deps.storage;
+    try Turn.take(containers, 8, space);
+    try std.testing.expectEqual(2, base.active_count);
+
+    try Turn.take(containers, 100_000, space);
+    try std.testing.expectEqual(0, base.active_count);
+    try std.testing.expectEqual(0, base.active.len);
+    try std.testing.expectEqual(0, containers.furnaces.earned.len);
+
+    try Turn.take(containers, 8, space);
+    try std.testing.expectEqual(2, base.active_count);
+    for (keys, 1..) |key, burning| try std.testing.expectEqual(@as(u32, @intCast(burning * 10)), containers.furnaces.furnaceState(key.world, key.position).burn_left);
+    try std.testing.expectEqual(2, containers.furnaces.earned.len);
+    try containers.furnaces.recordCooking(keys[0], 0, null);
+    var cooked: u32 = 0;
+    var each = containers.furnaces.earned.range(0, std.math.maxInt(u256));
+    while (each.next()) |entry| cooked += entry.value.count;
+    try std.testing.expectEqual(5, cooked);
+
+    // One out is gone for good.
+    try base.stop(keys[1]);
+    try Turn.take(containers, 100_000, space);
+    try Turn.take(containers, 8, space);
+    try std.testing.expectEqual(1, base.active_count);
+    try std.testing.expect(containers.furnaces.isLit(keys[0]) and !containers.furnaces.isLit(keys[1]));
 }
 
 const crafting = @import("vanilla_crafting").crafting;

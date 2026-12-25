@@ -27,7 +27,31 @@ pub const Columns = struct {
         inputs: *lightning_rod.Inputs,
     };
 
+    /// Whoever keeps something by column that may be asked for before its own turn in a tick, as
+    /// what a block holds is: told of columns as they come and go.
+    pub const Follower = struct {
+        context: *anyopaque,
+        /// Columns loaded no more, whether or not their rows had come.
+        left: *const fn (context: *anyopaque, columns: []const Domains.View.Change) anyerror!void,
+        /// Columns whose rows came, to be read now.
+        came: *const fn (context: *anyopaque, columns: []const Column) anyerror!void,
+
+        pub fn init(comptime Context: type, context: *Context, comptime left: fn (*Context, []const Domains.View.Change) anyerror!void, comptime came_: fn (*Context, []const Column) anyerror!void) Follower {
+            const Adapter = struct {
+                fn callLeft(raw: *anyopaque, columns: []const Domains.View.Change) anyerror!void {
+                    return left(@ptrCast(@alignCast(raw)), columns);
+                }
+                fn callCame(raw: *anyopaque, columns: []const Column) anyerror!void {
+                    return came_(@ptrCast(@alignCast(raw)), columns);
+                }
+            };
+            return .{ .context = context, .left = Adapter.callLeft, .came = Adapter.callCame };
+        }
+    };
+
+    allocator: std.mem.Allocator,
     deps: Dependencies,
+    followers: std.ArrayList(Follower) = .empty,
     arrivals: *Arrivals,
     /// By row of the view, whether the column's rows came.
     here: std.DynamicBitSetUnmanaged,
@@ -46,6 +70,7 @@ pub const Columns = struct {
         const arrivals = &deps.record_workspaces.columns;
         const rows = deps.domains.view.capacity();
         self.* = .{
+            .allocator = allocator,
             .deps = deps,
             .arrivals = arrivals,
             .here = try .initEmpty(allocator, rows),
@@ -57,6 +82,11 @@ pub const Columns = struct {
         deps.domains.waitForRows();
         deps.inputs.reserve(1);
         return self;
+    }
+
+    /// Tells it of columns from now on, after those that began to follow before.
+    pub fn follow(self: *Columns, follower: Follower) !void {
+        try self.followers.append(self.allocator, follower);
     }
 
     pub fn subject(column: Column) u128 {
@@ -77,8 +107,16 @@ pub const Columns = struct {
     /// After the domains moved, and before whoever keeps something by column.
     pub fn tick(self: *Columns) !void {
         const domains = self.deps.domains;
-        for (domains.view.stopped(.loaded)) |change| self.here.unset(change.row);
+        const stopped = domains.view.stopped(.loaded);
+        for (stopped) |change| self.here.unset(change.row);
+        if (stopped.len != 0) for (self.followers.items) |follower| try follower.left(follower.context, stopped);
         for (domains.view.started(.loaded)) |change| self.want(change.column);
+        try self.takeRows();
+        if (self.arrived_count != 0) for (self.followers.items) |follower| try follower.came(follower.context, self.came());
+    }
+
+    fn takeRows(self: *Columns) !void {
+        const domains = self.deps.domains;
         // One simulated from now on whose rows came as it was only in view waits for them no more.
         for (domains.simulation.started(.readable)) |change| if (self.loaded(change.column)) domains.rowsCame(change.row);
         self.arrived_count = 0;

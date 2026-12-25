@@ -5,6 +5,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const records = @import("records");
 const BlockProperties = @import("block_properties").BlockProperties;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 
 const assert = std.debug.assert;
 
@@ -66,7 +67,7 @@ pub const Reader = struct {
 
     /// The batch's next block entity and its data, in the order added, valid until the next call.
     /// Null once all are taken, and the batch is empty again.
-    pub fn next(self: *Reader, source: *chunks.Chunks) !?Entry {
+    pub fn next(self: *Reader, source: *WorldBlocks) !?Entry {
         if (self.taken == self.count) {
             self.count = 0;
             self.taken = 0;
@@ -76,7 +77,7 @@ pub const Reader = struct {
         if (self.taken == self.read_end) {
             const positions = self.positions[self.taken..self.count];
             var output: records.PackedRead = .{ .bytes = self.bytes, .values = self.values[0..positions.len], .complete = self.complete[0..positions.len] };
-            try source.blockEntities(self.world, positions, &output);
+            try source.data(self.world, positions, &output);
             assert(self.complete[0]);
             var whole: usize = 0;
             while (whole < positions.len and self.complete[whole]) whole += 1;
@@ -124,15 +125,20 @@ test "a batch reads what each block entity stored, in order, across reads the bu
         tag.* = .{ 10, 1, 0, 1, 'a', @intCast(index), 0, 0 };
         if (index % 2 == 0) try source.setBlockEntities(5, &.{.{ .position = .{ .x = @intCast(index), .y = -3, .z = 7 }, .state = 1, .bytes = tag }});
     }
+    // Blocks with nothing in memory, which read the store.
+    const loaded = try allocator.create(WorldBlocks);
+    loaded.deps.chunks = source;
+    loaded.entity_data = null;
+    loaded.removal_count = 0;
     for (0..2) |_| {
         reader.begin(5);
         for (0..10) |index| reader.add(.{ .x = @intCast(index), .y = -3, .z = 7 }, 1);
         for (0..10) |index| {
-            const entry = (try reader.next(source)).?;
+            const entry = (try reader.next(loaded)).?;
             try std.testing.expectEqual(@as(i32, @intCast(index)), entry.position.x);
             try std.testing.expectEqualStrings("test:chest", entry.name);
             try std.testing.expectEqualSlices(u8, if (index % 2 == 0) &tags[index] else &empty_compound, entry.tag);
         }
-        try std.testing.expect(try reader.next(source) == null);
+        try std.testing.expect(try reader.next(loaded) == null);
     }
 }

@@ -14,6 +14,9 @@ const packets = @import("minecraft_packets");
 const minecraft = @import("minecraft_model");
 const wire = @import("wire_1_21_5");
 const Domains = @import("domains").domains.Domains;
+const Column = @import("domains").domains.Column;
+const Columns = @import("domains").columns.Columns;
+const records = @import("records");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
@@ -27,27 +30,20 @@ pub const Key = struct {
     world: u32,
     position: chunks.Position,
 
+    /// Its column first, so that a column's rows come with it.
     pub fn encode(self: Key) [16]u8 {
-        var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u32, bytes[0..4], self.world, .big);
-        std.mem.writeInt(i32, bytes[4..8], self.position.x, .big);
-        std.mem.writeInt(i32, bytes[8..12], self.position.y, .big);
-        std.mem.writeInt(i32, bytes[12..16], self.position.z, .big);
-        return bytes;
+        return records.Arrivals.placeKey(self.world, self.position.x, self.position.y, self.position.z);
     }
 
-    /// The key as one number, its world, then x, y and z.
+    /// The key as one number, those of a column together.
     pub fn place(self: Key) u128 {
-        return std.mem.readInt(u128, &self.encode(), .big);
+        return records.Arrivals.place(self.world, self.position.x, self.position.y, self.position.z);
     }
 
     pub fn decode(bytes: []const u8) !Key {
         if (bytes.len != 16) return error.CorruptContainer;
-        return .{ .world = std.mem.readInt(u32, bytes[0..4], .big), .position = .{
-            .x = std.mem.readInt(i32, bytes[4..8], .big),
-            .y = std.mem.readInt(i32, bytes[8..12], .big),
-            .z = std.mem.readInt(i32, bytes[12..16], .big),
-        } };
+        const at = records.Arrivals.placeOf(std.mem.readInt(u128, bytes[0..16], .big));
+        return .{ .world = at.world, .position = .{ .x = at.x, .y = at.y, .z = at.z } };
     }
 
     pub fn owner(self: Key) u128 {
@@ -95,6 +91,8 @@ pub const Containers = struct {
     pub const Dependencies = struct {
         players: *Players,
         domains: *Domains,
+        /// Block entities that tick come and go with their column.
+        columns: *Columns,
         player_states: *PlayerStates,
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
@@ -159,8 +157,14 @@ pub const Containers = struct {
         tick: *const fn (context: *anyopaque, tick: *Tick) anyerror!bool,
         /// After its tick's slots are written, those of one whose slots changed.
         changed: ?*const fn (context: *anyopaque, key: Key, stacks: []const ?inventories.Stack) anyerror!void = null,
-        /// It stopped ticking: its record goes.
-        forget: *const fn (context: *anyopaque, key: Key) anyerror!void,
+    };
+
+    /// Where a ticking kind's block entities are kept, a row each by its key.
+    const Kept = struct {
+        table: records.Table,
+        rows: records.Arriving,
+        encode: *const fn (state: *align(8) [state_bytes]u8, out: *[state_bytes]u8) []const u8,
+        decode: *const fn (row: []const u8, state: *align(8) [state_bytes]u8) anyerror!void,
     };
 
     /// One block entity's tick.
@@ -249,13 +253,13 @@ pub const Containers = struct {
     const Watch = struct { owner: u128 = 0, slots: [54]u16 = undefined, dirty: u64 = 0, users: usize = 0 };
 
     /// A block entity with work to do, in the order they began, as vanilla's block entity tickers
-    /// are. One done stays where it is until the tick's end closes the gap.
-    /// A ticking block entity: its state, and the state its row holds, if it has one.
+    /// are, those of a column as it comes. One done stays where it is until the tick's end closes the
+    /// gap. Its state, and the state its row holds, if it has one.
     pub const Resident = struct { key: Key, kind: KindId, gone: bool = false, stored: bool, state: [state_bytes]u8 align(8), saved: [state_bytes]u8 align(8) };
 
-    /// Whether a ticking block entity changed since its row was written, which its kind writes
-    /// now if it did: a row is written once for each change, never because a commit came.
-    pub fn unsaved(resident: *Resident) bool {
+    /// Whether a ticking block entity changed since its row was written, which is written now if it
+    /// did: a row is written once for each change, never because a commit came.
+    fn unsaved(resident: *Resident) bool {
         if (resident.stored and std.mem.eql(u8, &resident.state, &resident.saved)) return false;
         resident.saved = resident.state;
         resident.stored = true;
@@ -265,6 +269,8 @@ pub const Containers = struct {
     allocator: std.mem.Allocator,
     deps: Dependencies,
     kinds: std.ArrayList(Kind) = .empty,
+    /// By kind, where it is kept, if it is.
+    kept: std.ArrayList(?Kept) = .empty,
     /// ChestMenu for what entities carry, a chest of 27 slots without a lid.
     rows: KindId = undefined,
     ticking_pool: Pages.Pool,
@@ -303,10 +309,11 @@ pub const Containers = struct {
         @memset(self.watches, .{});
         try self.ticking_pool.begin(allocator, .{ .name = "containers", .fixed = config.ticking_memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
         errdefer self.ticking_pool.leave();
-        if (self.ticking_pool.pageCount() < 2) return error.InvalidConfiguration;
+        if (self.ticking_pool.pageCount() < page_reserve) return error.InvalidConfiguration;
         self.active = try .init(allocator, &self.ticking_pool);
         self.active_index = try .init(allocator, &self.ticking_pool);
         self.rows = try self.register(.{ .name = "lightning-rod:entity_container", .context = self, .menu = .{ .rules = menu_click.container_rules } });
+        try deps.columns.follow(.init(Containers, self, left, came));
         try deps.digests.register(.init(Containers, self, id, digest));
         return self;
     }
@@ -341,7 +348,78 @@ pub const Containers = struct {
             }
         }
         try self.kinds.append(self.allocator, kind);
+        try self.kept.append(self.allocator, null);
         return @intCast(self.kinds.items.len - 1);
+    }
+
+    /// Keeps a ticking kind's block entities in a table from now on, their `State` in its own
+    /// `encode` and `decode`. As the server starts.
+    pub fn keep(self: *Containers, comptime State: type, kind: KindId, table: records.Table) !void {
+        assert(self.kinds.items[kind].ticker != null and self.kept.items[kind] == null);
+        const Adapter = struct {
+            fn encode(state: *align(8) [state_bytes]u8, out: *[state_bytes]u8) []const u8 {
+                return stateOf(State, state).encode(out);
+            }
+            fn decode(row: []const u8, state: *align(8) [state_bytes]u8) anyerror!void {
+                stateOf(State, state).* = try State.decode(row);
+            }
+        };
+        self.kept.items[kind] = .{ .table = table, .rows = try self.deps.columns.arrivals.bring(table, .column, &.{null}), .encode = Adapter.encode, .decode = Adapter.decode };
+    }
+
+    /// Those of columns that came tick where they were, in the order the columns came.
+    fn came(self: *Containers, columns: []const Column) !void {
+        for (columns) |column| for (self.kept.items, 0..) |maybe, kind| {
+            const kept = maybe orelse continue;
+            var rows = kept.rows.rows(Columns.subject(column), 0);
+            while (rows.next()) |row| {
+                var state: [state_bytes]u8 align(8) = @splat(0);
+                try kept.decode(row.value, &state);
+                _ = try self.start(@intCast(kind), try Key.decode(row.key), &state, true) orelse return error.ContainerMemory;
+            }
+        };
+    }
+
+    /// Those of columns that left are kept as they are, and tick no more.
+    fn left(self: *Containers, changes: []const Domains.View.Change) !void {
+        var saved = false;
+        for (changes) |change| {
+            const from = Columns.subject(change.column) << 32;
+            while (self.active_index.first(from)) |held| {
+                if (held.key >> 32 != from >> 32) break;
+                if (!saved) try self.save();
+                saved = true;
+                self.drop(held.key);
+            }
+        }
+    }
+
+    pub fn checkpoint(self: *Containers, _: lightning_rod.storage.Space) !void {
+        try self.save();
+    }
+
+    /// Writes the rows of those that changed, a kind's together.
+    fn save(self: *Containers) !void {
+        const room_ = records.Table.write_batch_size;
+        for (self.kept.items, 0..) |maybe, kind| {
+            const kept = maybe orelse continue;
+            errdefer kept.table.fail();
+            var keys: [room_][16]u8 = undefined;
+            var values: [room_][state_bytes]u8 = undefined;
+            var writes: [room_]records.Write = undefined;
+            var count: usize = 0;
+            for (0..self.active.len) |index| {
+                const resident = self.active.at(index);
+                if (resident.gone or resident.kind != kind or !unsaved(resident)) continue;
+                keys[count] = resident.key.encode();
+                writes[count] = .{ .key = &keys[count], .value = kept.encode(&resident.state, &values[count]) };
+                count += 1;
+                if (count < room_) continue;
+                try kept.table.putBatch(&writes);
+                count = 0;
+            }
+            if (count != 0) try kept.table.putBatch(writes[0..count]);
+        }
     }
 
     pub fn slot(world: u32, position: chunks.Position, index: u16) inventories.Slot {
@@ -354,9 +432,13 @@ pub const Containers = struct {
         self.ticking_pool.leave();
     }
 
-    /// Whether memory holds one more ticking block entity, its place and its entry in the index.
+    /// What one more ticking block entity may take: its place, its entry in the index, and what its
+    /// kind keeps beside it.
+    const page_reserve = 4;
+
+    /// Whether memory holds one more ticking block entity.
     pub fn room(self: *const Containers) bool {
-        return self.ticking_pool.freeCount() >= 2;
+        return self.ticking_pool.freeCount() >= page_reserve;
     }
 
     /// A block entity's state, as its kind keeps it, if it ticks.
@@ -383,15 +465,18 @@ pub const Containers = struct {
         return self.active.at(index);
     }
 
-    /// A block entity stops ticking: its kind forgets its record, and its place in the list goes
-    /// once the tick ends.
+    /// A block entity stops ticking: its row goes, and its place in the list once the tick ends.
     pub fn stop(self: *Containers, key: Key) !void {
-        const index = self.active_index.remove(key.place()) orelse return;
-        const resident = self.active.at(index);
+        const resident = self.ticking(key) orelse return;
+        const kept = self.kept.items[resident.kind];
+        if (resident.stored) if (kept) |of| try of.table.put(&key.encode(), null);
+        self.drop(key.place());
+    }
+
+    fn drop(self: *Containers, place: u128) void {
+        const resident = self.active.at(self.active_index.remove(place).?);
         resident.gone = true;
         self.active_count -= 1;
-        const kind = self.kinds.items[resident.kind];
-        try kind.ticker.?.forget(kind.context, key);
     }
 
     /// Closes the gaps those stopped left, the rest keeping their order.
@@ -959,9 +1044,10 @@ test "ticking block entities share the pages of the process past what they once 
         defer containers.ticking_pool.deinit(std.testing.allocator);
         var taken: usize = 0;
         while (containers.room()) : (taken += 1) _ = try containers.ticking_pool.take();
-        // Room for one more is two pages: what is left past the last is less.
-        try std.testing.expectEqual(budget / Containers.Pages.page_bytes - 1, taken);
-        _ = try containers.ticking_pool.take();
+        // What is left past the last is less than one more may take.
+        const left = Containers.page_reserve - 1;
+        try std.testing.expectEqual(budget / Containers.Pages.page_bytes - left, taken);
+        for (0..left) |_| _ = try containers.ticking_pool.take();
         try std.testing.expectError(error.MemoryExhausted, containers.ticking_pool.take());
         try std.testing.expect(containers.ticking_pool.exhausted);
     }

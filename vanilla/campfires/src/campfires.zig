@@ -218,8 +218,6 @@ pub const Campfires = struct {
     kind: Containers.KindId,
     layout: Layout,
     hay_block: u16,
-    /// Campfires with food, by place.
-    table: records.Table,
     /// What a lit campfire deals what is inside it.
     damage: DamageType,
 
@@ -230,7 +228,6 @@ pub const Campfires = struct {
             .kind = undefined,
             .layout = try .init(),
             .hay_block = game_data.registry.block_state_to_block[@intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?)],
-            .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
             .damage = try deps.damage_types.register("minecraft:campfire"),
         };
         try deps.blocks.registerEntityData("minecraft:campfire", data_max);
@@ -240,7 +237,7 @@ pub const Campfires = struct {
         self.kind = try deps.containers.register(.{
             .name = id,
             .context = self,
-            .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .changed = changed, .forget = forget },
+            .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .changed = changed },
         });
         try deps.actions.register(&names, .init(self, apply));
         for (names) |name| {
@@ -272,26 +269,10 @@ pub const Campfires = struct {
         try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = self.layout.stateOf(kind, properties) }}, .{ .immediate = true });
     }
 
-    /// Campfires with food tick again where they were, in the order their records come back.
+    /// Campfires with food tick again where they were as their column comes.
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Campfires {
         const self = try allocate(allocator, deps);
-        self.table.directory = try directory(deps.storage);
-        var after: [16]u8 = undefined;
-        var cursor: records.ScanCursor = .{ .after = &after };
-        var keys: [16][16]u8 = undefined;
-        var values: [16][encoded_bytes]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-        while (true) {
-            const batch = try self.table.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                const key = try Key.decode(entry.key[0..entry.key_len]);
-                const state = try State.decode(entry.value[0..entry.value_len]);
-                assert(deps.containers.ticking(key) == null);
-                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state), true) orelse return error.CampfireMemory;
-            }
-            if (!batch.more) break;
-        }
+        try deps.containers.keep(State, self.kind, .{ .space = deps.storage, .directory = try directory(deps.storage), .root_offset = 8, .resources = deps.record_workspaces.resources });
         return self;
     }
 
@@ -425,33 +406,6 @@ pub const Campfires = struct {
     fn changed(context: *anyopaque, key: Key, stacks: []const ?inventories.Stack) !void {
         const self: *Campfires = @ptrCast(@alignCast(context));
         try self.tell(key, stacks[0..slots]);
-    }
-
-    fn forget(context: *anyopaque, key: Key) !void {
-        const self: *Campfires = @ptrCast(@alignCast(context));
-        var encoded = key.encode();
-        try self.table.put(&encoded, null);
-    }
-
-    pub fn checkpoint(self: *Campfires, _: storage.Space) !void {
-        var keys: [records.Table.write_batch_size][16]u8 = undefined;
-        var values: [records.Table.write_batch_size][encoded_bytes]u8 = undefined;
-        var writes: [records.Table.write_batch_size]records.Write = undefined;
-        var count: usize = 0;
-        errdefer self.deps.storage.fail();
-        const list = &self.deps.containers.active;
-        for (0..list.len) |index| {
-            const entry = list.at(index);
-            if (entry.gone or entry.kind != self.kind or !Containers.unsaved(entry)) continue;
-            keys[count] = entry.key.encode();
-            writes[count] = .{ .key = &keys[count], .value = Containers.stateOf(State, &entry.state).encode(&values[count]) };
-            count += 1;
-            if (count == writes.len) {
-                try self.table.putBatch(writes[0..count]);
-                count = 0;
-            }
-        }
-        if (count != 0) try self.table.putBatch(writes[0..count]);
     }
 };
 

@@ -8,6 +8,7 @@
         .chunks = .{ .path = "../chunks" },
         .lighting = .{ .path = "../lighting" },
         .domains = .{ .path = "../domains" },
+        .entities = .{ .path = "../entities" },
         .game_data = .{ .path = "../game_data" },
         .lightning_rod = .{ .path = ".." },
         .metrics = .{ .path = "../metrics" },

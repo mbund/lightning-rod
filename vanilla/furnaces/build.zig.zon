@@ -9,7 +9,7 @@
         .chunks = .{ .path = "../../chunks" },
         .storage = .{ .path = "../../storage" },
         .records = .{ .path = "../../records" },
-        .metrics = .{ .path = "../../metrics" },
+        .domains = .{ .path = "../../domains" },
         .inventories = .{ .path = "../../inventories" },
         .world_blocks = .{ .path = "../../world_blocks" },
         .players = .{ .path = "../../players" },
