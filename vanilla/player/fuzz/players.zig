@@ -134,8 +134,9 @@ var players: Players = .{};
 /// Inputs that failed. CI run 51538394582: the terrain thread asked memory for frames after a
 /// tick ended, which the next tick's end answers, and the settle check called that a stall. CI run
 /// 51676525059: light owed to a player waited for a frame made of light handed from memory, and
-/// nobody was told once it was made.
-const inputs = [_][]const u8{ @embedFile("inputs/asked_after_the_tick.bytes"), @embedFile("inputs/light_handed_to_a_frame.bytes") };
+/// nobody was told once it was made. CI on e6502471: a player logged in where another had been, and
+/// the settle check held what that one last saw to the blocks.
+const inputs = [_][]const u8{ @embedFile("inputs/asked_after_the_tick.bytes"), @embedFile("inputs/light_handed_to_a_frame.bytes"), @embedFile("inputs/answer_left_in_a_slot.bytes") };
 
 pub fn create() ?fuzz.Explorer {
     return .{ .name = "players", .context = &players, .begin = Players.begin, .step = Players.step, .inputs = &inputs };

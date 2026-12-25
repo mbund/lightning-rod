@@ -30,15 +30,19 @@ fn shapesHold(allocator: std.mem.Allocator, streaming: *Streaming, blocks: *cons
         try writer.print("fuzz seed={d} what floods go by is not the blocks: {any}\n", .{ seed, wrong });
         return false;
     }
+    const views = drift.flooded;
     for (handles) |handle| {
-        const world = streaming.deps.players.records[handle.index].world;
-        const dimension = (streaming.deps.worlds.get(world) orelse continue).dimension;
+        // Who is not placed yet, or is shown everything, is sent nothing by an answer: what lies in
+        // the slot is of whoever was placed there last, or of before.
+        const place = streaming.choosing.places[handle.index] orelse continue;
+        if (!place.hides) continue;
+        const dimension = streaming.deps.worlds.get(place.world).?.dimension;
         if (try drift.answer(&streaming.choosing.answers[handle.index], dimension.minimumSection(), dimension.sectionCount(), now)) |wrong| {
             try writer.print("fuzz seed={d} what player {d} is taken to see is not what the blocks show: {any}\n", .{ seed, handle.index, wrong });
             return false;
         }
     }
-    try writer.print("fuzz seed={d} shapes hold: {d} sections compared, {d} not generated, {d} marks loose, {d} floods\n", .{ seed, drift.compared, drift.unread, drift.loose, drift.flooded });
+    try writer.print("fuzz seed={d} shapes hold: {d} sections compared, {d} not generated, {d} marks loose, {d} views and {d} players' answers flooded again\n", .{ seed, drift.compared, drift.unread, drift.loose, views, drift.flooded - views });
     return true;
 }
 

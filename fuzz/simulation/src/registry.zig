@@ -82,7 +82,11 @@ const Registry = struct {
 
 var registry: Registry = .{};
 
+/// Inputs that failed. CI on e6502471: an edit of the last tick had what a player sees decided anew
+/// after it, and the settle check held the answer the tick had before to the new blocks.
+const inputs = [_][]const u8{@embedFile("inputs/answer_not_taken.bytes")};
+
 /// The registry explorer, one for every run.
 pub fn create() Explorer {
-    return .{ .name = "registry", .context = &registry, .begin = Registry.begin, .step = Registry.step };
+    return .{ .name = "registry", .context = &registry, .begin = Registry.begin, .step = Registry.step, .inputs = &inputs };
 }

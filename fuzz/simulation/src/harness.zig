@@ -517,7 +517,9 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
         unlit = 0;
         var rows = domains.simulation.iterator(.readable);
         while (rows.next()) |change| unlit += @intFromBool(!blocks.thereRow(change.row) or !memory.light.isLit(change.row));
-        if (unlit == 0 and streaming.allSettled() and streaming.lightSettled() and lighting.held == null) break;
+        // A stream is settled by the last answer the tick took, and one made since is of newer blocks:
+        // the next tick takes it as it starts.
+        if (unlit == 0 and streaming.allSettled() and streaming.preparing.idle() and streaming.lightSettled() and lighting.held == null) break;
         // Terrain still at work after the most steps a gap takes is not waiting on anything.
         if (!quiet) continue;
         if (idleBesideWork(server)) |left| {
@@ -532,7 +534,7 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
             landings += 1;
             continue;
         }
-        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming settled {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.allSettled(), streaming.preparing.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, blocks.arrivals.lights });
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming settled {}, preparing idle {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.allSettled(), streaming.preparing.idle(), streaming.preparing.floods.geometry.active != null, streaming.lightSettled(), unlit, blocks.waiting, blocks.arrivals.lights });
         try writer.print("fuzz seed={d} {d} ticks in a row a frame or view landed and nobody was sent anything\n", .{ seed, landings });
         try streaming.choosing.explain(writer);
         return false;
