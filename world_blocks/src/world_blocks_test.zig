@@ -89,7 +89,8 @@ pub const Fixture = struct {
         self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
         self.registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
         self.workspaces = try .init(allocator, io, .{});
-        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 16 + workers * chunks.Chunks.sections_ahead, .generation_workers = workers }, .{
+        // Room for the arrivals of the blocks, and for others a test makes beside them.
+        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 16 + 2 * workers * chunks.Chunks.sections_ahead, .generation_workers = workers }, .{
             .metrics = &self.registry,
             .storage = try self.store.openSpace(chunks.Chunks.id),
             .record_workspaces = self.workspaces,
@@ -645,8 +646,10 @@ test "the nearest column comes after as many passes however many are wanted, and
     const arrivals_module = @import("arrivals.zig");
     const Arrivals = arrivals_module.Arrivals;
     const loads = (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads;
+    // With a tick gone by at each pass, as on a machine too slow for more, and with all of them in one.
     var passes: [2]usize = @splat(0);
-    for ([_]usize{ 100, 10_000 }, &passes) |count, *took| {
+    for ([_]bool{ true, false }) |slow| for ([_]usize{ 100, 10_000 }, &passes) |count, *took| {
+        took.* = 0;
         var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
         defer deterministic.deinit();
         var fixture: Fixture = undefined;
@@ -662,19 +665,19 @@ test "the nearest column comes after as many passes however many are wanted, and
         // Nothing is there yet: each has its turn, a share of them a pass, and then none has.
         try testing.expect(arrivals.poll());
         var had = arrivals.listed;
-        while (arrivals.batch.count == 0) : (took.* += 1) {
+        while (arrivals.entries[0].state != .read) : (took.* += 1) {
             _ = try fixture.terrain.generation.processBatch(deterministic.io());
             try fixture.terrain.poll();
+            if (slow) _ = arrivals.supply(&fixture.blocks.pool, pages);
             _ = arrivals.poll();
             for (had, arrivals.listed) |before, now| try testing.expect(@max(before, now) - @min(before, now) <= loads);
             had = arrivals.listed;
         }
-        try testing.expectEqual(0, arrivals.batch.arrivals[0].row);
         var rest: usize = 0;
         while (arrivals.poll()) rest += 1;
         try testing.expect(rest <= count / (loads / 2) + 2);
-    }
-    try testing.expectEqual(passes[0], passes[1]);
+        if (count != 100) try testing.expectEqual(passes[0], passes[1]);
+    };
 }
 
 test "a column read before an edit never puts older blocks back, and one read after has the edit" {

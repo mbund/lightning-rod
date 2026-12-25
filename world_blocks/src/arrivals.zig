@@ -173,6 +173,8 @@ pub const Arrivals = struct {
     /// The terrain thread's: those of this pass, at most `room`, and the one being packed.
     reading: [read_batch]Reading = undefined,
     room: usize,
+    /// What was generated as those that had their turn were last looked at.
+    generated: u64 = 0,
     requests: [read_batch]chunks.Light.Request = undefined,
     frames: [read_batch]?[]const u8 = undefined,
     complete: [read_batch]bool = undefined,
@@ -450,10 +452,11 @@ pub const Arrivals = struct {
         return taken.turns or left < taken.count;
     }
 
-    /// Takes the nearest to read. Of columns half are such as had their turn, whose sections may be
-    /// there by now, so a near one never waits until every other had its own, and all of them if none
-    /// is to have one. `turns` if any had its turn with this.
+    /// Takes the nearest to read. Of columns half are such as had their turn, once more was generated
+    /// since, so a near one never waits until every other had its own, and all of them if none is to
+    /// have one. `turns` if any had its turn with this.
     fn begin(self: *Arrivals) struct { count: usize, turns: bool } {
+        const generated = self.client.chunks.generation.version();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.failure != null or self.starved or self.stock.count == 0) return .{ .count = 0, .turns = false };
@@ -465,7 +468,10 @@ pub const Arrivals = struct {
         const turns = self.listed[lights_list] + self.listed[wanted_columns] != 0;
         var count = self.takeFrom(lights_list, 0, self.room);
         const others = if (self.listed[wanted_columns] == 0) 0 else (self.room - count + 1) / 2;
-        count = self.takeFrom(columns_lists[self.turn ^ 1], count, self.room - others);
+        if (generated != self.generated) {
+            self.generated = generated;
+            count = self.takeFrom(columns_lists[self.turn ^ 1], count, self.room - others);
+        }
         count = self.takeFrom(wanted_columns, count, self.room);
         return .{ .count = count, .turns = turns };
     }
