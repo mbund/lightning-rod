@@ -541,7 +541,11 @@ pub const Streaming = struct {
             }
             self.choosing.land(slot, frame.state == .ready);
             const entry = &self.choosing.slots[slot];
-            if (entry.landed and frame.trailing) entry.changed.light = @splat(lightSections(frame.count));
+            // Any of it may differ from the light in memory.
+            if (entry.landed and frame.trailing) {
+                entry.changed.light = @splat(lightSections(frame.count));
+                entry.compared = false;
+            }
         }
         for (taken.sealed) |block| {
             self.deps.sessions.trimFrames(block);
@@ -613,7 +617,7 @@ pub const Streaming = struct {
     fn sendColumns(self: *Streaming) !void {
         const choices = self.choosing.list(self.batch_max);
         if (choices.len == 0) return;
-        self.askForLight(choices);
+        try self.askForLight(choices);
         try self.repairBehind(choices);
         for (self.sendChosen(choices)) |*line| self.followLight(line);
     }
@@ -656,8 +660,8 @@ pub const Streaming = struct {
         return lines;
     }
 
-    /// Light that changed since a frame was read follows it in the same tick, to whoever was sent it.
-    /// It is in memory (`askForLight`).
+    /// Light in memory that differs from a frame's follows it in the same tick, to whoever was sent it.
+    /// It is there (`askForLight`).
     fn followLight(self: *Streaming, line: *const Line) void {
         const entry = &self.choosing.slots[line.slot];
         const column = entry.column;
@@ -677,14 +681,34 @@ pub const Streaming = struct {
     }
 
     /// Columns whose light changed since and is not in memory are read again with it, as nothing could
-    /// follow them.
-    fn askForLight(self: *Streaming, choices: []const Choice) void {
+    /// follow them. Of the others, what follows is what differs, found once however many are sent it.
+    fn askForLight(self: *Streaming, choices: []const Choice) !void {
         for (choices) |choice| {
             const entry = &self.choosing.slots[choice.slot];
             if (!entry.landed or entry.changed.light[0] | entry.changed.light[1] == 0) continue;
             var light: memory_light.Sections = undefined;
-            if (!self.deps.lighting.storedLight(entry.column.world, entry.column.x, entry.column.z, &light)) self.askAgain(choice.slot, true);
+            if (!self.deps.lighting.storedLight(entry.column.world, entry.column.x, entry.column.z, &light)) {
+                self.askAgain(choice.slot, true);
+                continue;
+            }
+            if (entry.compared) continue;
+            entry.compared = true;
+            const view = try self.reader.decode(self.deps.sessions.log.frames.whole(self.preparing.frames[choice.slot].bytes, self.frame_bytes));
+            for (&entry.changed.light, 0..) |*sections, layer| {
+                var bits = sections.*;
+                while (bits != 0) : (bits &= bits - 1) {
+                    if (try sameLight(view.layer(layer, @ctz(bits)), light.light[layer][@ctz(bits)])) sections.* &= ~(bits & -%bits);
+                }
+            }
         }
+    }
+
+    /// Whether a frame's section is lit as memory's. Neither holds one level all through as more.
+    fn sameLight(framed: chunks.Light.Layer, stored: @import("lighting").patch.Light) !bool {
+        if (framed == .uniform or stored == .uniform) return framed == .uniform and stored == .uniform and framed.uniform == stored.uniform;
+        var levels: [memory_light.section_bytes]u8 = undefined;
+        try framed.write(&levels);
+        return std.mem.eql(u8, &levels, stored.dense);
     }
 
     /// Of what was chosen, what can go. How many each player gets is counted.

@@ -70,6 +70,8 @@ pub const Slot = struct {
     asked: u64,
     /// What changed since it was asked for.
     changed: Changed,
+    /// Whether the light in `changed` was held to its frame's, and is what differs from it.
+    compared: bool = false,
     /// Asked for with the light of its blocks, as none of them is in memory.
     lit: bool = false,
     /// The tick it was last found behind in, so whoever repairs takes each once.
@@ -837,9 +839,10 @@ pub const Choosing = struct {
     pub fn changedIn(self: *Choosing, column: Column, changed: Changed) void {
         const row = self.view.find(column);
         if (row == none or self.row_slots[row] == none) return;
-        const known = &self.slots[self.row_slots[row]].changed;
-        known.blocks |= changed.blocks;
-        for (&known.light, changed.light) |*held, more| held.* |= more;
+        const entry = &self.slots[self.row_slots[row]];
+        entry.changed.blocks |= changed.blocks;
+        for (&entry.changed.light, changed.light) |*held, more| held.* |= more;
+        if (changed.light[0] | changed.light[1] != 0) entry.compared = false;
     }
 
     /// Whoever holds a column, by player, none if nobody can.

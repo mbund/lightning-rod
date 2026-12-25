@@ -260,8 +260,9 @@ const ClientLight = struct {
     layers: [2][sections_max][2048]u8,
 
     /// Applies one light update exactly as a client does. Sections the packet does not
-    /// name keep what the client had.
-    fn apply(self: *ClientLight, data: []const u8, count: usize) !void {
+    /// name keep what the client had. Answers how many it held just so.
+    fn apply(self: *ClientLight, data: []const u8, count: usize) !u32 {
+        var repeated: u32 = 0;
         var reader = std.Io.Reader.fixed(data);
         var masks: [4]u64 = undefined;
         for (&masks) |*mask| {
@@ -276,11 +277,14 @@ const ClientLight = struct {
                 const bit = @as(u64, 1) << @intCast(section);
                 if (masks[order] & bit != 0) {
                     if (try reader.takeLeb128(u32) != 2048) return error.InvalidLightArray;
-                    @memcpy(&self.layers[layer][section], try reader.take(2048));
+                    const levels = try reader.take(2048);
+                    repeated += @intFromBool(std.mem.eql(u8, &self.layers[layer][section], levels));
+                    @memcpy(&self.layers[layer][section], levels);
                 } else if (masks[order + 2] & bit != 0) @memset(&self.layers[layer][section], 0);
             }
         }
         if (reader.seek != data.len) return error.TrailingLightData;
+        return repeated;
     }
 };
 
@@ -539,7 +543,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
                     try std.testing.expect(Harness.border(x, z) or Harness.fed(x, z) or (side_round and around));
                     if (Harness.fed(x, z)) fed_holders[handle.index] = true;
                     if (west(x, z)) side_holders[handle.index] = true;
-                    try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
+                    _ = try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
                 }
             }
             settled = streaming.allSettled() and streaming.lightSettled();
@@ -1317,6 +1321,10 @@ const JoinClient = struct {
     player: usize = 1,
     /// Light packets sent either player.
     light_packets: u32 = 0,
+    /// Columns whose chunk came in this step, and the light sections sent right after one that were
+    /// just as in it.
+    fresh: [side * side]bool = @splat(false),
+    repeated: u32 = 0,
 
     fn slot(x: i32, z: i32) ?usize {
         if (@abs(x) > join_radius or @abs(z) > join_radius) return null;
@@ -1336,7 +1344,8 @@ const JoinClient = struct {
             const z: i32 = @bitCast(try reader.takeLeb128(u32));
             const at = slot(x, z) orelse return;
             try std.testing.expect(self.held[at]);
-            try self.light[at].apply(header.body[reader.seek..], self.sections);
+            const repeated = try self.light[at].apply(header.body[reader.seek..], self.sections);
+            if (self.fresh[at]) self.repeated += repeated;
             return;
         }
         if (header.id != self.chunk_id) return;
@@ -1356,7 +1365,8 @@ const JoinClient = struct {
             @memset(&self.light[at].layers[1][section], 0xff);
         };
         self.held[at] = true;
-        try self.light[at].apply(header.body[reader.seek..], self.sections);
+        self.fresh[at] = true;
+        _ = try self.light[at].apply(header.body[reader.seek..], self.sections);
     }
 
     fn body(self: *JoinClient, packet: sessions.Service.Taken) ![]const u8 {
@@ -1528,6 +1538,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             while (try self.terrain.generation.processOne(io_)) {}
             try self.terrain.poll();
             var output = self.server.outputBatch();
+            self.client.fresh = @splat(false);
             while (output.next()) |taken| {
                 self.streams.clientsTook(taken);
                 try self.client.took(taken);
@@ -1571,6 +1582,8 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         if (options.quiet and options.lasting == 0 and streaming.counts.repaired.value() != repaired_before) run.editing = false;
     } else return error.NeverViewed;
     const result: Joined = .{ .ticks = run.ticks - joined, .batches = batches, .repaired = streaming.counts.repaired.value() - repaired_before };
+    // Light that follows a column is what differs from the light in it, and no more.
+    try std.testing.expectEqual(0, client.repeated);
     if (options.reveal) {
         // The glowstone starts changing once the player holds its column, and the patches, which
         // the player does not see, queue behind each other.
