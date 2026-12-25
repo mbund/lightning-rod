@@ -1386,7 +1386,8 @@ pub const Lighting = struct {
     }
 
     /// Terrain thread. A tile not prepared for its blocks as they are, of a column the tick waits on
-    /// for its light, the nearest first, by its first column. Those prepared since are read again.
+    /// for its light, the nearest first, by its first column. None if the first found was prepared
+    /// since: its columns are read again, and the next pass looks on.
     pub fn waitingTile(self: *Lighting) !?chunks.Light.Column {
         const memory = self.memory orelse return null;
         const arrivals = memory.blocks.arrivals;
@@ -1404,10 +1405,9 @@ pub const Lighting = struct {
             // Those behind one being generated go on without it.
             if (try self.windowGenerating(origin.world, origin.x, origin.z)) continue;
             if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
-            // Prepared since. Its columns leave the list, which is walked again.
+            // This rings, so another pass follows.
             arrivals.framed(origin.world, origin.x, origin.z, tile);
-            last = null;
-            after = null;
+            return null;
         }
         return null;
     }
