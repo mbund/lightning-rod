@@ -877,7 +877,7 @@ pub const Choosing = struct {
             for (self.slots[0..self.slots_used], 0..) |entry, slot| {
                 if (entry.row == none or !has(self.waitersOf(@intCast(slot)), player)) continue;
                 const at: Position = .{ .x = entry.column.x, .z = entry.column.z };
-                try writer.print("  column {d},{d} asked for {d} ticks ago, {s}{s}\n", .{ at.x, at.z, self.tick - entry.asked, if (!entry.landed) "its frame not landed" else if (!self.decided(player, place, at)) "its frame here, what is seen of it not known" else if (!entry.changed.current()) "its frame here and behind" else if (sender.grant == 0) "its frame here, the client may be sent none" else "its frame here and ready", if (entry.lit) ", asked for with light" else "" });
+                try writer.print("  column {d},{d} asked for {d} ticks ago, {s}{s}\n", .{ at.x, at.z, self.tick - entry.asked, if (!entry.landed) "its frame not landed" else if (!self.decided(player, place, at)) "its frame here, what is seen of it not known" else if (entry.changed.stale()) "its frame here and behind" else if (sender.grant == 0) "its frame here, the client may be sent none" else "its frame here and ready", if (entry.lit) ", asked for with light" else "" });
             }
             for (self.bitsOf(self.wanted, player), 0..) |word, at| {
                 var bits = word;

@@ -1,6 +1,7 @@
 //! Frames that land behind. A frame is of the blocks and light there were as it was read, and the
-//! tick may have changed some of its sections since. Those are made again, from what is in memory, as
-//! the frame is sent, and the rest of it is copied. So what is sent is of now, and no light is owed.
+//! tick may have changed some of its sections since. Where blocks did they are made again, from what is
+//! in memory, as the frame is sent, and the rest of it is copied. Where only light did the frame goes
+//! as it is, and the light after it (`Streaming.followLight`).
 
 const std = @import("std");
 const chunks = @import("chunks");
@@ -19,8 +20,13 @@ pub const Changed = extern struct {
     blocks: u32 = 0,
     light: [2]u32 = .{ 0, 0 },
 
-    /// The one place that says whether a frame is of now.
-    pub fn current(self: Changed) bool {
+    /// The one place that says whether a frame must be made again before it goes. Newer light alone
+    /// follows it.
+    pub fn stale(self: Changed) bool {
+        return self.blocks != 0;
+    }
+
+    fn current(self: Changed) bool {
         return self.blocks | self.light[0] | self.light[1] == 0;
     }
 };
