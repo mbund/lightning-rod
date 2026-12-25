@@ -101,24 +101,17 @@ const Asked = struct {
 /// How far a want is, under the mutex.
 const Entry = struct {
     stamp: u64 = 0,
-    state: enum { none, wanted, unframed, reading, read } = .none,
+    state: enum { none, listed, reading, read } = .none,
+    list: u8 = undefined,
     blocks: bool = false,
     light: bool = false,
     want: Want = undefined,
     previous: u32 = none,
     next: u32 = none,
-
-    /// The light of blocks here is read before columns, as it takes the least for one to tick.
-    fn list(self: *const Entry) ?usize {
-        return switch (self.state) {
-            .wanted => if (self.blocks) 1 else 0,
-            .unframed => unframed,
-            else => null,
-        };
-    }
 };
 
-const Reading = struct { want: Want, stamp: u64, blocks: bool, light: bool };
+/// `waits` once its sections were found not to be there.
+const Reading = struct { want: Want, stamp: u64, blocks: bool, light: bool, waits: bool = false };
 
 /// Whoever lights the columns: the rules frames are to be made under, and room for frames read.
 const Lighting = struct {
@@ -128,8 +121,13 @@ const Lighting = struct {
 };
 
 const none = std.math.maxInt(u32);
-/// The list of rows whose light waits for its tile, after those to read.
-const unframed = 2;
+/// The light of blocks here is read before columns, as it takes the least for one to tick.
+const lights_list = 0;
+/// Columns are on either of two lists: those to have their turn, and those that had it and wait for
+/// their sections. The two change places as every column is to have another turn.
+const columns_lists = [2]u8{ 1, 2 };
+/// Rows whose light waits for its tile, not to be read.
+const unframed = 3;
 
 pub const Arrivals = struct {
     client: chunks.Chunks.Client,
@@ -150,10 +148,11 @@ pub const Arrivals = struct {
     /// Rows whose light is wanted, whose column is, and whose light waits for its tile, a list of each
     /// for every distance, the oldest first: each player's nearest columns come before anyone's
     /// further ones.
-    first: [3][]u32,
-    last: [3][]u32,
-    /// Rows to read.
-    listed: usize = 0,
+    first: [4][]u32,
+    last: [4][]u32,
+    listed: [4]usize = @splat(0),
+    /// Which of the columns' lists holds those to have their turn.
+    turn: u1 = 0,
     stock: Pages.Stock,
     /// Pages of the stock only light asked for by itself may take, and those blocks that come without
     /// their light leave for it beside.
@@ -164,16 +163,15 @@ pub const Arrivals = struct {
     taken: *Batch,
     /// A column that is ready found no room in the stock's pages.
     starved: bool = false,
-    /// The tick had its turn since every column wanted had one.
+    /// Those that had their turn before this tick are to have another.
     sweep: bool = false,
     failure: ?anyerror = null,
     /// Startup only: whether what is read is hashed, and the marks sections are given.
     versions: bool = false,
     marks: []const u8,
 
-    /// The terrain thread's: those of this pass, and the one being packed.
-    reading: []Reading,
-    /// Columns taken to read together, and looked at in a pass between ticks if none is there.
+    /// The terrain thread's: those of this pass, at most `room`, and the one being packed.
+    reading: [read_batch]Reading = undefined,
     room: usize,
     requests: [read_batch]chunks.Light.Request = undefined,
     frames: [read_batch]?[]const u8 = undefined,
@@ -202,7 +200,6 @@ pub const Arrivals = struct {
             .batch = try allocator.create(Batch),
             .taken = try allocator.create(Batch),
             .marks = marks,
-            .reading = try Reserved(Reading).places(allocator, bounds.rows),
             .room = @min(bounds.room, read_batch),
             // Each section is packed into its space before it is read, so the spaces are reserved room.
             .spaces = &(try Reserved([sections_max]Packed.Space).places(allocator, 1))[0],
@@ -296,15 +293,25 @@ pub const Arrivals = struct {
         const lit = self.keepsLight(asked.want.column.count);
         assert(wants == .column or lit);
         entry.* = .{ .stamp = self.stamps, .blocks = wants == .column, .light = lit, .want = asked.want };
-        self.link(row, .wanted, .last);
+        self.link(row, self.wantedList(entry), .last);
     }
 
-    fn link(self: *Arrivals, row: u32, state: @FieldType(Entry, "state"), end: enum { first, last }) void {
+    /// The list a row to be read is on until it had its turn.
+    fn wantedList(self: *const Arrivals, entry: *const Entry) u8 {
+        return if (entry.blocks) columns_lists[self.turn] else lights_list;
+    }
+
+    /// Rows that may be read, whether or not they had their turn.
+    fn readable(self: *const Arrivals) usize {
+        return self.listed[lights_list] + self.listed[columns_lists[0]] + self.listed[columns_lists[1]];
+    }
+
+    fn link(self: *Arrivals, row: u32, list: u8, end: enum { first, last }) void {
         const entry = &self.entries[row];
-        assert(entry.list() == null);
-        entry.state = state;
-        const list = entry.list().?;
-        self.listed += @intFromBool(state == .wanted);
+        assert(entry.state != .listed);
+        entry.state = .listed;
+        entry.list = list;
+        self.listed[list] += 1;
         const first = &self.first[list][entry.want.distance];
         const last = &self.last[list][entry.want.distance];
         entry.previous = if (end == .last) last.* else none;
@@ -315,8 +322,9 @@ pub const Arrivals = struct {
 
     fn unlink(self: *Arrivals, row: u32) void {
         const entry = &self.entries[row];
-        const list = entry.list() orelse return;
-        self.listed -= @intFromBool(entry.state == .wanted);
+        if (entry.state != .listed) return;
+        const list = entry.list;
+        self.listed[list] -= 1;
         if (entry.previous == none) self.first[list][entry.want.distance] = entry.next else self.entries[entry.previous].next = entry.next;
         if (entry.next == none) self.last[list][entry.want.distance] = entry.previous else self.entries[entry.next].previous = entry.previous;
         entry.state = .none;
@@ -336,11 +344,10 @@ pub const Arrivals = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = &self.entries[row];
-        const state = entry.state;
-        const linked = entry.list() != null;
+        const linked = entry.state == .listed;
         if (linked) self.unlink(row);
         entry.want.distance = 0;
-        if (linked) self.link(row, state, .first);
+        if (linked) self.link(row, entry.list, .first);
     }
 
     /// What a replayed tick's record names of a row and has not come. None live.
@@ -395,8 +402,8 @@ pub const Arrivals = struct {
             // Of the rest light has a share as it is wide, room for one at the least.
             self.light_share = @max(1, (pages -| kept) / (column_pages + light_pages)) * light_pages -| (spare -| kept);
             self.starved = false;
-            self.sweep = true;
-            break :held .{ self.stock.count, self.stock.count != 0 and self.listed != 0 };
+            self.sweep = self.listed[columns_lists[self.turn ^ 1]] != 0;
+            break :held .{ self.stock.count, self.stock.count != 0 and self.readable() != 0 };
         };
         if (rings) self.client.chunks.ready().set(self.io);
         return held;
@@ -421,60 +428,78 @@ pub const Arrivals = struct {
     pub fn due(self: *Arrivals) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return !self.starved and self.stock.count != 0 and self.listed != 0;
+        return !self.starved and self.stock.count != 0 and self.readable() != 0;
     }
 
-    /// Terrain thread. Reads columns wanted, the nearest first, and packs every one whose sections
-    /// are there, as many as the stock has pages for, which bounds what others wait for the thread.
-    /// One whose sections are not, as they are generated or read, is passed over, so it never holds
-    /// back those behind it: once a tick every column wanted has its turn, and in the passes between,
-    /// which come with each section generated, the nearest `room`. Says whether it did anything,
-    /// after which more may be there to read.
+    /// Terrain thread. Reads the nearest `room` columns wanted, no more in a pass, as others wait for
+    /// the thread, and packs every one whose sections are there and the stock has pages for. One whose
+    /// sections are not, as they are generated or read, is passed over, so it never holds back those
+    /// behind it: over the passes that follow every column wanted has its turn once a tick, and in
+    /// each the nearest of those that had it are looked at again. Says whether any had its turn or was
+    /// read, after which more may be there to read.
     pub fn poll(self: *Arrivals) bool {
-        var waiting: usize = 0;
-        var progressed = false;
-        while (self.begin(waiting)) |taken| {
-            const readings = self.reading[waiting..][0..taken];
-            waiting += self.read(readings, &progressed) catch |err| failed: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                self.failure = err;
-                break :failed 0;
-            };
-        }
-        self.putBack(self.reading[0..waiting]);
-        return progressed;
+        const taken = self.begin();
+        if (taken.count == 0) return false;
+        const left = self.read(self.reading[0..taken.count]) catch |err| {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.failure = err;
+            return true;
+        };
+        self.putBack(self.reading[0..left]);
+        return taken.turns or left < taken.count;
     }
 
-    /// Takes the nearest wanted to read, behind the `waiting` this pass passed over. None once every
-    /// one had its turn, or as many as have one between ticks.
-    fn begin(self: *Arrivals, waiting: usize) ?usize {
+    /// Takes the nearest to read. Of columns half are such as had their turn, whose sections may be
+    /// there by now, so a near one never waits until every other had its own, and all of them if none
+    /// is to have one. `turns` if any had its turn with this.
+    fn begin(self: *Arrivals) struct { count: usize, turns: bool } {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.failure != null or self.starved or self.stock.count == 0 or (waiting >= self.room and !self.sweep)) return null;
-        var count: usize = 0;
-        for (self.first[0..unframed]) |lists| for (lists) |*first| while (first.* != none and count < @min(self.room, self.reading.len - waiting)) : (count += 1) {
+        if (self.failure != null or self.starved or self.stock.count == 0) return .{ .count = 0, .turns = false };
+        if (self.sweep and self.listed[columns_lists[self.turn]] == 0) {
+            self.turn ^= 1;
+            self.sweep = false;
+        }
+        const wanted_columns = columns_lists[self.turn];
+        const turns = self.listed[lights_list] + self.listed[wanted_columns] != 0;
+        var count = self.takeFrom(lights_list, 0, self.room);
+        const others = if (self.listed[wanted_columns] == 0) 0 else (self.room - count + 1) / 2;
+        count = self.takeFrom(columns_lists[self.turn ^ 1], count, self.room - others);
+        count = self.takeFrom(wanted_columns, count, self.room);
+        return .{ .count = count, .turns = turns };
+    }
+
+    /// The nearest rows of a list, behind the `held` taken before, up to `most` with them. How many
+    /// there are then.
+    fn takeFrom(self: *Arrivals, list: u8, held: usize, most: usize) usize {
+        var count = held;
+        for (self.first[list]) |*first| while (first.* != none and count < most) : (count += 1) {
             const row = first.*;
             self.unlink(row);
             const entry = &self.entries[row];
             entry.state = .reading;
-            self.reading[waiting + count] = .{ .want = entry.want, .stamp = entry.stamp, .blocks = entry.blocks, .light = entry.light };
+            self.reading[count] = .{ .want = entry.want, .stamp = entry.stamp, .blocks = entry.blocks, .light = entry.light };
         };
-        if (self.listed == 0) self.sweep = false;
-        return if (count == 0) null else count;
+        return count;
     }
 
-    /// Those not read are wanted again, before all others as far, in their order.
+    /// Those whose sections are not there had their turn. Any other not read is wanted again, before
+    /// all others as far, in their order.
     fn putBack(self: *Arrivals, readings: []const Reading) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        for (readings) |reading| {
+            if (!reading.waits or !self.isReading(reading)) continue;
+            self.entries[reading.want.row].light = reading.light;
+            self.link(reading.want.row, columns_lists[self.turn ^ 1], .last);
+        }
         var at = readings.len;
         while (at > 0) {
             at -= 1;
             const reading = readings[at];
-            if (!self.isReading(reading)) continue;
-            self.entries[reading.want.row].light = reading.light;
-            self.link(reading.want.row, .wanted, .first);
+            if (reading.waits or !self.isReading(reading)) continue;
+            self.link(reading.want.row, self.wantedList(&self.entries[reading.want.row]), .first);
         }
     }
 
@@ -485,7 +510,7 @@ pub const Arrivals = struct {
 
     /// Reads columns, the light of all of them asked for at once. Those left, which wait, are moved to
     /// the front, and how many they are.
-    fn read(self: *Arrivals, readings: []Reading, progressed: *bool) !usize {
+    fn read(self: *Arrivals, readings: []Reading) !usize {
         const owner = self.client.chunks;
         var lit: usize = 0;
         for (readings) |reading| {
@@ -517,11 +542,8 @@ pub const Arrivals = struct {
             };
             var next = reading;
             if (!starved) switch (try self.readColumn(&next, found, mark)) {
-                .done => {
-                    progressed.* = true;
-                    continue;
-                },
-                .waits => {},
+                .done => continue,
+                .again => {},
                 .starved => starved = true,
             };
             readings[left] = next;
@@ -535,7 +557,7 @@ pub const Arrivals = struct {
 
     /// A column read is packed, or for nobody, or its light waits for its tile. It waits to be read
     /// again, or found no page left.
-    const Outcome = enum { done, waits, starved };
+    const Outcome = enum { done, again, starved };
 
     fn readColumn(self: *Arrivals, reading: *Reading, found: Found, mark: u64) !Outcome {
         const owner = self.client.chunks;
@@ -547,7 +569,7 @@ pub const Arrivals = struct {
         const handed = self.handed.load(.acquire);
         if (found == .again) {
             owner.ready().set(self.io);
-            return .waits;
+            return .again;
         }
         var light: world_light.Sections = .{};
         var lit = found == .frame and self.unpack(found.frame, &reading.want, &light);
@@ -561,7 +583,8 @@ pub const Arrivals = struct {
             if (!complete[0]) {
                 // What is not made has no frame: its light is not looked for each time it is tried.
                 reading.light = false;
-                return .waits;
+                reading.waits = true;
+                return .again;
             }
         }
         defer owner.releaseMany(leases[0..held]);
@@ -570,13 +593,13 @@ pub const Arrivals = struct {
             lit = owner.lightClean(at, column.minimum, count);
             if (lit and owner.writeMark() != mark) {
                 owner.ready().set(self.io);
-                return .waits;
+                return .again;
             }
         }
         if (!lit and !reading.blocks) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (self.isReading(reading.*)) self.link(row, .unframed, .last);
+            if (self.isReading(reading.*)) self.link(row, unframed, .last);
             return .done;
         }
 
@@ -659,7 +682,7 @@ pub const Arrivals = struct {
         defer self.mutex.unlock(self.io);
         var distance: usize = 0;
         var row: u32 = none;
-        if (after) |given| if (self.entries[given].state == .unframed) {
+        if (after) |given| if (self.entries[given].state == .listed and self.entries[given].list == unframed) {
             row = self.entries[given].next;
             distance = self.entries[given].want.distance + 1;
         };
@@ -679,12 +702,12 @@ pub const Arrivals = struct {
                 const column = self.entries[row].want.column;
                 if (column.world == world and column.x -| x >= 0 and column.x -| x < side and column.z -| z >= 0 and column.z -| z < side) {
                     self.unlink(row);
-                    self.link(row, .wanted, .last);
+                    self.link(row, lights_list, .last);
                 }
                 row = next;
             }
         }
-        if (self.listed != 0) self.client.chunks.ready().set(self.io);
+        if (self.listed[lights_list] != 0) self.client.chunks.ready().set(self.io);
     }
 
     /// A column's states and biomes, however its sections are stored.

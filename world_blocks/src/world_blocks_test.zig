@@ -619,6 +619,7 @@ test "all the land wanted comes in one tick once it was read, more columns than 
     try fixture.init(io, "land", 32 * 1024 * 1024);
     defer fixture.deinit();
     const simulation = &fixture.domains.simulation;
+    const loads = (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads;
     // Generated and stored first, then wanted again by both players at once.
     for (0..2) |round| {
         for (0..2) |slot| simulation.move(slot, .{ .world = 0, .x = @intCast(slot * 40), .z = 0, .radius = 1 });
@@ -626,12 +627,54 @@ test "all the land wanted comes in one tick once it was read, more columns than 
         while (ticks == 0 or fixture.blocks.waiting > 0) : (ticks += 1) {
             if (round == 1) try testing.expect(ticks < 2);
             try fixture.step();
-            while (try fixture.terrain.generation.processBatch(io) != 0 or try fixture.terrain.pass() or fixture.blocks.arrivals.poll()) {}
+            while (true) {
+                const before = fixture.blocks.arrivals.batch.count;
+                const progressed = try fixture.terrain.generation.processBatch(io) != 0 or try fixture.terrain.pass() or fixture.blocks.arrivals.poll();
+                // Whatever else the thread does has its turn after each few.
+                try testing.expect(fixture.blocks.arrivals.batch.count - before <= loads);
+                if (!progressed) break;
+            }
         }
-        try testing.expect(simulation.count() > (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads);
+        try testing.expect(simulation.count() > loads);
         for (0..2) |slot| simulation.move(slot, null);
         try fixture.step();
     }
+}
+
+test "the nearest column comes after as many passes however many are wanted, and none keeps the thread for more than its share" {
+    const arrivals_module = @import("arrivals.zig");
+    const Arrivals = arrivals_module.Arrivals;
+    const loads = (WorldBlocks.Configuration{ .blocks_of = &.{} }).loads;
+    var passes: [2]usize = @splat(0);
+    for ([_]usize{ 100, 10_000 }, &passes) |count, *took| {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        var fixture: Fixture = undefined;
+        try fixture.init(deterministic.io(), "bounded", 32 * 1024 * 1024);
+        defer fixture.deinit();
+        const allocator = fixture.arena.allocator();
+        const pages = loads * (arrivals_module.column_pages + arrivals_module.light_pages);
+        const arrivals: *Arrivals = try .init(allocator, fixture.terrain, &fixture.blocks.pool, fixture.blocks.arrivals.marks, .{ .rows = count, .distances = count, .room = loads, .pages = pages });
+        const wants = try allocator.alloc(arrivals_module.Want, count);
+        for (wants, 0..) |*want, row| want.* = .{ .row = @intCast(row), .column = .{ .world = 0, .x = @intCast(row), .z = 0, .minimum = -1, .count = 3 }, .distance = @intCast(row) };
+        arrivals.want(wants);
+        _ = arrivals.supply(&fixture.blocks.pool, pages);
+        // Nothing is there yet: each has its turn, a share of them a pass, and then none has.
+        try testing.expect(arrivals.poll());
+        var had = arrivals.listed;
+        while (arrivals.batch.count == 0) : (took.* += 1) {
+            _ = try fixture.terrain.generation.processBatch(deterministic.io());
+            try fixture.terrain.poll();
+            _ = arrivals.poll();
+            for (had, arrivals.listed) |before, now| try testing.expect(@max(before, now) - @min(before, now) <= loads);
+            had = arrivals.listed;
+        }
+        try testing.expectEqual(0, arrivals.batch.arrivals[0].row);
+        var rest: usize = 0;
+        while (arrivals.poll()) rest += 1;
+        try testing.expect(rest <= count / (loads / 2) + 2);
+    }
+    try testing.expectEqual(passes[0], passes[1]);
 }
 
 test "a column read before an edit never puts older blocks back, and one read after has the edit" {
