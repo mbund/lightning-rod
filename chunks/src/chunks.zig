@@ -1155,14 +1155,13 @@ pub const Chunks = struct {
     }
 
     /// Terrain thread, in a pass where nothing else had work. A batch of the store's columns for
-    /// each topology, as far as its budget lets. Whether it looked at any, which wakes the thread
-    /// for another pass, where everything else goes first again.
+    /// each topology, as far as its budget lets. Whether it looked at any, after which
+    /// terrain takes another pass, where everything else goes first again.
     pub fn countSaved(self: *Chunks) !bool {
         assert(self.ownsCurrentThread());
         var counted = false;
         var cursor = self.topologies;
         while (cursor) |queue| : (cursor = queue.next) counted = try self.countSavedOf(queue) or counted;
-        if (counted) self.ready().set(self.io);
         return counted;
     }
 
@@ -1796,8 +1795,7 @@ pub const Chunks = struct {
         _ = try self.pass();
     }
 
-    /// The store's own work, once. Whether it did anything, which wakes the terrain thread for
-    /// another pass.
+    /// The store's own work, once. Whether it did anything, after which terrain takes another pass.
     pub fn pass(self: *Chunks) !bool {
         assert(self.ownsCurrentThread());
         // The derived cache found the disk full: nothing more is written, as for damage.
@@ -1808,7 +1806,6 @@ pub const Chunks = struct {
         try collected;
         var progressed = try self.cache.backend.store.merge();
         progressed = try self.answerTopologies() or progressed;
-        if (progressed) self.ready().set(self.io);
         return progressed;
     }
 };

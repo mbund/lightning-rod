@@ -531,7 +531,7 @@ pub const Preparing = struct {
         defer cpu.end();
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         const began = std.Io.Clock.now(.awake, self.io);
-        const progressed = switch (stage) {
+        return switch (stage) {
             .copy => try self.copy(),
             // Copied and solved is not yet made: the frames are kept, or not, by the publish after.
             .solve => solve: {
@@ -546,8 +546,6 @@ pub const Preparing = struct {
                 break :publish try self.publishHeld();
             },
         };
-        if (progressed) self.bell.set(self.io);
-        return progressed;
     }
 
     /// The first step: what the window is to hold next, so a stored world is only read: nothing is
@@ -708,9 +706,7 @@ pub const Preparing = struct {
         const flooded = try self.floods.run(self.io, read_max, self.spent + began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds);
         self.spent = 0;
         self.answerAll();
-        progressed = progressed or flooded;
-        if (progressed) self.bell.set(self.io);
-        return progressed;
+        return progressed or flooded;
     }
 
     /// Whether there is a block to put frames in.

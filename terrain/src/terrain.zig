@@ -11,7 +11,7 @@ pub const Terrain = struct {
     /// Of the pass under way: the step it takes next, and whether any did something.
     next: usize = 0,
     progressed: bool = false,
-    /// Rung since the pass under way began, or its last if none is: another follows.
+    /// Another pass follows: it was rung since the last began, or that did something.
     again: bool = false,
 
     /// Terrain's work in the order a pass takes it, each step handing what it made to the next or to
@@ -82,7 +82,8 @@ pub const Terrain = struct {
         self.start();
     }
 
-    /// One step of a pass. A pass begins once its bell rang, and none does with nothing to look for.
+    /// One step of a pass. A pass begins once its bell rang or the last did something, and none does
+    /// with nothing to look for.
     fn turn(self: *Terrain, told: loop.Part.Turn) !loop.Next {
         const steps = comptime std.enums.values(Step)[1..];
         comptime std.debug.assert(std.enums.values(Step)[0] == .generate);
@@ -96,6 +97,9 @@ pub const Terrain = struct {
         const which = steps[self.next];
         if (which != .count or !self.progressed) self.progressed = try self.step(which) or self.progressed;
         self.next = (self.next + 1) % steps.len;
+        // A step may leave work for one before it, so a pass that did anything is followed by another,
+        // and none has to ring. What only waits did nothing, and whoever ends the wait rings.
+        if (self.next == 0) self.again = self.again or self.progressed;
         return .{ .worked = self.next != 0 or self.again };
     }
 };
