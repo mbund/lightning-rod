@@ -291,8 +291,15 @@ pub const Tape = struct {
     }
 
     /// Holds another run's tick to this run's, on every part. Where they part, says so with the
-    /// parts that differ and the events of the twenty ticks before.
+    /// parts that differ and the events of the twenty ticks before. A tick this run reached a bound
+    /// in has no digest: another run that finishes it parted as well.
     pub fn agrees(self: *Tape, simulation: *Simulation, tick: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+        if (tick > self.digests.items.len) {
+            const bound = self.bound.?;
+            assert(bound.reached == tick);
+            try writer.print("fuzz seed={d}: {s} finished tick {d}, in which the run it follows reached {t}\n", .{ self.seed, label, tick, bound.reason });
+            return false;
+        }
         const other = try self.take(simulation);
         const kept = &self.digests.items[tick - 1];
         if (std.mem.eql(u64, kept[0..self.count], other[0..self.count])) return true;
