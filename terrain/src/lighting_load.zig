@@ -1216,7 +1216,12 @@ test "players due a view at once each have it in a pass where it can be shared o
 /// stands already and a block of every column in view changes every tick or none does.
 const Crowded = struct { ticks: usize, left: u64 };
 
-fn joinCrowded(edited: bool) !Crowded {
+/// What the tick changes meanwhile: nothing, a block of every column in view, or lamps in the air at
+/// the corners of one column in four, which light the three beside them, so most columns stay as they
+/// are but for their light.
+const Busy = enum { quiet, blocks, lamps };
+
+fn joinCrowded(busy: Busy) !Crowded {
     const standing = 2;
     const count = standing + 64;
     const radius = 2;
@@ -1231,16 +1236,22 @@ fn joinCrowded(edited: bool) !Crowded {
         if (index >= standing) player.handle = null;
     }
     try viewers.players.rebuildIndexes();
-    // Under the floor, where nobody sees, so views are not worked out again meanwhile.
-    var edits: [2 * (2 * radius + 1) * (2 * radius + 1)]BlockEdit = undefined;
-    for (&edits, 0..) |*edit, index| {
+    var buffer: [2 * (2 * radius + 1) * (2 * radius + 1)]BlockEdit = undefined;
+    var edits: std.ArrayList(BlockEdit) = .initBuffer(&buffer);
+    for (0..buffer.len) |index| {
         const side = 2 * radius + 1;
-        const at = index / 2;
-        edit.* = .{ .position = .{ .x = 16 * (@as(i32, @intCast(at % side + apart * (index % 2))) - radius) + 8, .y = 56, .z = 16 * (@as(i32, @intCast(at / side)) - radius) + 8 }, .state = undefined };
+        const x = index / 2 % side;
+        const z = index / 2 / side;
+        // Under the floor or far over it, where no view is worked out again meanwhile.
+        const within: i32, const y: i32 = switch (busy) {
+            .quiet, .blocks => .{ 8, 56 },
+            .lamps => if (x % 2 == 0 and z % 2 == 0) .{ 14, 90 } else continue,
+        };
+        edits.appendAssumeCapacity(.{ .position = .{ .x = 16 * (@as(i32, @intCast(x + apart * (index % 2))) - radius) + within, .y = y, .z = 16 * (@as(i32, @intCast(z)) - radius) + within }, .state = undefined });
     }
     const memory = viewers.memory.?;
     for (0..4096) |_| {
-        const there = for (edits) |edit| {
+        const there = for (edits.items) |edit| {
             const row = memory.domains.simulation.find(.{ .world = viewers.world, .x = @divFloor(edit.position.x, 16), .z = @divFloor(edit.position.z, 16) });
             if (row == @import("domains").domains.none or !memory.blocks.thereRow(row)) break false;
         } else true;
@@ -1258,8 +1269,9 @@ fn joinCrowded(edited: bool) !Crowded {
             for (viewers.records[standing..], standing..) |*player, index| player.handle = .{ .index = index, .generation = 1 };
             try viewers.players.rebuildIndexes();
         }
-        for (&edits) |*edit| edit.state = if (ticks % 2 == 0) @intCast(game_data.registry.block_stone_default_state) else 0;
-        try viewers.tickWith(if (edited) &edits else &.{});
+        const placed = if (busy == .lamps) game_data.registry.block_glowstone_default_state else game_data.registry.block_stone_default_state;
+        for (edits.items) |*edit| edit.state = if (ticks % 2 == 0) @intCast(placed) else 0;
+        try viewers.tickWith(if (busy == .quiet) &.{} else edits.items);
         _ = try viewers.pass();
         const viewed = ticks >= 4 and for (streaming.choosing.delivered) |delivered| {
             if (delivered != Streaming.Horizon.count(radius)) break false;
@@ -1269,15 +1281,22 @@ fn joinCrowded(edited: bool) !Crowded {
 }
 
 test "64 who join where every column is edited every tick have their views as many ticks later as making them current takes" {
-    const still = try joinCrowded(false);
+    const still = try joinCrowded(.quiet);
     try std.testing.expectEqual(0, still.left);
-    const edited = try joinCrowded(true);
+    const edited = try joinCrowded(.blocks);
     // Every column landed behind, more of them at once than one tick makes current.
     try std.testing.expect(edited.left != 0);
     // A column is asked for once, and made current in the tick it is sent, those asked for first
     // before the others. The first, that a player stands in, goes a tick ahead of the rest.
     const columns = 2 * Streaming.Horizon.count(2);
     try std.testing.expect(edited.ticks <= still.ticks + 1 + try std.math.divCeil(usize, columns, @import("repair.zig").Repair.columns_max));
+}
+
+test "64 who join where the light of most columns changes every tick have their views as soon as where nothing does" {
+    const still = try joinCrowded(.quiet);
+    const lit = try joinCrowded(.lamps);
+    try std.testing.expectEqual(0, lit.left);
+    try std.testing.expectEqual(still.ticks, lit.ticks);
 }
 
 const join_radius = 2;
@@ -1379,6 +1398,9 @@ const JoinOptions = struct {
     /// With quiet, the block goes on changing this many ticks after the joining player has its
     /// view, before it stops.
     lasting: u32 = 0,
+    /// While the block changes, the log has no room but what it keeps for the rest of a tick by the
+    /// time light is patched, as where clients are far behind.
+    tight: bool = false,
 };
 
 /// The ticks the joining player's view took, those that sent some of it, and the frames that landed
@@ -1397,7 +1419,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     var path_buffer: [64]u8 = undefined;
-    const flags = [_]bool{ options.edits, options.quiet, options.cold, options.reveal, options.frames, options.leave };
+    const flags = [_]bool{ options.edits, options.quiet, options.cold, options.reveal, options.frames, options.leave, options.tight };
     var named: [flags.len]u8 = undefined;
     for (flags, &named) |flag, *letter| letter.* = if (flag) '1' else '0';
     const path = try std.fmt.bufPrint(&path_buffer, "edited-{d}-{t}-{s}-{d}", .{ options.period, options.place, &named, options.lasting });
@@ -1469,6 +1491,9 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         state: u16,
         /// A block of the floor to take away this tick.
         hole: ?[3]i32 = null,
+        tight: bool,
+        /// Whether a client was owed light as a tick that changed the block ended.
+        owed: bool = false,
 
         /// A tick in a tick's order: the block put or taken away and written, light patched and
         /// handed, then committed. Then, once a period, one pass of the terrain thread, all a thread
@@ -1489,8 +1514,13 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
                 self.hole = null;
             }
             self.ticks += 1;
+            const log = &self.server.log;
+            const reserve = log.reserve;
+            if (self.tight and self.editing) log.reserve = log.memory.pool.pageCount();
             try self.changes.finish();
             try self.streams.endTick();
+            log.reserve = reserve;
+            self.owed = self.owed or (self.editing and !self.streams.lightSettled());
             self.server.endTick(true);
             try self.terrain.checkpoint();
             if (self.ticks % self.period != 0) return;
@@ -1509,7 +1539,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             return self.streams.choosing.delivered[index] == Streaming.Horizon.count(radius);
         }
     };
-    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .changes = changes, .terrain = terrain, .background = &background, .client = &client, .first = first, .world = world, .period = 1, .x = switch (options.place) {
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .changes = changes, .terrain = terrain, .background = &background, .client = &client, .first = first, .world = world, .period = 1, .tight = options.tight, .x = switch (options.place) {
         .under => 8,
         .beside, .cellar => 40,
         .border => 16,
@@ -1576,7 +1606,10 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     // Building goes on a while, as players who never stop do, in the columns it was sent.
     if (options.lasting != 0) {
         run.editing = true;
+        run.owed = false;
         for (0..options.lasting) |_| try run.step(io);
+        // Light patched for whoever has their view goes as it is, and is owed only without room.
+        if (options.place == .beside) try std.testing.expectEqual(options.tight, run.owed);
     }
     run.editing = false;
     run.period = 1;
@@ -1593,7 +1626,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
     }
     try std.testing.expect(settled);
     // Light is sent in the tick that patched it, so what is left once it is quiet is a view on its way.
-    if (!options.cold and !options.leave) try std.testing.expect(run.ticks - quiet_from <= 4);
+    if (!options.cold and !options.leave and !options.tight) try std.testing.expect(run.ticks - quiet_from <= 4);
     // Once quiet, nobody is sent light again: a column with nothing changing owes none.
     if (!options.leave) {
         const sent = client.light_packets;
@@ -1697,6 +1730,10 @@ test "a player joining where a block changes holds the light of its blocks once 
         _ = try joinWhereEdited(.{ .period = period, .quiet = true });
         _ = try joinWhereEdited(.{ .period = period, .quiet = true, .place = .beside });
     }
+}
+
+test "light there is no room to send is owed, and clients hold the light of their blocks once there is" {
+    for ([_]bool{ false, true }) |tight| _ = try joinWhereEdited(.{ .period = 2, .quiet = true, .lasting = 20, .place = .beside, .tight = tight });
 }
 
 test "a section shown a player after newer light was sent it is not sent older light" {
