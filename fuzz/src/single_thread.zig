@@ -15,13 +15,13 @@ pub fn initialize() void {
     var count: usize = 1;
     inline for (.{ "clone", "clone3", "fork", "vfork" }) |name| {
         if (@hasField(linux.SYS, name)) {
-            filters[count] = .{ .code = linux.BPF.JMP | linux.BPF.JEQ | linux.BPF.K, .jf = 1, .k = @intFromEnum(@field(linux.SYS, name)) };
+            filters[count] = .{ .code = linux.BPF.JMP | linux.BPF.JEQ | linux.BPF.K, .jf = 1, .k = @backingInt(@field(linux.SYS, name)) };
             filters[count + 1] = .{ .code = linux.BPF.RET | linux.BPF.K, .k = linux.SECCOMP.RET.TRAP };
             count += 2;
         }
     }
     filters[count] = .{ .code = linux.BPF.RET | linux.BPF.K, .k = linux.SECCOMP.RET.ALLOW };
     const program: Program = .{ .len = @intCast(count + 1), .filter = &filters };
-    if (linux.errno(linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS or
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS or
         linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) != .SUCCESS) @panic("cannot enforce single-threaded fuzzing");
 }
