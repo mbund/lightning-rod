@@ -636,8 +636,11 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
     } else if (replaying) |source| {
         try simulation.replay(try source.nextInputs());
     } else {
-        try simulation.tick(.{ .milliseconds = 0 });
+        const result = simulation.tick(.{ .milliseconds = 0 });
+        // One that failed as well: it took players and packets held over from the ticks before, which
+        // only its record has for a replay.
         if (recording) |target| try target.keepInputs(simulation.inputs.record());
+        try result;
     }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
     const terrain_started = std.Io.Clock.now(.awake, simulation.io).nanoseconds;

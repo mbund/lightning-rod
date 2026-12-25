@@ -208,7 +208,7 @@ pub fn Simulation(comptime Selections: type) type {
         }
 
         /// Runs a tick, which reads the wall clock as `wall` says and nowhere else, and records what
-        /// reached it from outside: `inputs.record()` until the next tick ends.
+        /// reached it from outside: `inputs.record()` until the next tick begins.
         pub fn tick(self: *Self, wall: WallTime) !void {
             assert(self.state == .ready);
             self.inputs.begin(self.completed_tick + 1, wall.milliseconds);

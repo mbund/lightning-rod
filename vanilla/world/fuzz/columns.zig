@@ -94,8 +94,10 @@ var columns: Columns = .{};
 /// Inputs that failed. CI run 51410896668: a full disk failed a write to the chunk cache, and the
 /// next start trusted the pages it had written ahead of the cache's header. CI run 51501968490: a
 /// player's first batch went out in the last gap of events, its acknowledgement waited a tick to
-/// reach streaming, and the settle check called that a stall.
-const inputs = [_][]const u8{ @embedFile("inputs/cache_written_ahead.bytes"), @embedFile("inputs/ack_unseen.bytes") };
+/// reach streaming, and the settle check called that a stall. CI run 51694791350: a player who had
+/// begun to join came into the world in the tick that ran out of memory, and the start that replayed
+/// the others ran that tick without them.
+const inputs = [_][]const u8{ @embedFile("inputs/cache_written_ahead.bytes"), @embedFile("inputs/ack_unseen.bytes"), @embedFile("inputs/joins_at_the_bound.bytes") };
 
 pub fn create() ?fuzz.Explorer {
     return .{ .name = "columns", .context = &columns, .begin = Columns.begin, .step = Columns.step, .inputs = &inputs };

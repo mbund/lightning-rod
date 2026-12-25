@@ -942,6 +942,7 @@ pub const WorldBlocks = struct {
     fn keep(self: *WorldBlocks) !usize {
         const batch = try self.arrivals.take();
         if (batch.count == 0) return 0;
+        var kept: usize = 0;
         for (batch.all()) |*arrival| {
             if (!self.arrivals.current(arrival)) continue;
             const row = &self.rows[arrival.row];
@@ -949,27 +950,30 @@ pub const WorldBlocks = struct {
             arrival.takes_blocks = arrival.blocks and row.edited <= arrival.handed and self.arrivals.takesBlocks(arrival.row);
             // Light is of blocks: none is kept for a column whose blocks are not here.
             arrival.takes_light = arrival.lit and (arrival.takes_blocks or !arrival.blocks) and self.arrivals.takesLight(arrival.row) and self.light.?.fits(self.light.?.context, arrival.column, arrival.handed);
+            // Noted before their pages are taken, which may end the tick: its record says what it took.
+            if (arrival.takes_blocks) try self.took(.blocks, arrival.column, arrival.version, row.version);
+            kept += @intFromBool(arrival.takes_blocks);
         }
         try self.keepBlocks(batch);
+        // Light that finds no room ends no tick.
         const room = if (self.light) |hook| hook.came(hook.context, batch) else true;
-        var kept: usize = 0;
-        const inputs = self.deps.inputs;
         for (batch.all()) |*arrival| {
             if (!self.arrivals.current(arrival)) continue;
             arrival.takes_light = arrival.takes_light and room;
-            const row = &self.rows[arrival.row];
-            const column = arrival.column;
-            arrival.wants = if (arrival.blocks and !arrival.takes_blocks) .column else if (!arrival.takes_light and self.arrivals.keepsLight(column.count)) .light else .none;
-            for ([_]bool{ arrival.takes_blocks, arrival.takes_light }, [_]u64{ arrival.version, arrival.light_version }, [_]u64{ row.version, row.light_version }, [_]lightning_rod.Inputs.Kind{ .blocks, .light }) |taken, version, named, kind| {
-                if (!taken) continue;
-                kept += 1;
-                if (inputs.replaying()) {
-                    if (version != named) return error.ReplayDiverged;
-                } else inputs.note(.{ .kind = kind, .world = column.world, .x = column.x, .z = column.z, .version = version });
-            }
+            arrival.wants = if (arrival.blocks and !arrival.takes_blocks) .column else if (!arrival.takes_light and self.arrivals.keepsLight(arrival.column.count)) .light else .none;
+            if (arrival.takes_light) try self.took(.light, arrival.column, arrival.light_version, self.rows[arrival.row].light_version);
+            kept += @intFromBool(arrival.takes_light);
         }
         self.arrivals.settle(batch.all());
         return kept;
+    }
+
+    /// The tick takes a column's blocks or its light: its record names them, and a replay holds them to
+    /// what its record named.
+    fn took(self: *WorldBlocks, kind: lightning_rod.Inputs.Kind, column: arrivals_module.Column, version: u64, named: u64) !void {
+        const inputs = self.deps.inputs;
+        if (!inputs.replaying()) return inputs.note(.{ .kind = kind, .world = column.world, .x = column.x, .z = column.z, .version = version });
+        if (version != named) return error.ReplayDiverged;
     }
 
     fn keepBlocks(self: *WorldBlocks, batch: *arrivals_module.Batch) !void {

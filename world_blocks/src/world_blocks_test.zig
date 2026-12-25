@@ -399,6 +399,40 @@ test "with no memory left columns wait, and come once others go" {
     try testing.expectError(error.MemoryExhausted, fixture.blocks.set(1, &edits, .quiet));
 }
 
+test "a tick that runs out as it takes columns names them in its record, and its replay runs out there too" {
+    var record: ?[]const u8 = null;
+    defer if (record) |bytes| testing.allocator.free(bytes);
+    // Live, then replayed.
+    for (0..2) |_| {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var fixture: Fixture = undefined;
+        try fixture.init(io, "ends", 8 * 1024 * 1024);
+        defer fixture.deinit();
+        fixture.source.widest = true;
+        fixture.inputs.keep = true;
+        try fixture.inputs.allocate(fixture.arena.allocator(), io);
+        fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+        var tick: u64 = 0;
+        while (!fixture.blocks.arrivals.arrived()) {
+            tick += 1;
+            try testing.expect(tick < 100);
+            fixture.inputs.begin(tick, 0);
+            try fixture.step();
+            try fixture.inputs.finish();
+            try fixture.terrainTurn();
+        }
+        // The columns have their pages, and the tables of who holds their sections find none.
+        while (fixture.blocks.pool.take()) |_| {} else |_| {}
+        if (record) |bytes| try fixture.inputs.load(bytes) else fixture.inputs.begin(tick + 1, 0);
+        try testing.expectError(error.MemoryExhausted, fixture.step());
+        if (record != null) continue;
+        try testing.expect(fixture.inputs.arrival_count > 0);
+        record = try testing.allocator.dupe(u8, fixture.inputs.record());
+    }
+}
+
 test "columns that fill the pages of the process leave entities what they are guaranteed, and wait" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();

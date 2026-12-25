@@ -827,16 +827,13 @@ fn replayTo(allocator: std.mem.Allocator, explorers: []const Explorer, swarm: *c
     var turns = turnsOf(straight.seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = straight.seed };
     defer ignored.deinit();
-    // A bound reached in a tick ended the straight run before the tick was recorded: the replay
-    // reaches it there too.
+    // A bound that stopped the straight run before a tick left no record of that tick: the replay
+    // stops before it too.
     const ticks = straight.inputs.items.len + @intFromBool(straight.bound != null and straight.bound.?.reached > straight.inputs.items.len);
     // A bound may end the straight run before its ground ticked: then every tick was warm.
     const warm = straight.warm orelse std.math.maxInt(usize);
     for (0..ticks) |index| {
         if (swarm.disk.disk_full) |at| if (index == warm +| at) deterministic.disk.fill();
-        // The tick the bound ended the straight run in has no record: it runs live, as it did there,
-        // on the same events, so what reaches the bound is what reached it there.
-        if (index == straight.inputs.items.len) server_module.replaying = null;
         var reached = boundOf(server.failure(fuzzTick(&server, &events, &ignored, warm, index, &counters))) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in the replay: {t}\n", .{ straight.seed, index + 1, err });
             return err;
@@ -1010,9 +1007,6 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
     var ignored: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer ignored.deinit();
     for (0..away + after_crash_ticks) |index| {
-        // The tick a bound ended the recorded start in has no record: it runs live, as it did
-        // there, on the same events, so what reaches the bound is what reached it there.
-        if (index == after.inputs.items.len) server_module.replaying = null;
         var reached = boundOf(server.failure(fuzzTick(&server, &events, &ignored, away, index, &counters))) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
             return err;

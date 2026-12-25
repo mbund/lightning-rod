@@ -106,9 +106,8 @@ pub const Inputs = struct {
     /// The session events, as the boundary writes and reads them.
     session: []u8 = &.{},
     session_len: usize = 0,
-    /// The last record, encoded, only where records are kept.
+    /// Where a record is encoded, only where records are kept.
     bytes: []u8 = &.{},
-    bytes_len: usize = 0,
     release: ?Release = null,
     /// A stepped server's: what its waits take.
     stepper: ?Stepper = null,
@@ -281,7 +280,7 @@ pub const Inputs = struct {
         return std.Io.Clock.now(.awake, self.io).nanoseconds;
     }
 
-    /// The tick ends: live, its record is written, and a replay has taken all its record names.
+    /// The tick ends: a replay has taken all its record names.
     pub fn finish(self: *Inputs) !void {
         switch (self.mode) {
             .idle => {},
@@ -289,17 +288,13 @@ pub const Inputs = struct {
                 for ([_]Kind{ .blocks, .light, .topology, .player_rows, .column_rows }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
             },
             // Unkept, nothing was noted or written to encode.
-            .record => if (self.keep) self.encode() else assert(self.arrival_count == 0 and self.session_len == 0),
+            .record => assert(self.keep or (self.arrival_count == 0 and self.session_len == 0)),
         }
     }
 
-    /// The last tick's record, good until the next tick ends.
+    /// The last tick's record, encoded, good until the next one is. Of a tick that failed, what it
+    /// took until then, on which a replay fails there too.
     pub fn record(self: *const Inputs) []const u8 {
-        assert(self.mode == .record and self.keep);
-        return self.bytes[0..self.bytes_len];
-    }
-
-    fn encode(self: *Inputs) void {
         assert(self.mode == .record and self.keep);
         const out = self.bytes;
         std.mem.writeInt(u64, out[0..8], self.tick, .little);
@@ -323,7 +318,7 @@ pub const Inputs = struct {
             at += 4;
         }
         @memcpy(out[at..][0..self.session_len], self.session[0..self.session_len]);
-        self.bytes_len = at + self.session_len;
+        return out[0 .. at + self.session_len];
     }
 };
 
