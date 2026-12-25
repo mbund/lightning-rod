@@ -96,7 +96,7 @@ pub fn main(init: std.process.Init) !void {
             // while ten ticks of batches wait for the client's acknowledgement.
             lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch, .column_rate = .unlimited }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = render_distance, .simulation_distance = simulation_distance }),
-            lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(max_players)),
+            lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(max_players, 1)),
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(max_players)),
             lightning_rod.plugin.configured(vanilla.Tracking, vanilla.Tracking.Configuration{ .range_percentage = range_percentage }),
         }),

@@ -38,9 +38,11 @@ pub const Parts = struct {
 
     const Kind = enum { sessions, terrain, generation, disk };
 
-    /// `threads` is how many generate each world. One loop needs no second worker.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, network: Part, worlds: []const World, threads: usize, registry: *metrics.Registry) !*Parts {
-        if (threads == 0 or threads > Worker.count_max) return error.InvalidGenerationWorkers;
+    /// As many generate each world as its chunks say, the same for all. One loop needs no second
+    /// worker.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, network: Part, worlds: []const World, registry: *metrics.Registry) !*Parts {
+        const threads = worlds[0].terrain.chunks.generation_workers;
+        for (worlds) |world| if (world.terrain.chunks.generation_workers != threads) return error.InvalidGenerationWorkers;
         const each = if (builtin.single_threaded) 1 else threads;
         const self = try allocator.create(Parts);
         errdefer allocator.destroy(self);

@@ -238,7 +238,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const session_plugins = lightning_rod.plugin.compose(.{ lightning_rod.plugin.configured(protocols.Handshake, .{}), connection_plugins(&catalog) });
     const gameplay = lightning_rod.plugin.replace(plugins, .{
         lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .render_distance = workload.view, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
-        lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(player_count)),
+        lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(player_count, 1)),
     });
     const process = try Process.init(&memory, init, .{
         .plugins = gameplay,

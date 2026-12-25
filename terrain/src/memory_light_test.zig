@@ -64,7 +64,7 @@ pub const Fixture = struct {
         const io = self.deterministic.io();
         self.registry = try metrics.Registry.init(testing.allocator, io, .{ .enabled = false });
         self.database = try storage.Store.init(testing.allocator, io, .{ .path = "memory-light", .io_mode = .standard });
-        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 160 }, .{
+        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 128 + chunks.Chunks.sections_ahead }, .{
             .metrics = &self.registry,
             .storage = try self.database.openSpace("chunks"),
             .record_workspaces = try records.Workspaces.init(allocator, io, .{}),

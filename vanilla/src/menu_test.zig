@@ -146,7 +146,7 @@ const BlockScene = struct {
 
 fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*BlockScene {
     const resources = fixture.workspaces;
-    const terrain = try chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 128, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
+    const terrain = try chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 96 + chunks.Chunks.sections_ahead, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
     const domains = try Domains.init(allocator, .{}, .{ .players = fixture.players });
     const columns = try Columns.init(allocator, .{}, .{ .domains = domains, .record_workspaces = resources, .inputs = try test_levels.inputs(allocator) });
     const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .columns = columns, .entities = fixture.bodies });

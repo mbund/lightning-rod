@@ -100,9 +100,9 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
     std.debug.assert(plugins.len == endpoints.len);
     std.debug.assert(plugins.len == 2 or plugins.len == 3);
     const limits = .{
-        // The default budgets of edits, the simulation, streaming and the lighting solver, and a few
-        // columns nothing holds, so the cache evicts all the time.
-        lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + 48, .cache_groups = 6 }),
+        // The default budgets of edits, the simulation, streaming, the lighting solver and the
+        // worker, and a few sections nothing holds, so the cache evicts all the time.
+        lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + Chunks.sections_ahead + 16, .cache_groups = 6 }),
         lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .format = vanilla.item_data.format }),
         lightning_rod.plugin.configured(Chat, Chat.Configuration{ .pending_messages = 8 }),
     };
@@ -180,7 +180,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         sources[index] = .of(world, keepers[index]);
         initialized += 1;
     }
-    const parts = try host.Parts.init(allocator, init.io, network.part(), &sources, 1, &network_registry);
+    const parts = try host.Parts.init(allocator, init.io, network.part(), &sources, &network_registry);
     defer parts.deinit();
     try parts.start();
     var shutdown: host.Shutdown = .{ .io = init.io };

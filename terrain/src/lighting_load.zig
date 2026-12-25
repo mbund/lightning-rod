@@ -845,7 +845,7 @@ fn Viewers(comptime count: usize) type {
             self.players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = self.world, .records = &self.records, .dig_handlers = &.{} };
             try self.players.initIndexes(allocator);
             try self.players.rebuildIndexes();
-            const loads: usize = if (in_memory) @import("world_blocks").arrivals.sections_max else 0;
+            const loads: usize = if (in_memory) chunks.Chunks.sections_ahead else 0;
             self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + loads, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = try self.store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
             self.source = .{};
             self.terrain.setSource(chunks.Source.init(&self.source, Scene.read));

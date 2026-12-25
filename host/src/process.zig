@@ -22,7 +22,6 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             metrics: lightning_rod.metrics.Registry.Configuration = .{ .capacity = 512 },
             metrics_export: ?lightning_rod.metrics.Exporter.Configuration = null,
             storage_path: []const u8 = "lightning-rod-data/world",
-            generation_workers: usize = 1,
             storage_readers: usize = 2,
             persistence: ?*storage.Store = null,
             /// Where the store this process opens names a file it found damaged.
@@ -167,7 +166,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             });
             try self.simulation.initialize(plugins, lightning_rod.plugin.environment(.{ .memory = memory, .metrics = &self.simulation.metrics }, environment));
             try self.network.routing.endpoints[0].resumePlayers();
-            self.parts = try Parts.init(allocator, process_init.io, self.network.part(), &.{.of(self.simulation, self.keeper)}, options.generation_workers, registry);
+            self.parts = try Parts.init(allocator, process_init.io, self.network.part(), &.{.of(self.simulation, self.keeper)}, registry);
             errdefer self.parts.deinit();
             self.exporter = if (options.metrics_export) |config| try .init(self.export_allocator, process_init.io, &self.simulation.metrics, config, 0, &.{ "server.tick", "server.work", "server.tick.cpu", "server.work.cpu" }) else null;
             return self;

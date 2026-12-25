@@ -244,7 +244,7 @@ test "native item defaults reach every client while explicit components take pre
 }
 
 fn chunksOf(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*chunks.Chunks {
-    return chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 1 }, .{
+    return chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 32 + chunks.Chunks.sections_ahead, .cache_groups = 1 }, .{
         .metrics = registry,
         .storage = try store.openSpace("recipe_chunks"),
         .record_workspaces = fixture.players.deps.record_workspaces,

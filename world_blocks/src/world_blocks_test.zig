@@ -78,17 +78,18 @@ pub const Fixture = struct {
     inputs: lightning_rod.Inputs = .{},
 
     pub fn init(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize) !void {
-        return self.initIn(io, path, memory, null);
+        return self.initIn(io, path, memory, null, 1);
     }
 
-    /// With the pages of a process the blocks share, if no memory of their own.
-    pub fn initIn(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize, process: ?*lightning_rod.Memory) !void {
+    /// With the pages of a process the blocks share, if no memory of their own, and so many workers
+    /// that generate.
+    pub fn initIn(self: *Fixture, io: std.Io, path: []const u8, memory: ?usize, process: ?*lightning_rod.Memory, workers: usize) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .workspaces = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
         self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
         self.registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
         self.workspaces = try .init(allocator, io, .{});
-        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 80 }, .{
+        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 16 + workers * chunks.Chunks.sections_ahead, .generation_workers = workers }, .{
             .metrics = &self.registry,
             .storage = try self.store.openSpace(chunks.Chunks.id),
             .record_workspaces = self.workspaces,
@@ -307,6 +308,36 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
     }
 }
 
+test "no worker is idle while columns wait, though the terrain thread is a column and a half late" {
+    for ([_]usize{ 1, 4 }) |workers| {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var fixture: Fixture = undefined;
+        try fixture.initIn(io, "busy", 64 * 1024 * 1024, null, workers);
+        defer fixture.deinit();
+        const tall = 32;
+        fixture.domains.simulation.move(0, .{ .world = 2, .x = 0, .z = 0, .radius = 1 });
+        try fixture.step();
+        const all = fixture.domains.simulation.count() * tall;
+        var made: usize = 0;
+        var idle: usize = 0;
+        for (0..all) |_| {
+            if (made == all) break;
+            try fixture.step();
+            try fixture.terrain.poll();
+            while (fixture.blocks.arrivals.poll()) {}
+            // Each worker generates as many before the thread comes again.
+            for (0..workers * tall * 3 / 2) |_| {
+                if (made == all) break;
+                if (try fixture.terrain.generation.processOne(io)) made += 1 else idle += 1;
+            }
+        }
+        try testing.expectEqual(all, made);
+        try testing.expectEqual(0, idle);
+    }
+}
+
 test "with no memory left columns wait, and come once others go" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
@@ -377,7 +408,7 @@ test "columns that fill the pages of the process leave entities what they are gu
     defer memory.deinit();
     memory.budget = WorldBlocks.guaranteedMemory((WorldBlocks.Configuration{ .blocks_of = &.{} }).loads) + guaranteed + 1024 * 1024;
     var fixture: Fixture = undefined;
-    try fixture.initIn(io, "shared", null, &memory);
+    try fixture.initIn(io, "shared", null, &memory, 1);
     defer fixture.deinit();
     var entities: chunks.section_tables.Pages.Pool = undefined;
     try entities.begin(testing.allocator, .{ .name = "entities", .fixed = null, .shared = try memory.pages(), .guaranteed = guaranteed });

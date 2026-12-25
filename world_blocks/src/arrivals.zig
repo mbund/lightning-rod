@@ -191,7 +191,8 @@ pub const Arrivals = struct {
         if (bounds.room == 0 or bounds.pages < column_pages + light_pages) return error.InvalidConfiguration;
         const self = try allocator.create(Arrivals);
         self.* = .{
-            .client = try owner.client(.{ .name = "column loads", .sections = sections_max }),
+            // What generates counts against it, so it is what keeps every worker busy.
+            .client = try owner.client(.{ .name = "column loads", .sections = owner.generation_workers * chunks.Chunks.sections_ahead }),
             .io = owner.io,
             .asked = try allocator.alloc(Asked, bounds.rows),
             .entries = try allocator.alloc(Entry, bounds.rows),

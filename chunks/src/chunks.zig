@@ -272,11 +272,14 @@ pub const Chunks = struct {
     const simulation_client: u8 = 1;
     const unowned: u8 = std.math.maxInt(u8);
 
+    /// Sections each worker has ahead of it: two columns of the tallest, one it makes and the next
+    /// waiting, so it goes on while whoever asks for columns is busy.
+    pub const sections_ahead = 2 * 32;
+
     pub const Configuration = struct {
         cache_sections: usize = 192,
-        /// Sections generated at once. A section being generated for a preparation counts
-        /// against the budget of the client that prepared it.
-        generation_slots: usize = 192,
+        /// How many generate the world, each on a thread of its own.
+        generation_workers: usize = 1,
         /// Sections one batch of edits holds while applying it. Larger batches apply in parts.
         edit_sections: usize = 24,
         /// Sections gameplay on the simulation thread holds at once, all plugins together. They
@@ -292,13 +295,14 @@ pub const Chunks = struct {
         /// Edit observers: block systems and the blocks in memory.
         observers: usize = 16,
 
-        /// The policy for a server with this many player slots. A vanilla server registers 480
-        /// sections of budgets: edits 24, the simulation 64, streaming and the lighting solver
-        /// 192 each and block sync 8. As much again stays warm for whoever reads next, and the
-        /// cache grows by two columns of sections for each slot.
-        pub fn forPlayers(slots: usize) Configuration {
-            assert(slots != 0);
-            return .{ .cache_sections = 2 * 480 + 48 * slots };
+        /// The policy for a server with this many player slots, whose world so many workers
+        /// generate. A vanilla server registers 472 sections of budgets: edits 24, the simulation
+        /// 64, and streaming and the lighting solver 192 each, beside what the workers have ahead of
+        /// them. As much again stays warm for whoever reads next, and the cache grows by two columns
+        /// of sections for each slot.
+        pub fn forPlayers(slots: usize, workers: usize) Configuration {
+            assert(slots != 0 and workers != 0);
+            return .{ .cache_sections = 2 * (472 + workers * sections_ahead) + 48 * slots, .generation_workers = workers };
         }
     };
 
@@ -462,6 +466,8 @@ pub const Chunks = struct {
     /// Topologies the simulation thread reads summaries of, answered in `poll`.
     topologies: ?*topology.Topology = null,
     generation: *Generation,
+    /// How many generate, for whoever runs them and for whoever keeps them busy.
+    generation_workers: usize,
     observers: []Observer,
     ready_observers: []*Bell,
     ready_count: usize = 0,
@@ -488,14 +494,17 @@ pub const Chunks = struct {
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Chunks {
-        const generation_slots = @min(configuration.cache_sections, configuration.generation_slots);
-        if (configuration.generation_slots == 0 or configuration.edit_sections == 0 or configuration.edit_sections > 192 or configuration.clients == 0 or configuration.clients >= unowned)
+        if (configuration.generation_workers == 0 or configuration.generation_workers > GenerationWorker.count_max) return error.InvalidGenerationWorkers;
+        // What the workers have ahead, beside the largest batch another client prepares.
+        const generation_slots = @min(configuration.cache_sections, 192 + configuration.generation_workers * sections_ahead);
+        if (configuration.edit_sections == 0 or configuration.edit_sections > 192 or configuration.clients == 0 or configuration.clients >= unowned)
             return error.InvalidConfiguration;
         if (configuration.simulation_sections > 192) return error.InvalidConfiguration;
         if (configuration.clients < 2 or configuration.edit_sections + configuration.simulation_sections > configuration.cache_sections) return error.InvalidConfiguration;
         const self = try allocator.create(Chunks);
         self.* = .{
             .io = io,
+            .generation_workers = configuration.generation_workers,
             .clients = try allocator.alloc(ClientState, configuration.clients),
             .budgeted = configuration.edit_sections + configuration.simulation_sections,
             .edit_sections = configuration.edit_sections,
@@ -533,7 +542,7 @@ pub const Chunks = struct {
     /// Registers a client while the server starts. Fails when the budgets would outgrow the cache,
     /// naming each one, so a server is sized before it runs rather than starved while it does.
     pub fn client(self: *Chunks, budget: Budget) !Client {
-        if (budget.sections == 0 or budget.sections > 192 or budget.name.len == 0) return error.InvalidBudget;
+        if (budget.sections == 0 or budget.name.len == 0) return error.InvalidBudget;
         if (self.client_count == self.clients.len) return error.ClientCapacity;
         if (self.budgeted + budget.sections > self.cache.entries.len) {
             std.log.warn("event=chunk_budget_exceeded cache_sections={d} budgeted={d} requested={d} client={s}", .{ self.cache.entries.len, self.budgeted, budget.sections, budget.name });

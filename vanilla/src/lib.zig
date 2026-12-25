@@ -217,7 +217,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(PayloadChannels.Play, PayloadChannels.Play.Configuration{}),
     lightning_rod.plugin.configured(Worlds, Worlds.Configuration{}),
     lightning_rod.plugin.configured(VanillaWorlds, VanillaWorlds.Configuration{}),
-    lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers((Players.Configuration{}).maximum)),
+    lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers((Players.Configuration{}).maximum, 1)),
     lightning_rod.plugin.configured(Spawn, Spawn.Configuration{}),
     // Players are entities: they place themselves among them as they come and go.
     lightning_rod.plugin.configured(Entities, Entities.Configuration.forPlayers((Players.Configuration{}).maximum)),
