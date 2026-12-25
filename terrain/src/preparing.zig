@@ -893,7 +893,8 @@ pub const Preparing = struct {
         frame.trailing = view.header.trailing;
         frame.sky = self.floods.geometry.skyAir(column, count);
         frame.stone = self.floods.geometry.stoneMask(column, count);
-        frame.light_version = view.header.revision();
+        // Light that trails is not that of the blocks its revisions name.
+        frame.light_version = if (view.header.trailing) null else view.header.revision();
         frame.light = light.masks;
         frame.light_top = light.fullSkyTop();
         const source: chunk_encoding.BiomeNeighborhood.Source = .{ .baked = view };
