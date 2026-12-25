@@ -157,7 +157,6 @@ fn interact(context: *anyopaque, use: *const Use) !bool {
     if (!mob.alive() or Wool.sheared(mob) or mob.baby()) return true;
     const mobs = self.deps.mobs;
     const tool = try mobs.deps.items.acquire(use.held);
-    defer tool.release();
     try shear(mobs, mob, tool.view);
     try use.interaction.wearHeld(use.slot, use.hand);
     return true;

@@ -141,7 +141,7 @@ pub const Import = struct {
         // Idle, as outside a simulation: an entity's slot frees as it leaves.
         const inputs = try allocator.create(lightning_rod.Inputs);
         inputs.* = .{};
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 256, .cache_items = 16 }, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(inventories.Inventories.id), .digests = digests });
+        const ownership = try inventories.Inventories.init(allocator, io, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(inventories.Inventories.id), .digests = digests });
         const terrain = try Chunks.init(allocator, io, chunk_configuration, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Chunks.id) });
         const spawn = try vanilla.Spawn.init(allocator, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(vanilla.Spawn.id), .worlds = worlds, .chunks = terrain, .blocks = content.blocks, .dimensions = content.dimensions, .digests = digests });
         const lighting = try Lighting.init(allocator, .{}, .{ .metrics = metrics, .blocks = &content.blocks.published, .chunks = terrain, .worlds = worlds });
@@ -204,9 +204,15 @@ pub const Import = struct {
         return uuid;
     }
 
+    /// An entity's uuid as its slots go by. Of the variant no game makes one of, it would read as a
+    /// block that owns slots.
+    pub fn entityUuid(uuid: u128) u128 {
+        return if (@as(u2, @truncate(uuid >> 62)) == 0b11) uuid & ~(@as(u128, 1) << 62) else uuid;
+    }
+
     pub fn save(self: *Import) !void {
-        try self.chunks.checkpoint(try self.store.openSpace(Chunks.id));
-        try self.inventories.checkpoint(self.inventories.deps.storage);
+        try self.chunks.checkpoint();
+        try self.inventories.checkpoint();
         try self.entities.checkpoint(self.entities.deps.storage, .tick);
         try self.worlds.checkpoint(try self.store.openSpace(Worlds.id));
         try self.spawn.checkpoint(try self.store.openSpace(vanilla.Spawn.id));

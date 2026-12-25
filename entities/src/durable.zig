@@ -8,6 +8,7 @@ const records = @import("records");
 const assert = std.debug.assert;
 const storage = @import("storage");
 const space_module = @import("space.zig");
+const Runs = records.Runs;
 
 pub const Id = u64;
 pub const Column = space_module.Column;
@@ -80,93 +81,18 @@ pub const Motion = struct {
     }
 };
 
-/// Where the runs of a store ended, which rows an earlier run wrote need: an entity's rows stand
-/// for its still ticks while it takes its turns, and nothing ticks one out of memory, so the rows
-/// of a run that ended with it in memory stand for its still ticks up to that run's end and none
-/// after, however long its column stays out of memory since. A run ends where the next opens, so
-/// each run keeps the tick it opened at, under a key of its own in the entities' table.
-pub const Runs = struct {
-    /// Where this run's open is kept. None for entities started outside a server, whose runs are
-    /// all this one.
-    table: ?records.Table,
-    /// The tick this run opened the store at: the end of the run before it.
-    opened: u64,
-    /// The tick each run kept opening at, in order, all read as the server starts. Rows anchored
-    /// at or before the first are of runs that kept none, which anchored their still entities as
-    /// they stopped.
-    kept_opens: []const u64,
-    /// Whether this run's open is kept: its first checkpoint keeps it.
-    kept: bool,
-
-    const prefix: u8 = 1;
-
-    fn tickKey(tick: u64) [9]u8 {
-        var bytes: [9]u8 = undefined;
-        bytes[0] = prefix;
-        std.mem.writeInt(u64, bytes[1..9], tick, .big);
-        return bytes;
-    }
-
-    /// Runs of entities with no store: every row is this run's.
-    pub fn none(opened: u64) Runs {
-        return .{ .table = null, .opened = opened, .kept_opens = &.{}, .kept = true };
-    }
-
-    /// The runs a store kept, this one opened at `opened`.
-    pub fn open(allocator: std.mem.Allocator, table: records.Table, opened: u64) !Runs {
-        var opens: std.ArrayList(u64) = .empty;
-        var after: [9]u8 = undefined;
-        after[0] = prefix;
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1, .before = &.{prefix + 1} };
-        var more = true;
-        while (more) {
-            var keys: [records.Table.read_batch_size][9]u8 = undefined;
-            var entries: [records.Table.read_batch_size]records.ScanKey = undefined;
-            for (&entries, &keys) |*entry, *bytes| entry.* = .{ .key = bytes };
-            const result = try table.scanKeys(&cursor, &entries);
-            more = result.more;
-            for (keys[0..result.count], entries[0..result.count]) |*bytes, entry| {
-                if (entry.key_len != bytes.len) return error.Corrupt;
-                try opens.append(allocator, std.mem.readInt(u64, bytes[1..9], .big));
-            }
-        }
-        const kept = std.sort.binarySearch(u64, opens.items, opened, compareTicks) != null;
-        return .{ .table = table, .opened = opened, .kept_opens = opens.items, .kept = kept };
-    }
-
-    fn compareTicks(wanted: u64, tick: u64) std.math.Order {
-        return std.math.order(wanted, tick);
-    }
-
-    /// Keeps this run's open, once, in `table`, the entities' table as a checkpoint writes it.
-    pub fn keep(self: *Runs, table: records.Table) !void {
-        if (self.kept) return;
-        try table.put(&tickKey(self.opened), &.{});
-        self.kept = true;
-    }
-
-    /// The last tick an entity whose rows were anchored at `written` took its turns through, as
-    /// far as its rows go: for rows of this run, the tick before `tick`, the first it takes its
-    /// turn in again; for rows of an earlier run, the end of that run.
-    pub fn through(self: *const Runs, written: u64, tick: u64) !u64 {
-        assert(written != 0);
-        if (written > self.opened) return tick -| 1;
-        const opens = self.kept_opens;
-        if (opens.len == 0 or written <= opens[0]) return written;
-        // This run's open, if not kept yet, is the last end of all.
-        const next = std.sort.lowerBound(u64, opens, written, compareTicks);
-        const end = if (next < opens.len) opens[next] else self.opened;
-        if (end > self.opened) return error.Corrupt;
-        return end;
-    }
-};
-
 /// Where an entity's rows lie in the store, none before its first save, and what each said as
 /// last written, by its hash: a row that would say the same again is not handed over.
 pub const Stored = struct {
     column: ?Column = null,
     motion: u64 = 0,
     rest: u64 = 0,
+
+    /// Whether saving it there takes its rows from another column: what else is kept of the entity
+    /// under its column goes along.
+    pub fn movedTo(self: *const Stored, here: Column) bool {
+        return if (self.column) |was| !std.meta.eql(was, here) else false;
+    }
 };
 
 /// How a kind's entities are kept: the prefix of their keys, and the bytes of each row.
@@ -551,7 +477,7 @@ test "rows of every earlier run end where the next opened, however many there we
     // More than one read of the table takes, opened every tenth tick from 10.
     const count = 2 * records.Table.read_batch_size + 1;
     for (1..count + 1) |run| {
-        var runs: Runs = .{ .table = test_store.table, .opened = run * 10, .kept_opens = &.{}, .kept = false };
+        var runs: Runs = .{ .opened = run * 10, .kept_opens = &.{}, .kept = false };
         try runs.keep(test_store.table);
     }
     const last = (count + 1) * 10;

@@ -52,7 +52,6 @@ pub const ItemPickup = struct {
     audiences: lightning_rod.system.bit_sets.Matrix,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*ItemPickup {
-        if (deps.inventories.cache.entries.len <= 37) return error.InventoryCacheTooSmall;
         const self = try allocator.create(ItemPickup);
         const admissions = try allocator.alloc(Admission, deps.players.records.len);
         @memset(admissions, .{});
@@ -302,8 +301,7 @@ pub const ItemPickup = struct {
         for (requests) |request| if (request.source.owner == player.uuid) {
             for (slot_numbers) |number| assert(number != request.source.index);
         };
-        assert(self.deps.inventories.cache.entries.len > 37);
-        const capacity = @min(64, self.deps.inventories.cache.entries.len - 37);
+        const capacity = 64;
         var begin: usize = 0;
         while (begin < requests.len) {
             const count = @min(capacity, requests.len - begin);

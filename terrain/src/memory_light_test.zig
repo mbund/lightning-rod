@@ -194,7 +194,7 @@ pub const Fixture = struct {
     }
 
     fn checkpoint(self: *Fixture) !void {
-        try self.terrain.checkpoint(try self.database.openSpace("chunks"));
+        try self.terrain.checkpoint();
         self.commits += 1;
         try self.database.waitDurable(try self.database.commit(self.commits));
     }

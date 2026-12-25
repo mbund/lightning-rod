@@ -380,6 +380,7 @@ pub const Boats = struct {
             .boat = .{},
             .vessel = .{ .model = request.model },
         });
+        if (request.model.chest) try self.deps.inventories.place(Containers.EntityContainer.ownerOf(state.uuid), entities.space.columnOf(state.world, state.position));
         self.sync.mark(slot);
         // What it now meets is pushed out of it or stands on it.
         try self.deps.collisions.disturb(request.world, boat_module.boxAt(request.position));
@@ -1280,7 +1281,7 @@ pub const Boats = struct {
         for (self.retired[0..self.retired_count]) |entity| {
             const slot = self.boats.slotOf(entity) orelse continue;
             try writer.forget(entity, self.deps.entities.stored(slot));
-            self.boats.leave(self.deps.entities, slot);
+            try self.leave(slot);
         }
         try writer.flush();
         self.retired_count = 0;
@@ -1391,13 +1392,8 @@ pub const Boats = struct {
             const kind = self.deps.entities.directory.entry(slot).kind;
             while (riders.count > 0) self.letGo(slot, riders.count - 1);
             const row = self.boats.ref(slot).get();
-            const stored = self.deps.entities.stored(slot);
-            if (row.body.removed) {
-                try writer.forget(entity, stored);
-            } else {
-                try writer.save(entity, stored, entities.space.columnOf(row.body.world, row.body.position), &record(kind, row));
-            }
-            self.boats.leave(self.deps.entities, slot);
+            if (row.body.removed) try writer.forget(entity, self.deps.entities.stored(slot)) else try self.save(&writer, slot, kind, row);
+            try self.leave(slot);
         }
         try writer.flush();
     }
@@ -1433,7 +1429,22 @@ pub const Boats = struct {
                 .vessel = .{ .model = saved.model },
             });
             self.deps.entities.stored(slot).* = Kept.said(found.record, column);
+            if (saved.model.chest) try self.deps.inventories.place(Containers.EntityContainer.ownerOf(state.uuid), column);
         }
+    }
+
+    /// A boat goes from memory, and with it what its chest holds.
+    fn leave(self: *Boats, slot: u32) !void {
+        if (self.boats.group(slot, "vessel").model.chest) try self.deps.inventories.leave(Containers.EntityContainer.ownerOf(self.boats.group(slot, "body").uuid));
+        self.boats.leave(self.deps.entities, slot);
+    }
+
+    /// Its rows under the column it is in, and what its chest holds along with them.
+    fn save(self: *Boats, writer: *Kept.Writer, slot: u32, kind: u32, row: Row) !void {
+        const stored = self.deps.entities.stored(slot);
+        const here = entities.space.columnOf(row.body.world, row.body.position);
+        if (row.vessel.model.chest and stored.movedTo(here)) try self.deps.inventories.place(Containers.EntityContainer.ownerOf(row.body.uuid), here);
+        try writer.save(self.deps.entities.directory.entry(slot).id, stored, here, &record(kind, row));
     }
 
     /// Its rows as they would be written now.
@@ -1454,7 +1465,7 @@ pub const Boats = struct {
             const row = self.boats.ref(slot);
             const state = row.field("body");
             if (state.removed or !state.changes.dirty) continue;
-            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(state.world, state.position), &record(self.deps.entities.directory.entry(slot).kind, row.get()));
+            try self.save(&writer, slot, self.deps.entities.directory.entry(slot).kind, row.get());
             state.changes.dirty = false;
         }
         try writer.flush();

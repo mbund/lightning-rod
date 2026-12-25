@@ -420,10 +420,10 @@ fn validateCheckpoint(comptime Plugin: type) void {
     const result = info.return_type orelse
         @compileError(Plugin.id ++ ".checkpoint must return !void");
 
-    if (info.param_types.len < 2 or info.param_types.len > 5 or info.param_types[0] != *Plugin or
+    if (info.param_types.len < 1 or info.param_types.len > 5 or info.param_types[0] != *Plugin or
         @typeInfo(result) != .error_union or
         @typeInfo(result).error_union.payload != void)
-        @compileError(Plugin.id ++ ".checkpoint requires *Self, storage.Space, optional Allocator, std.Io and Checkpoint, and an error union void result");
+        @compileError(Plugin.id ++ ".checkpoint requires *Self, optional storage.Space, Allocator, std.Io and Checkpoint, and an error union void result");
     var seen: u8 = 0;
 
     for (info.param_types[1..]) |parameter| {
@@ -432,8 +432,6 @@ fn validateCheckpoint(comptime Plugin: type) void {
         if (seen & bit != 0) @compileError(Plugin.id ++ ".checkpoint has a duplicate injected parameter");
         seen |= bit;
     }
-
-    if (seen & 1 == 0) @compileError(Plugin.id ++ ".checkpoint requires storage.Space");
 }
 
 fn validateClose(comptime Plugin: type) void {

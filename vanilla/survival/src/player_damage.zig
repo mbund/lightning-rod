@@ -402,7 +402,6 @@ pub const PlayerDamage = struct {
         for (armor_slots) |index| {
             const stack = (try self.deps.inventories.get(.{ .owner = player.uuid, .index = index })).stack orelse continue;
             const pinned = try self.deps.items.acquire(stack);
-            defer pinned.release();
             protection = try self.deps.enchantments.effects.modifyFloat(.{
                 .item = pinned.view,
                 .slot = @intCast(index - 3),

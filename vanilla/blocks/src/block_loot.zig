@@ -47,7 +47,6 @@ pub const BlockLoot = struct {
                 var resolved: Tool = .{ .item = item_id };
                 if (stack) |held| {
                     const prepared = try items.acquire(held);
-                    defer prepared.release();
                     resolved.kind = prepared.view.kind;
                     resolved.enchanted = prepared.view.value(.enchantments) != null;
                 }

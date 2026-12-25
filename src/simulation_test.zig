@@ -80,7 +80,7 @@ const Probe = struct {
         if (self.value == self.fail_at) return error.TickFailed;
     }
 
-    pub fn checkpoint(self: *Probe, _: storage.Space) !void {
+    pub fn checkpoint(self: *Probe) !void {
         self.saved = self.value;
         self.checkpoints += 1;
     }
@@ -137,7 +137,7 @@ const SecondSave = struct {
         self.* = .{ .deps = deps };
         return self;
     }
-    pub fn checkpoint(self: *SecondSave, _: storage.Space) !void {
+    pub fn checkpoint(self: *SecondSave) !void {
         if (self.deps.first.value == 2) return error.InjectedCheckpointFailure;
     }
 };

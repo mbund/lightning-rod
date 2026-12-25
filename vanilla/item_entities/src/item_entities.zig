@@ -333,6 +333,7 @@ pub const ItemEntities = struct {
         for (requests, 0..) |request, index| {
             const entity = first + index;
             const body: entities.Body = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | entity, .world = request.world, .position = request.position, .velocity = request.velocity };
+            try self.deps.inventories.place(body.uuid, columnOf(body));
             edits[index] = .{ .slot = slot(body), .revision = 0, .stack = request.stack };
         }
         const stored = try self.deps.inventories.editMany(edits[0..requests.len]);
@@ -582,7 +583,7 @@ pub const ItemEntities = struct {
 
     /// A column's items go from memory, written to the store first, standing for no still ticks:
     /// nothing ticks them out of memory.
-    fn unloadColumn(self: *ItemEntities, column: Column) !void {
+    fn unloadColumn(self: *ItemEntities, column: Column, stacks: enum { leave, stay }) !void {
         var writer: Kept.Writer = .init(self.table);
         // Copied, as each leaving changes the column.
         var leaving_count: usize = 0;
@@ -598,7 +599,8 @@ pub const ItemEntities = struct {
             self.moved.remove(at);
             if (entities.verify) try self.verifyStood(entity, at, body);
             self.dirty_slots.remove(at);
-            try writer.save(entity, self.deps.entities.stored(at), columnOf(body), &self.recordAt(at, body, false));
+            try self.save(&writer, at, body, false);
+            if (stacks == .leave) try self.deps.inventories.leave(body.uuid);
             self.items.leave(self.deps.entities, at);
             self.places.remove(entity);
         }
@@ -608,7 +610,7 @@ pub const ItemEntities = struct {
     /// As on a restart, for benches to hold the records to: checkpointed, every item of the columns
     /// held written as it leaves memory and let go, and the columns loaded again from the store.
     pub fn restart(self: *ItemEntities) !void {
-        try self.checkpoint(self.deps.storage);
+        try self.checkpoint();
         self.restart_columns.reset();
         for (0..self.places.space.columnCount()) |at| _ = try self.restart_columns.append(self.places.space.columnAt(at).column);
         const held = self.restart_columns.len;
@@ -628,7 +630,7 @@ pub const ItemEntities = struct {
             }
         };
         std.sort.pdqContext(0, held, Sort{ .values = &self.restart_columns });
-        for (0..held) |at| try self.unloadColumn(self.restart_columns.at(at).*);
+        for (0..held) |at| try self.unloadColumn(self.restart_columns.at(at).*, .stay);
         // Read back a run at a time, as columns coming into memory are.
         const run = &self.restart_run;
         var start: usize = 0;
@@ -645,7 +647,7 @@ pub const ItemEntities = struct {
     }
 
     fn unloadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
-        for (columns) |column| try self.unloadColumn(column);
+        for (columns) |column| try self.unloadColumn(column, .leave);
     }
 
     fn loadColumn(self: *ItemEntities, column: Column, reader: *Kept.Reader) anyerror!void {
@@ -683,6 +685,13 @@ pub const ItemEntities = struct {
             std.debug.panic("item {d}'s rows taken through their still ticks part from it: {any} {any}, it is {any} {any}", .{ entity, stood, metadata, body, item.metadata });
     }
 
+    /// An item's rows under the column it is in, and its stack along with them.
+    fn save(self: *ItemEntities, writer: *Kept.Writer, at: u32, body: entities.Body, running: bool) !void {
+        const stored = self.deps.entities.stored(at);
+        if (stored.movedTo(columnOf(body))) try self.deps.inventories.place(body.uuid, columnOf(body));
+        try writer.save(self.deps.entities.directory.entry(at).id, stored, columnOf(body), &self.recordAt(at, body, running));
+    }
+
     /// The rows of the item in a slot as they would be written now: standing for its still
     /// ticks from now on where it takes its turns, for none where it does not.
     fn recordAt(self: *const ItemEntities, at: u32, body: entities.Body, running: bool) Kept.Record {
@@ -692,7 +701,7 @@ pub const ItemEntities = struct {
 
     /// Writes the items changed since the last checkpoint, and only those: the rest are not looked
     /// at.
-    pub fn checkpoint(self: *ItemEntities, _: lightning_rod.storage.Space) !void {
+    pub fn checkpoint(self: *ItemEntities) !void {
         var writer: Kept.Writer = .init(self.table);
         for (self.dirty_slots.values()) |index| {
             const at: u32 = @intCast(index);
@@ -705,7 +714,7 @@ pub const ItemEntities = struct {
             }
             if (!item.dirty) continue;
             const body = (self.deps.entities.body(at) orelse return error.Corrupt).*;
-            try writer.save(entity, self.deps.entities.stored(at), columnOf(body), &self.recordAt(at, body, self.deps.entities.runs(at)));
+            try self.save(&writer, at, body, self.deps.entities.runs(at));
             item.dirty = false;
         }
         try writer.flush();

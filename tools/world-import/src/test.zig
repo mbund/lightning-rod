@@ -499,11 +499,18 @@ test "Java world import reopens terrain players containers items and orbs throug
     }
     const slots = [_]inventories.Slot{ .{ .owner = mapped, .index = 36 }, .{ .owner = mapped, .index = 8 }, .{ .owner = mapped, .index = 45 }, vanilla.Containers.slot(world, .{ .x = -16, .y = 64, .z = -16 }, 0) };
     var contents: [4]inventories.Contents = undefined;
+    // What the import holds no longer comes back with its player and its columns.
+    try native.workspace.players.now(mapped);
+    try native.inventories.arrived(mapped);
+    for (0..4) |west| {
+        const column: entity_store.Column = .{ .world = world, .x = -1 - @as(i32, @intCast(west)), .z = -1 };
+        try native.workspace.columns.now(records.Arrivals.column(column.world, column.x, column.z));
+        try native.inventories.columnsCame(&.{column});
+    }
     try native.inventories.getMany(&slots, &contents);
     try std.testing.expectEqual(@as(u16, 3), contents[0].stack.?.count);
     try std.testing.expectEqual(@as(u16, 3), contents[3].stack.?.count);
     const boots = try native.items.acquire(contents[1].stack.?);
-    defer boots.release();
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:diamond_boots").?)), boots.view.kind);
     // Damage is the stack's, not the definition's.
     try std.testing.expectEqual(@as(inventories.Damage, @fromBackingInt(@intCast(7))), contents[1].stack.?.item.damage);
@@ -541,6 +548,7 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqualSlices(u8, "\x00\x02hi", sign.front.lines[0].payload);
     try std.testing.expectEqualSlices(u8, .{ 8, 0, 4 } ++ "text" ++ .{ 0, 2 } ++ "go" ++ .{ 8, 0, 5 } ++ "color" ++ .{ 0, 3 } ++ "red" ++ .{0}, sign.front.lines[1].payload);
     try std.testing.expect(sign.waxed and sign.front.glowing and sign.front.color == .blue and !sign.back.hasMessage());
+    native.workspace.release();
     const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id), .digests = digests });
     // The imported item comes into memory with its column, as near a player.
     try native.workspace.columns.now(records.Arrivals.column(world, -1, -1));
@@ -577,19 +585,16 @@ test "Java world import reopens terrain players containers items and orbs throug
     // The furnace column's pending ticks, blocks then fluids, the overdue one due at once, and their
     // kinds by name in the order first met.
     const tick_table = records.Table.init(try store.openSpace(vanilla.Ticks.id), native.workspace.resources);
-    var tick_key: [12]u8 = undefined;
-    std.mem.writeInt(u32, tick_key[0..4], world, .big);
-    std.mem.writeInt(i32, tick_key[4..8], -2, .big);
-    std.mem.writeInt(i32, tick_key[8..12], -1, .big);
-    var tick_record: [17 + 3 * 24]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, tick_record.len), try tick_table.get(&tick_key, &tick_record));
-    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, tick_record[13..17], .little));
+    const header = 13;
+    var tick_record: [header + 3 * 24]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, tick_record.len), try tick_table.get(&records.Arrivals.columnKey(world, -2, -1), &tick_record));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, tick_record[9..header], .little));
     for ([_]u64{ 1, 3, 0 }, [_]u16{ 0, 1, 2 }, 0..) |trigger, kind, index| {
-        const entry = tick_record[17 + index * 24 ..][0..24];
+        const entry = tick_record[header + index * 24 ..][0..24];
         try std.testing.expectEqual(kind, std.mem.readInt(u16, entry[5..7], .little));
         try std.testing.expectEqual(trigger, std.mem.readInt(u64, entry[8..16], .little));
     }
-    try std.testing.expectEqual(@as(u8, 1), tick_record[17 + 2 * 24 + 7]);
+    try std.testing.expectEqual(@as(u8, 1), tick_record[header + 2 * 24 + 7]);
     var names: [64]u8 = undefined;
     const names_length = (try tick_table.get("kinds", &names)).?;
     try std.testing.expectEqualSlices(u8, "\x10minecraft:leaves\x0fminecraft:water\x16minecraft:flowing_lava", names[0..names_length]);

@@ -129,8 +129,7 @@ pub const Durability = struct {
         std.debug.assert(amount > 0);
         var damage: i32 = 0;
         {
-            const lease = try self.deps.inventories.acquireItem(stack.item.definition);
-            defer lease.release();
+            const lease = try self.deps.inventories.itemView(stack.item.definition);
             const view = try data.View.parse(lease.read());
             var maximum: i32 = @intCast(self.deps.items.deps.definitions.properties[view.kind].durability);
             if (view.get(data.key(.max_damage))) |entry| maximum = if (entry.value) |value| (try encoding.read_varint(value))[0] else 0;
@@ -188,7 +187,6 @@ pub const EquipmentSlots = struct {
 
     pub fn removable(self: *EquipmentSlots, stack: inventories.Stack, equipped_slot: u3) !bool {
         const lease = try self.deps.items.acquire(stack);
-        defer lease.release();
         return !try self.deps.enchantments.effects.prevents(lease.view, equipped_slot, .armor_change);
     }
 

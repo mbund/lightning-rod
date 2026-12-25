@@ -84,7 +84,6 @@ const Fixture = struct {
     io: std.Io,
     lasting: std.heap.ArenaAllocator,
     store: storage.Store,
-    space: storage.Space,
     dimensions: *worlds.Worlds,
     world: u32,
     catalog: protocols.Default,
@@ -143,8 +142,7 @@ const Fixture = struct {
         self.registry = try .init(std.testing.allocator, self.io, .{ .capacity = 256 });
         errdefer self.registry.deinit();
         self.lose = false;
-        self.space = try self.store.openSpace(chunks.Chunks.id);
-        self.terrain = try chunks.Chunks.init(allocator, self.io, .{ .cache_sections = 192, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = self.space, .record_workspaces = try records.Workspaces.init(allocator, self.io, .{}) });
+        self.terrain = try chunks.Chunks.init(allocator, self.io, .{ .cache_sections = 192, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = try self.store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, self.io, .{}) });
         self.terrain.setSource(chunks.Source.init(&self.land, Land.read));
         self.reader = try self.terrain.client(.{ .name = "drift", .sections = 1 });
         const properties = try test_blocks.vanilla(allocator);
@@ -173,7 +171,7 @@ const Fixture = struct {
 
     /// Stops with all of it written, and starts over the same store.
     fn restart(self: *Fixture) !void {
-        try self.terrain.checkpoint(self.space);
+        try self.terrain.checkpoint();
         self.shut();
         try self.open();
     }
@@ -192,7 +190,7 @@ const Fixture = struct {
     }
 
     fn tick(self: *Fixture) !void {
-        try self.terrain.checkpoint(self.space);
+        try self.terrain.checkpoint();
         self.preparing.endTick();
     }
 

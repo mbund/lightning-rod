@@ -37,8 +37,8 @@ const Economy = struct {
 
     deps: Dependencies,
     price: u32 = 100,
-    /// Each player's item as the price changed, held so its id lasts until the round trip is
-    /// checked: a custom item nothing holds goes at the next commit, and comes back with a new id.
+    /// Each player's item as the price changed: the slot it is in keeps its number until the round
+    /// trip is checked.
     originals: [2]?@import("inventories").Item = @splat(null),
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Economy {
@@ -59,8 +59,6 @@ const Economy = struct {
                 if (player.handle == null) continue;
                 const slot = try self.deps.inventories.get(.{ .owner = player.uuid, .index = 36 });
                 const item = (slot.stack orelse return error.MissingOriginalItem).item;
-                if (original.*) |held| try self.deps.inventories.releaseItems(&.{held.definition});
-                try self.deps.inventories.retainItems(&.{item.definition});
                 original.* = item;
             }
             self.price = 200;
@@ -72,11 +70,9 @@ const Economy = struct {
             const stack = slot.stack orelse return error.MissingRoundTripItem;
             if (self.originals[handle.index]) |original| {
                 if (original != stack.item) return error.RoundTripChangedIdentity;
-                try store.releaseItems(&.{original.definition});
                 self.originals[handle.index] = null;
             }
-            const lease = try store.acquireItem(stack.item.definition);
-            defer lease.release();
+            const lease = try store.itemView(stack.item.definition);
             const view = try vanilla.item_data.View.parse(lease.read());
             const lore = view.value(.lore) orelse return error.MissingOriginalLore;
             const count, const rest = try protocols.support.read_varint(lore);

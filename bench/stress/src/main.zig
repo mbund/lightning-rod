@@ -2,7 +2,6 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
 const Chunks = @import("chunks").Chunks;
-const Inventories = @import("inventories").Inventories;
 const Lighting = @import("terrain").lighting.Lighting;
 const Players = @import("players").players.Players;
 const RegionDebug = @import("replication").region_debug.RegionDebug;
@@ -558,10 +557,8 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     const chunks = simulation.get(Chunks);
     const streaming = simulation.get(Streaming);
     try output.writeAll("\nCache                              occupied / capacity      payload MiB / reserved MiB\n");
-    const names = .{ "sections", "inventory slots", "inventory items" };
-    const inventories = simulation.get(Inventories);
-    const caches = .{ &chunks.cache, &inventories.cache, &inventories.items };
-    const store = &chunks.cache.backend.store;
+    const cache = &chunks.cache;
+    const store = &cache.backend.store;
     var held: usize = 0;
     var decoded: usize = 0;
     for (store.tiles) |tile| if (tile.held) {
@@ -569,15 +566,13 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
         decoded += tile.length;
     };
     try output.print("{s:<34} {d:>6} / {d:<6} {d:>13.2} / {d:.2}\n", .{ "decoded groups", held, store.tiles.len, @as(f64, @floatFromInt(decoded)) / 1048576, @as(f64, @floatFromInt(store.tile_bytes.len)) / 1048576 });
-    inline for (names, caches) |name, cache| {
-        var occupied: usize = 0;
-        var payload: usize = 0;
-        for (cache.entries) |entry| {
-            occupied += @intFromBool(entry.occupied);
-            payload += if (entry.present) entry.value_len else 0;
-        }
-        try output.print("{s:<34} {d:>6} / {d:<6} {d:>13.2} / {d:.2}\n", .{ name, occupied, cache.entries.len, @as(f64, @floatFromInt(payload)) / 1048576, @as(f64, @floatFromInt(cache.values.len)) / 1048576 });
+    var occupied: usize = 0;
+    var payload: usize = 0;
+    for (cache.entries) |entry| {
+        occupied += @intFromBool(entry.occupied);
+        payload += if (entry.present) entry.value_len else 0;
     }
+    try output.print("{s:<34} {d:>6} / {d:<6} {d:>13.2} / {d:.2}\n", .{ "sections", occupied, cache.entries.len, @as(f64, @floatFromInt(payload)) / 1048576, @as(f64, @floatFromInt(cache.values.len)) / 1048576 });
     var classified: usize = 0;
     var mixed: usize = 0;
     const geometry = &streaming.preparing.floods.geometry;

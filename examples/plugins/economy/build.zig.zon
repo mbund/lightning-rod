@@ -4,7 +4,8 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .metrics = .{ .path = "../../../metrics" },
+        .players = .{ .path = "../../../players" },
+        .sessions = .{ .path = "../../../sessions" },
         .storage = .{ .path = "../../../storage" },
         .records = .{ .path = "../../../records" },
     },

@@ -47,14 +47,7 @@ pub const Key = struct {
     }
 
     pub fn owner(self: Key) u128 {
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("lightning-rod:block-container");
-        hash.update(&self.encode());
-        var uuid: [16]u8 = undefined;
-        hash.final(&uuid);
-        uuid[6] = (uuid[6] & 15) | 0x80;
-        uuid[8] = (uuid[8] & 63) | 0x80;
-        return std.mem.readInt(u128, &uuid, .big);
+        return inventories.blockOwner(self.world, self.position.x, self.position.y, self.position.z);
     }
 
     /// The block's lower corner.
@@ -65,7 +58,6 @@ pub const Key = struct {
 
 pub const Containers = struct {
     pub const id = "minecraft:containers";
-    pub const minimum_inventory_cache_slots = menu_click.maximum_slots;
     /// Slots a chest holds, the most one owner's part of a menu shows.
     pub const chest_slots = 27;
     /// The most a ticking block entity keeps between ticks: a lit furnace's counters, recipe and
@@ -291,8 +283,6 @@ pub const Containers = struct {
     observer: *inventories.Inventories.Observer,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Containers {
-        assert(deps.inventories.cache.entries.len >= minimum_inventory_cache_slots);
-        if (deps.inventories.cache.entries.len < minimum_inventory_cache_slots) return error.InventoryCacheTooSmall;
         const self = try allocator.create(Containers);
         self.* = .{
             .allocator = allocator,
@@ -337,7 +327,6 @@ pub const Containers = struct {
         for (self.kinds.items) |existing| if (std.mem.eql(u8, existing.name, kind.name)) return error.DuplicateContainerKind;
         if (kind.ticker) |ticker| {
             if (ticker.slots == 0 or ticker.slots > chest_slots) return error.InvalidContainerKind;
-            if (self.deps.inventories.cache.entries.len < ticker.slots) return error.InventoryCacheTooSmall;
             if (ticker.slots > self.tick_stride) {
                 const length = batch_size * @as(usize, ticker.slots);
                 self.tick_slots = try self.allocator.realloc(self.tick_slots, length);
@@ -394,7 +383,7 @@ pub const Containers = struct {
         }
     }
 
-    pub fn checkpoint(self: *Containers, _: lightning_rod.storage.Space) !void {
+    pub fn checkpoint(self: *Containers) !void {
         try self.save();
     }
 
@@ -518,7 +507,7 @@ pub const Containers = struct {
                 for (self.tick_slots[offsets[count]..][0..slots], 0..) |*at, index| at.* = .{ .owner = key.owner(), .index = @intCast(index) };
                 offsets[count + 1] = offsets[count] + slots;
                 count += 1;
-                if (offsets[count] + self.tick_stride > @min(self.tick_slots.len, self.deps.inventories.cache.entries.len)) {
+                if (offsets[count] + self.tick_stride > self.tick_slots.len) {
                     next_index += 1;
                     break;
                 }
@@ -950,7 +939,6 @@ pub const Containers = struct {
                         if (std.meta.eql(view.preview, value.stack)) continue;
                     } else if (view.revisions[at] == value.revision) continue;
                     const prepared = if (value.stack) |stack| try self.deps.inventory.deps.items.acquire(stack) else null;
-                    defer if (prepared) |held| held.release();
                     const item_view = if (prepared) |held| held.view else null;
                     if (at == visible) {
                         self.deps.packets.sendPacket(PlayerInventory.writeCursor, player.protocol, handle, .{ self.deps.inventory.deps.items, value.stack, player.uuid, item_view }, self.deps.sessions.config.page_bytes) catch |err| switch (err) {

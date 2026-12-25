@@ -202,7 +202,6 @@ pub const MobInteraction = struct {
         const held = (try self.deps.inventories.get(self.heldSlot(slot, hand))).stack orelse return;
         const pinned = try self.deps.items.acquire(held);
         const kind = pinned.view.kind;
-        pinned.release();
         // Mob.checkAndHandleImportantInteractions: a spawn egg of the mob's kind makes a calf.
         if (game_data.physics.spawnEgg(@intCast(kind))) |entity_type| {
             if (entity_type == self.deps.mobs.traits(mob.entity.species).entity_type) {

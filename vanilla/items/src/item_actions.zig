@@ -62,7 +62,6 @@ pub const ItemActions = struct {
         self.applying = true;
         defer self.applying = false;
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         defer self.scratch.reset();
         for (self.handlers[0..self.count]) |handler| {
             self.scratch.reset();

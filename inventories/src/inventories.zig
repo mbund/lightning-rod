@@ -1,14 +1,27 @@
-const References = @import("references.zig").References;
-const slots_module = @import("slots.zig");
-const Slots = slots_module.Slots;
-const metrics = @import("metrics");
+//! What every slot holds, in memory while its owner is here, so that no read of one waits.
+//!
+//! An owner is a player, a block or an entity, each with slots of its own numbers. A player's come
+//! with the player and go with them. A block's and an entity's are kept under the column it is in:
+//! they come with the column, a block's go with it, and an entity's go as the entity leaves memory.
+//! One that holds nothing is not kept, and a slot the store says nothing of is empty.
+//!
+//! An item that is more than its kind is a number here, given as it is first defined and gone once
+//! nothing holds it. The store never sees one: each slot's definition is kept beside it, so what a
+//! holder has is whole wherever it goes.
+
 const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
 const lightning_rod = @import("lightning_rod");
-const ReferenceCache = records.CacheFor(References);
-const SlotCache = records.CacheFor(Slots);
+const entities = @import("entities");
+const domains = @import("domains");
+const players = @import("players");
+const sessions = @import("sessions");
 
+const Arrivals = records.Arrivals;
+const Column = entities.Column;
+const Columns = domains.columns.Columns;
+const Pages = storage.system.Pages(64 * 1024);
 const assert = std.debug.assert;
 
 /// An item. A plain one is its kind, as the game numbers kinds: its definition is made, not kept.
@@ -29,11 +42,11 @@ pub const Damage = enum(u32) {
 
     pub fn of(amount: u32) Damage {
         assert(amount <= std.math.maxInt(i32));
-        return @enumFromInt(amount);
+        return @fromBackingInt(@intCast(amount));
     }
 
     pub fn value(self: Damage) ?u32 {
-        return if (self == .none) null else @intFromEnum(self);
+        return if (self == .none) null else @backingInt(self);
     }
 };
 
@@ -48,8 +61,6 @@ pub const Item = packed struct(u64) {
         return .{ .definition = kind };
     }
 };
-
-pub const SlotCapacity = struct { slots: usize };
 
 pub const Slot = struct {
     owner: u128,
@@ -104,66 +115,240 @@ pub const Format = struct {
     kindOf: *const fn (definition: []const u8) ?u32,
 };
 
-/// A definition read: a kept one leased until released, a plain one made here.
+/// A definition read, good until the tick ends: a custom one's where it is kept, a plain one made
+/// here.
 pub const ItemView = struct {
-    lease: ?records.Cache.Lease = null,
+    custom: ?[]const u8 = null,
     plain: [plain_bytes]u8 = undefined,
     plain_len: u8 = 0,
 
     pub fn read(self: *const ItemView) []const u8 {
-        if (self.lease) |lease| return lease.read().?;
-        return self.plain[0..self.plain_len];
-    }
-
-    pub fn release(self: ItemView) void {
-        if (self.lease) |lease| lease.release();
+        return self.custom orelse self.plain[0..self.plain_len];
     }
 };
 
-fn idKey(item: ItemId) [4]u8 {
-    var key: [4]u8 = undefined;
-    std.mem.writeInt(u32, &key, item, .big);
-    return key;
+/// Not under a column: a player's.
+const own = std.math.maxInt(u128);
+const none = std.math.maxInt(u32);
+
+const Owner = struct {
+    /// The column it is kept under, as a subject of `Arrivals`, or `own`.
+    home: u128,
+    /// The first of its blocks.
+    first: u32,
+};
+
+const block_slots = 16;
+
+/// Sixteen slots of an owner side by side, as a row keeps them.
+const Block = struct {
+    owner: u128,
+    /// The next block of the same owner.
+    next: u32,
+    /// Its place among the owner's: its first slot by sixteen.
+    number: u16,
+    /// The slots that hold something.
+    held: u16 = 0,
+    /// Those whose definition may be another than the store keeps, and those it keeps one of.
+    defined: u16 = 0,
+    kept_definitions: u16 = 0,
+    /// Whether the store keeps a row of it, and whether that is to be written.
+    kept: bool = false,
+    dirty: bool = false,
+    items: [block_slots]Item = undefined,
+    counts: [block_slots]u16 = undefined,
+    /// How often each slot changed since it came into memory.
+    revisions: [block_slots]u32 = @splat(0),
+
+    fn stack(self: *const Block, at: u4) ?Stack {
+        if (self.held & bit(at) == 0) return null;
+        return .{ .item = self.items[at], .count = self.counts[at] };
+    }
+};
+
+fn bit(at: u4) u16 {
+    return @as(u16, 1) << at;
 }
 
-/// The row in the hashes table that holds the next custom id: its key is no hash's length.
-const next_key = "next";
+/// A custom item's definition: how many slots hold it, and where its bytes lie.
+const Definition = struct {
+    hash: u128,
+    uses: u32 = 0,
+    /// Whether it is among those looked at as the tick ends.
+    loose: bool = false,
+    bytes: Texts.Piece,
+};
+
+/// Byte strings each in one piece, in pieces of powers of two cut from pages.
+const Texts = struct {
+    const Page = [Pages.page_bytes]u8;
+    const unit = 64;
+    const units = Pages.page_bytes / unit;
+    const classes = std.math.log2_int(usize, units) + 1;
+
+    const Piece = struct { at: u32, len: u32 };
+
+    pages: Pages.Array(Page),
+    /// The first free piece of each size, which begins with the next.
+    free: [classes]u32 = @splat(none),
+
+    fn class(len: usize) usize {
+        return std.math.log2_int_ceil(usize, @max(1, (len + unit - 1) / unit));
+    }
+
+    fn start(self: *const Texts, at: u32) [*]u8 {
+        return self.pages.at(at / units)[at % units * unit ..].ptr;
+    }
+
+    fn take(self: *Texts, len: usize) !Piece {
+        assert(len <= Pages.page_bytes);
+        const size = class(len);
+        if (self.free[size] == none) {
+            const page: u32 = @intCast(try self.pages.grow());
+            var at: u32 = units;
+            while (at > 0) {
+                at -= @as(u32, 1) << @intCast(size);
+                self.put(@intCast(page * units + at), size);
+            }
+        }
+        const at = self.free[size];
+        self.free[size] = std.mem.readInt(u32, self.start(at)[0..4], .little);
+        return .{ .at = at, .len = @intCast(len) };
+    }
+
+    fn put(self: *Texts, at: u32, size: usize) void {
+        std.mem.writeInt(u32, self.start(at)[0..4], self.free[size], .little);
+        self.free[size] = at;
+    }
+
+    fn give(self: *Texts, piece: Piece) void {
+        self.put(piece.at, class(piece.len));
+    }
+
+    fn read(self: *const Texts, piece: Piece) []u8 {
+        return self.start(piece.at)[0..piece.len];
+    }
+};
+
+/// Rows gathered and put in batches. A definition's value is where it lies in memory, which stays
+/// until the tick ends.
+const Writes = struct {
+    const key_bytes = 1 + 12 + 16 + 2;
+    /// Which of a block's slots hold something, then each of those: its definition, or `custom_base`
+    /// for one in a row of its own, its damage and its count.
+    const slot_bytes = 4 + 4 + 2;
+    const value_bytes = 2 + block_slots * slot_bytes;
+    /// The tables of rows by how their keys begin: blocks and definitions, under a column or an
+    /// owner's own.
+    const Lead = enum(u8) { column_blocks = 1, column_definitions = 2, own_blocks = 3, own_definitions = 4 };
+
+    table: records.Table,
+    keys: [records.Table.write_batch_size][key_bytes]u8 = undefined,
+    values: [records.Table.write_batch_size][value_bytes]u8 = undefined,
+    writes: [records.Table.write_batch_size]records.Write = undefined,
+    count: usize = 0,
+
+    /// A row of an owner by its block or slot: null takes it out.
+    fn put(self: *Writes, home: u128, owner: u128, kind: enum { block, definition }, number: u16, value: ?[]const u8) !void {
+        if (self.count == self.writes.len) try self.flush();
+        const key = &self.keys[self.count];
+        const lead: Lead = if (home == own) (if (kind == .block) .own_blocks else .own_definitions) else if (kind == .block) .column_blocks else .column_definitions;
+        key[0] = @backingInt(lead);
+        var at: usize = 1;
+        if (home != own) {
+            std.mem.writeInt(u96, key[1..13], @intCast(home), .big);
+            at = 13;
+        }
+        std.mem.writeInt(u128, key[at..][0..16], owner, .big);
+        std.mem.writeInt(u16, key[at + 16 ..][0..2], number, .big);
+        self.writes[self.count] = .{ .key = key[0 .. at + 18], .value = value };
+        self.count += 1;
+    }
+
+    /// Where the next row put may keep its value.
+    fn room(self: *Writes) !*[value_bytes]u8 {
+        if (self.count == self.writes.len) try self.flush();
+        return &self.values[self.count];
+    }
+
+    fn flush(self: *Writes) !void {
+        if (self.count > 0) try self.table.putBatch(self.writes[0..self.count]);
+        self.count = 0;
+    }
+};
+
+/// A block as an owner: its place, in a form no uuid has, so that what owns by either never meets.
+pub fn blockOwner(world: u32, x: i32, y: i32, z: i32) u128 {
+    const height: u24 = @bitCast(@as(i24, @intCast(y)));
+    const row: u30 = @bitCast(@as(i30, @intCast(z >> 4)));
+    return @as(u128, world) << 96 | @as(u128, @as(u32, @bitCast(x >> 4))) << 64 | @as(u64, 0b11) << 62 | @as(u64, row) << 32 | @as(u32, height) << 8 | @as(u8, @intCast((z & 15) << 4 | (x & 15)));
+}
+
+/// The column a block that owns is in, null for any other owner.
+fn blockColumn(owner: u128) ?Column {
+    if (@as(u2, @truncate(owner >> 62)) != 0b11) return null;
+    return .{ .world = @intCast(owner >> 96), .x = @bitCast(@as(u32, @truncate(owner >> 64))), .z = @as(i30, @bitCast(@as(u30, @truncate(owner >> 32)))) };
+}
+
+fn subject(column: Column) u128 {
+    return Arrivals.column(column.world, column.x, column.z);
+}
 
 pub const Inventories = struct {
     pub const id = "lightning_rod:inventories";
 
     pub const Configuration = struct {
-        cache_slots: ?usize = null,
-        cache_items: usize = 8,
-        max_item_bytes: usize = 64 * 1024,
+        max_item_bytes: usize = Pages.page_bytes,
         /// Without it every item is custom.
         format: ?Format = null,
+        /// Null for a share of the pages of the process, with `guaranteed` always kept for it.
+        memory: ?usize = null,
+
+        const guaranteed = 4 * 1024 * 1024;
     };
 
     pub const Dependencies = struct {
-        capacity: ?SlotCapacity = null,
         record_workspaces: *records.Workspaces,
-        metrics: *metrics.Registry,
         storage: storage.Space,
         digests: *lightning_rod.Digests,
+        memory: ?*lightning_rod.Memory = null,
+        /// Whose items come and go with them. Without them any owner is here from its first item on.
+        players: ?*players.players.Players = null,
+        columns: ?*Columns = null,
     };
 
     deps: Dependencies,
     config: Configuration,
-    cache: SlotCache,
-    /// Custom items' definitions, by id.
-    items: records.Cache,
-    /// Custom items' ids, by the hash of their definition, so one defined again is the same.
-    hashes: records.Cache,
-    references: ReferenceCache,
+    pool: Pages.Pool,
+    owners: storage.system.HashIndex(Pages, u128, Owner),
+    /// The blocks that own something, those of a column together.
+    placed: storage.system.Sorted(Pages, u128, void),
+    blocks: entities.extras.Records(Block),
+    /// Blocks to be written as the tick ends, and owners that then go from memory.
+    dirty: Pages.Array(u32),
+    leaving: Pages.Array(u128),
+    /// The block last looked at, as slots are asked for side by side.
+    last: u32 = none,
+
+    /// Custom items' definitions by number, and numbers by the hash of their definition, so one
+    /// defined again is the same.
+    definitions: storage.system.HashIndex(Pages, u32, Definition),
+    hashes: storage.system.HashIndex(Pages, u128, ItemId),
+    texts: Texts,
+    /// Those that may be held by nothing.
+    loose: Pages.Array(ItemId),
     next_custom: ItemId = custom_base,
+
+    writes: Writes,
+    column_rows: records.Arriving,
+    player_rows: records.Arriving,
+    /// The blocks of the edits made together, in `editMany`.
+    edited: [128]u32 = undefined,
+    /// Who is in each player's slot.
+    joined: []u128,
     /// Every slot written, in order, hashed one after another: two runs that move the same items
     /// the same way agree on it.
     writes_hash: u64 = 0,
-    /// Scratch for reference counts: changes gathered, and what adjusting them reads and
-    /// writes. Kept here, as safety fills fresh ones every time.
-    reference_changes: ReferenceChanges = .{},
-    reference_scratch: ReferenceScratch = undefined,
 
     observers: ?*Observer = null,
     listeners: ?*Listener = null,
@@ -235,12 +420,22 @@ pub const Inventories = struct {
         return observer;
     }
 
-    /// The slot as it was written, which the slot hash takes in: null for one retired.
+    /// The slot as it was written, which the slot hash takes in, an item by what it is and not by
+    /// its number: null for one retired.
     fn changed(self: *Inventories, slot: Slot, contents: ?Contents) void {
-        var bytes: [18 + encoded_bytes]u8 = @splat(0);
-        bytes[0..18].* = encodeKey(slot);
-        if (contents) |value| encode(value, bytes[18..]);
-        self.writes_hash = std.hash.Wyhash.hash(self.writes_hash, if (contents == null) bytes[0..18] else &bytes);
+        var hash: std.hash.Wyhash = .init(self.writes_hash);
+        hash.update(std.mem.asBytes(&slot.owner));
+        hash.update(std.mem.asBytes(&slot.index));
+        if (contents) |value| {
+            hash.update(std.mem.asBytes(&value.revision));
+            if (value.stack) |stack| {
+                const definition: u128 = if (isCustom(stack.item.definition)) self.definitions.get(stack.item.definition).?.hash else stack.item.definition;
+                hash.update(std.mem.asBytes(&definition));
+                hash.update(std.mem.asBytes(&stack.item.damage));
+                hash.update(std.mem.asBytes(&stack.count));
+            }
+        }
+        self.writes_hash = hash.final();
         var listener = self.listeners;
         while (listener) |current| : (listener = current.next) current.function(current.context, slot);
         var next = self.observers;
@@ -258,81 +453,193 @@ pub const Inventories = struct {
         }
     }
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Inventories {
-        const self = try allocate(allocator, io, config, deps);
-        const root = try deps.storage.getRoot() orelse blk: {
-            var allocated: [1]storage.PageId = undefined;
-            try deps.storage.allocatePages(&allocated);
-            var page: storage.Page = @splat(0);
-            @memcpy(page[0..8], "LRINVEN2");
-            try deps.storage.writePages(&.{.{ .id = allocated[0], .source = &page }});
-            try deps.storage.setRoot(allocated[0]);
-            break :blk allocated[0];
-        };
-        var header: storage.Page = undefined;
-        try deps.storage.readPages(&.{.{ .id = root, .destination = &header }});
-        self.cache.backend.index.directory = root;
-        self.references.backend.counts.directory = root;
-        self.references.backend.retired.directory = root;
-        self.items.backend.directory = root;
-        self.hashes.backend.directory = root;
-        if (!std.mem.eql(u8, header[0..8], "LRINVEN2")) return error.Corrupt;
-        var next: [4]u8 = undefined;
-        if (try self.hashes.backend.get(next_key, &next)) |length| {
-            if (length != 4) return error.Corrupt;
-            self.next_custom = std.mem.readInt(u32, &next, .little);
-            if (self.next_custom < custom_base) return error.Corrupt;
-        }
-        return self;
-    }
-
-    pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Inventories {
-        const table_resources = deps.record_workspaces.resources;
-        const slot_capacity = config.cache_slots orelse if (deps.capacity) |capacity| capacity.slots else 256;
-        if (slot_capacity < 2 or config.cache_items == 0 or config.max_item_bytes == 0) return error.InvalidArgument;
-        var slots = try Slots.init(allocator, .{ .space = deps.storage, .root_offset = 8, .resources = table_resources }, @min(slot_capacity, Slots.write_batch_size));
-        errdefer slots.deinit(allocator);
+    pub fn init(allocator: std.mem.Allocator, _: std.Io, config: Configuration, deps: Dependencies) !*Inventories {
+        if (config.max_item_bytes == 0 or config.max_item_bytes > Pages.page_bytes) return error.InvalidArgument;
         const self = try allocator.create(Inventories);
+        const table: records.Table = .init(deps.storage, deps.record_workspaces.resources);
         self.* = .{
             .deps = deps,
             .config = config,
-            .cache = try SlotCache.init(allocator, io, slots, .{
-                .metrics = deps.metrics,
-                .metrics_namespace = "inventories.slots",
-                .slots = slot_capacity,
-                .key_bytes = 18,
-                .value_bytes = encoded_bytes,
-            }),
-            .references = try ReferenceCache.init(allocator, io, .{ .counts = .{ .space = deps.storage, .root_offset = 24, .resources = table_resources }, .retired = .{ .space = deps.storage, .root_offset = 32, .resources = table_resources } }, .{
-                .metrics = deps.metrics,
-                .metrics_namespace = "inventories.references",
-                .slots = @max(128, config.cache_items),
-                .key_bytes = 4,
-                .value_bytes = 8,
-            }),
-            .items = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 16, .resources = table_resources }, .{
-                .metrics = deps.metrics,
-                .metrics_namespace = "inventories.items",
-                .slots = config.cache_items,
-                .key_bytes = 4,
-                .value_bytes = config.max_item_bytes,
-            }),
-            .hashes = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 40, .resources = table_resources }, .{
-                .metrics = deps.metrics,
-                .metrics_namespace = "inventories.hashes",
-                .slots = @max(128, config.cache_items),
-                .key_bytes = 32,
-                .value_bytes = 4,
-            }),
+            .pool = undefined,
+            .owners = undefined,
+            .placed = undefined,
+            .blocks = undefined,
+            .dirty = undefined,
+            .leaving = undefined,
+            .definitions = undefined,
+            .hashes = undefined,
+            .texts = undefined,
+            .loose = undefined,
+            .writes = .{ .table = table },
+            .column_rows = try deps.record_workspaces.columns.bring(table, .column, &.{ @backingInt(Writes.Lead.column_blocks), @backingInt(Writes.Lead.column_definitions) }),
+            .player_rows = try deps.record_workspaces.players.bring(table, .uuid_big, &.{ @backingInt(Writes.Lead.own_blocks), @backingInt(Writes.Lead.own_definitions) }),
+            .joined = try allocator.alloc(u128, if (deps.players) |held| held.records.len else 0),
         };
+        try self.pool.begin(allocator, .{ .name = "inventories", .fixed = config.memory, .shared = if (deps.memory) |memory| try memory.pages() else null, .guaranteed = Configuration.guaranteed });
+        errdefer self.pool.leave();
+        self.owners = try .init(allocator, &self.pool);
+        self.placed = try .init(allocator, &self.pool);
+        self.blocks = try .init(allocator, &self.pool);
+        self.dirty = try .init(allocator, &self.pool);
+        self.leaving = try .init(allocator, &self.pool);
+        self.definitions = try .init(allocator, &self.pool);
+        self.hashes = try .init(allocator, &self.pool);
+        self.texts = .{ .pages = try .init(allocator, &self.pool) };
+        self.loose = try .init(allocator, &self.pool);
         try deps.digests.register(.init(Inventories, self, id, digest));
+        if (deps.players) |held| try held.observePresence(Inventories, self, presence);
+        if (deps.columns) |columns| try columns.follow(.init(Inventories, self, columnsLeft, columnsCame));
         return self;
     }
 
-    /// Every slot as written, and the next custom item's id.
-    pub fn digest(self: *Inventories) !u64 {
-        return std.hash.Wyhash.hash(self.writes_hash, std.mem.asBytes(&self.next_custom));
+    pub fn close(self: *Inventories, _: *lightning_rod.Closing) void {
+        self.pool.leave();
     }
+
+    /// Every slot as written.
+    pub fn digest(self: *Inventories) !u64 {
+        return self.writes_hash;
+    }
+
+    // Who is here.
+
+    fn presence(self: *Inventories, events: []const sessions.Event) !void {
+        for (events) |event| switch (event) {
+            .joined => |joined| {
+                self.joined[joined.handle.index] = joined.uuid;
+                try self.arrived(joined.uuid);
+            },
+            .left => |handle| try self.leave(self.joined[handle.index]),
+            else => {},
+        };
+    }
+
+    /// A player is here, whose rows came.
+    pub fn arrived(self: *Inventories, uuid: u128) !void {
+        assert((try self.settle(uuid, own)).first == none);
+        try self.load(own, self.player_rows.rows(uuid, 0), self.player_rows.rows(uuid, 1));
+    }
+
+    pub fn columnsCame(self: *Inventories, columns: []const Column) !void {
+        for (columns) |column| {
+            const home = subject(column);
+            try self.load(home, self.column_rows.rows(home, 0), self.column_rows.rows(home, 1));
+        }
+    }
+
+    fn columnsLeft(self: *Inventories, changes: []const domains.domains.Domains.View.Change) !void {
+        for (changes) |change| try self.columnLeft(change.column);
+    }
+
+    /// The blocks of a column that own something go with it.
+    pub fn columnLeft(self: *Inventories, column: Column) !void {
+        const from = blockOwner(column.world, column.x * 16, 0, column.z * 16) >> 32;
+        while (self.placed.first(from << 32)) |held| {
+            if (held.key >> 32 != from) break;
+            _ = self.placed.remove(held.key);
+            try self.leave(held.key);
+        }
+    }
+
+    /// An owner here from now on, one that was not being empty.
+    fn settle(self: *Inventories, owner: u128, home: u128) !*Owner {
+        const found = try self.owners.getOrAdd(owner);
+        if (!found.existing) {
+            found.value.* = .{ .home = home, .first = none };
+            errdefer _ = self.owners.remove(owner);
+            if (blockColumn(owner) != null) _ = try self.placed.add(owner, {});
+        }
+        return found.value;
+    }
+
+    /// An entity's items are kept under the column it is in, from where it is made and wherever it
+    /// moves. It holds nothing before.
+    pub fn place(self: *Inventories, owner: u128, column: Column) !void {
+        const home = subject(column);
+        const held = try self.settle(owner, home);
+        if (held.home == home) return;
+        const old = held.home;
+        held.home = home;
+        var at = held.first;
+        while (at != none) {
+            const block = self.blocks.at(at);
+            if (block.kept) try self.writes.put(old, owner, .block, block.number, null);
+            var kept = block.kept_definitions;
+            while (kept != 0) : (kept &= kept - 1) try self.writes.put(old, owner, .definition, block.number * block_slots + @ctz(kept), null);
+            block.kept = false;
+            block.kept_definitions = 0;
+            block.defined = block.held;
+            // One changed since is written as the tick ends.
+            if (!block.dirty) try self.write(home, block);
+            at = block.next;
+        }
+        try self.writes.flush();
+    }
+
+    /// An owner goes from memory as the tick ends, once what it holds is written.
+    pub fn leave(self: *Inventories, owner: u128) !void {
+        _ = try self.leaving.append(owner);
+    }
+
+    /// The owner of an empty slot is gone for good.
+    pub fn retire(self: *Inventories, slot: Slot) !void {
+        assert((try self.get(slot)).stack == null);
+        self.changed(slot, null);
+        try self.leave(slot.owner);
+    }
+
+    /// Rows that came. An owner here already moved since, its rows on their way as it did, and
+    /// stays as it is.
+    fn load(self: *Inventories, home: u128, blocks: Arrivals.Rows, definitions: Arrivals.Rows) !void {
+        const begin: usize = if (home == own) 1 else 13;
+        var rows = blocks;
+        var defined = definitions;
+        var ahead = defined.next();
+        var owner: ?u128 = null;
+        var skipped = false;
+        while (rows.next()) |row| {
+            if (row.key.len != begin + 18 or row.value.len < 2) return error.CorruptInventory;
+            const of = std.mem.readInt(u128, row.key[begin..][0..16], .big);
+            const number = std.mem.readInt(u16, row.key[begin + 16 ..][0..2], .big);
+            if (owner != of) {
+                skipped = if (self.owners.get(of)) |held| held.first != none else false;
+                owner = of;
+            }
+            if (skipped) continue;
+            const held = std.mem.readInt(u16, row.value[0..2], .little);
+            if (held == 0 or number > std.math.maxInt(u16) / block_slots or row.value.len != 2 + @as(usize, @popCount(held)) * Writes.slot_bytes) return error.CorruptInventory;
+            const block = self.blocks.at(try self.addBlock(try self.settle(of, home), of, number));
+            block.kept = true;
+            var rest = row.value[2..];
+            var left = held;
+            while (left != 0) : (left &= left - 1) {
+                const at: u4 = @intCast(@ctz(left));
+                var definition = std.mem.readInt(u32, rest[0..4], .little);
+                const damage: Damage = @fromBackingInt(@intCast(std.mem.readInt(u32, rest[4..8], .little)));
+                const count = std.mem.readInt(u16, rest[8..10], .little);
+                rest = rest[Writes.slot_bytes..];
+                if (count == 0 or damage != .none and @backingInt(damage) > std.math.maxInt(i32)) return error.CorruptInventory;
+                if (isCustom(definition)) {
+                    var key: [18]u8 = row.key[begin..][0..18].*;
+                    std.mem.writeInt(u16, key[16..18], number * block_slots + at, .big);
+                    while (ahead) |found| : (ahead = defined.next()) {
+                        if (found.key.len != row.key.len) return error.CorruptInventory;
+                        if (std.mem.order(u8, found.key[begin..], &key) != .lt) break;
+                    }
+                    const found = ahead orelse return error.CorruptInventory;
+                    if (!std.mem.eql(u8, found.key[begin..], &key)) return error.CorruptInventory;
+                    definition = try self.defineItem(&.{found.value});
+                    block.kept_definitions |= bit(at);
+                }
+                block.items[at] = .{ .definition = definition, .damage = damage };
+                block.counts[at] = count;
+                block.held |= bit(at);
+                self.use(definition, 1);
+            }
+        }
+    }
+
+    // Items.
 
     /// A plain item's kind, if the definition is one's.
     fn plainKind(self: *const Inventories, definition: []const u8) ?u32 {
@@ -342,8 +649,7 @@ pub const Inventories = struct {
     }
 
     /// Definitions are immutable canonical bytes. A plain one is its kind; a custom one is the same
-    /// id as often as it is defined while anything holds it. Moving a stack changes ownership
-    /// records, never copies its item payload.
+    /// id as often as it is defined while anything holds it, and until the tick ends.
     pub fn defineItem(self: *Inventories, parts: []const []const u8) !ItemId {
         var length: usize = 0;
         var hash = std.crypto.hash.Blake3.init(.{});
@@ -356,462 +662,238 @@ pub const Inventories = struct {
         }
         if (length == 0) return error.ItemTooLarge;
         if (length <= plain_bytes) if (self.plainKind(short[0..length])) |kind| return kind;
-        var hashed: [32]u8 = undefined;
+        var hashed: [16]u8 = undefined;
         hash.final(&hashed);
-        const known = try self.hashes.acquire(&hashed);
-        defer known.release();
-        if (known.read()) |value| {
-            if (value.len != 4) return error.Corrupt;
-            return std.mem.readInt(u32, value[0..4], .little);
-        }
+        const key = std.mem.readInt(u128, &hashed, .little);
+        const known = try self.hashes.getOrAdd(key);
+        if (known.existing) return known.value.*;
+        errdefer _ = self.hashes.remove(key);
         if (self.next_custom == std.math.maxInt(ItemId)) return error.ItemIdsExhausted;
         const item = self.next_custom;
-        self.next_custom += 1;
-        {
-            const next = try self.hashes.acquire(next_key);
-            defer next.release();
-            std.mem.writeInt(u32, next.edit()[0..4], self.next_custom, .little);
-            next.commit(4);
-        }
-        const key = idKey(item);
-        const lease = try self.items.acquire(&key);
-        defer lease.release();
-        assert(lease.read() == null);
-        const destination = lease.edit();
-        var offset: usize = 0;
+        const bytes = try self.texts.take(length);
+        errdefer self.texts.give(bytes);
+        var rest = self.texts.read(bytes);
         for (parts) |part| {
-            @memcpy(destination[offset..][0..part.len], part);
-            offset += part.len;
+            @memcpy(rest[0..part.len], part);
+            rest = rest[part.len..];
         }
-        lease.commit(length);
-        // Held by nothing yet: it goes at the next commit unless something takes it.
-        const reference = try self.references.acquire(&key);
-        defer reference.release();
-        @memset(reference.edit()[0..8], 0);
-        reference.commit(8);
-        std.mem.writeInt(u32, known.edit()[0..4], item, .little);
-        known.commit(4);
+        // Held by nothing yet: it goes as the tick ends unless something takes it.
+        _ = try self.loose.append(item);
+        errdefer self.loose.pop();
+        (try self.definitions.getOrAdd(item)).value.* = .{ .hash = key, .loose = true, .bytes = bytes };
+        known.value.* = item;
+        self.next_custom += 1;
         return item;
     }
 
-    /// What acquireItems keys its custom items by, and the leases it takes on them.
-    const ItemScratch = struct {
-        keys: [128][4]u8,
-        slices: [128][]const u8,
-        leases: [128]records.Cache.Lease,
-    };
-
-    pub fn acquireItems(self: *Inventories, ids: []const ItemId, output: []ItemView) !void {
-        // Release builds keep safety, which fills undefined memory: its scratch is written before
-        // it is read. Safety stays on for the work.
-        @setRuntimeSafety(false);
-        var scratch: ItemScratch = undefined;
-        return self.acquireItemsWith(&scratch, ids, output);
+    pub fn itemView(self: *Inventories, item: ItemId) !ItemView {
+        if (isCustom(item)) return .{ .custom = self.texts.read((self.definitions.get(item) orelse return error.UnknownItem).bytes) };
+        const format = self.config.format orelse return error.UnknownItem;
+        var view: ItemView = .{};
+        view.plain_len = @intCast(format.definition(item, &view.plain).len);
+        return view;
     }
 
-    fn acquireItemsWith(self: *Inventories, scratch: *ItemScratch, ids: []const ItemId, output: []ItemView) !void {
-        if (ids.len != output.len or ids.len > 128) return error.WorkingSetTooLarge;
-        const keys = &scratch.keys;
-        const slices = &scratch.slices;
-        const leases = &scratch.leases;
-        var count: usize = 0;
-        for (ids, output) |item, *view| {
-            view.* = .{};
-            if (isCustom(item)) {
-                keys[count] = idKey(item);
-                slices[count] = &keys[count];
-                count += 1;
-                continue;
-            }
-            const format = self.config.format orelse return error.UnknownItem;
-            view.plain_len = @intCast(format.definition(item, &view.plain).len);
+    /// Slots began or stopped to hold an item.
+    fn use(self: *Inventories, item: ItemId, change: i32) void {
+        if (!isCustom(item)) return;
+        const definition = self.definitions.get(item).?;
+        definition.uses = @intCast(@as(i64, definition.uses) + change);
+    }
+
+    // Slots.
+
+    fn blockOf(self: *Inventories, slot: Slot) !?*Block {
+        const number = slot.index / block_slots;
+        if (self.last != none) {
+            const block = self.blocks.at(self.last);
+            if (block.owner == slot.owner and block.number == number) return block;
         }
-        try self.items.acquireMany(slices[0..count], leases[0..count]);
-        var taken: usize = 0;
-        for (ids, output) |item, *view| {
-            if (!isCustom(item)) continue;
-            view.lease = leases[taken];
-            taken += 1;
-        }
-        for (output) |view| if (view.lease) |lease| {
-            const bytes = lease.read() orelse {
-                for (output) |made| made.release();
-                return error.UnknownItem;
-            };
-            if (bytes.len == 0 or bytes.len > self.config.max_item_bytes) {
-                for (output) |made| made.release();
-                return error.Corrupt;
-            }
+        const owner = self.owners.get(slot.owner) orelse {
+            if (blockColumn(slot.owner)) |column| if (self.deps.columns) |columns| if (!columns.loaded(column)) return error.InventoryAway;
+            return null;
         };
+        var at = owner.first;
+        while (at != none) {
+            const block = self.blocks.at(at);
+            if (block.number == number) {
+                self.last = at;
+                return block;
+            }
+            at = block.next;
+        }
+        return null;
     }
 
-    pub fn acquireItem(self: *Inventories, item: ItemId) !ItemView {
-        var views: [1]ItemView = undefined;
-        try self.acquireItems(&.{item}, &views);
-        return views[0];
+    /// As `blockOf`, for one about to be written. Whoever holds an item is here: a block's column is
+    /// loaded, a player joined, and an entity was placed.
+    fn blockFor(self: *Inventories, slot: Slot) !u32 {
+        if (try self.blockOf(slot)) |_| return self.last;
+        const owner = self.owners.get(slot.owner) orelse owner: {
+            const home = if (blockColumn(slot.owner)) |column| subject(column) else if (self.deps.players == null) own else return error.InventoryAway;
+            break :owner try self.settle(slot.owner, home);
+        };
+        return self.addBlock(owner, slot.owner, slot.index / block_slots);
+    }
+
+    fn addBlock(self: *Inventories, owner: *Owner, of: u128, number: u16) !u32 {
+        const at = try self.blocks.add(.{ .owner = of, .number = number, .next = owner.first });
+        owner.first = at;
+        self.last = at;
+        return at;
     }
 
     pub fn get(self: *Inventories, slot: Slot) !Contents {
-        const key = encodeKey(slot);
-        const lease = try self.cache.acquire(&key);
-        defer lease.release();
-        return decode(lease.read());
-    }
-
-    /// The owner has been retired and must never reuse this slot identity.
-    pub fn retire(self: *Inventories, slot: Slot) !void {
-        const key = encodeKey(slot);
-        const lease = try self.cache.acquire(&key);
-        defer lease.release();
-        const contents = try decode(lease.read());
-        assert(contents.stack == null);
-        lease.remove();
-        self.changed(slot, null);
+        const block = try self.blockOf(slot) orelse return .{};
+        const at: u4 = @intCast(slot.index % block_slots);
+        return .{ .stack = block.stack(at), .revision = block.revisions[at] };
     }
 
     pub fn getMany(self: *Inventories, slots: []const Slot, contents: []Contents) !void {
-        if (slots.len > 128 or slots.len != contents.len)
-            return error.WorkingSetTooLarge;
-
-        var keys: [128][18]u8 = undefined;
-        var slices: [128][]const u8 = undefined;
-        var leases: [128]SlotCache.Lease = undefined;
-
-        for (slots, 0..) |slot, index| {
-            keys[index] = encodeKey(slot);
-            slices[index] = &keys[index];
-        }
-
-        try self.cache.acquireMany(slices[0..slots.len], leases[0..slots.len]);
-        defer for (leases[0..slots.len]) |lease| lease.release();
-
-        for (contents, leases[0..slots.len]) |*value, lease|
-            value.* = try decode(lease.read());
+        for (slots, contents) |slot, *value| value.* = try self.get(slot);
     }
 
     /// Validates every revision before changing any slot. Slots must be distinct.
     pub fn editMany(self: *Inventories, edits: []const Edit) !bool {
-        if (edits.len > 128)
-            return error.WorkingSetTooLarge;
-
-        var keys: [128][18]u8 = undefined;
-        var slices: [128][]const u8 = undefined;
-        var leases: [128]SlotCache.Lease = undefined;
-
-        for (edits, 0..) |edit, index| {
-            for (edits[0..index]) |previous|
-                assert(!std.meta.eql(previous.slot, edit.slot));
-
-            if (edit.stack) |stack|
-                if (stack.count == 0)
-                    return error.InvalidArgument;
-
-            keys[index] = encodeKey(edit.slot);
-            slices[index] = &keys[index];
+        if (edits.len > self.edited.len) return error.WorkingSetTooLarge;
+        const blocks = self.edited[0..edits.len];
+        for (edits, blocks, 0..) |edit, *block, index| {
+            for (edits[0..index]) |previous| assert(!std.meta.eql(previous.slot, edit.slot));
+            if (edit.stack) |stack| {
+                if (stack.count == 0) return error.InvalidArgument;
+                if (isCustom(stack.item.definition) and self.definitions.get(stack.item.definition) == null) return error.UnknownItem;
+            }
+            if ((try self.get(edit.slot)).revision != edit.revision) return false;
+            if (edit.revision == std.math.maxInt(u32)) return error.RevisionExhausted;
+            block.* = try self.blockFor(edit.slot);
         }
-
-        try self.cache.acquireMany(slices[0..edits.len], leases[0..edits.len]);
-        defer for (leases[0..edits.len]) |lease| lease.release();
-
-        for (edits, leases[0..edits.len]) |edit, lease| {
-            if ((try decode(lease.read())).revision != edit.revision)
-                return false;
-
-            if (edit.revision == std.math.maxInt(u64))
-                return error.RevisionExhausted;
-        }
-
-        const references = self.freshChanges();
-        for (edits, leases[0..edits.len]) |edit, lease| {
-            references.change((try decode(lease.read())).stack, edit.stack);
-        }
-        try self.adjustReferences(references);
-        for (edits, leases[0..edits.len]) |edit, lease| {
-            const contents: Contents = .{ .stack = edit.stack, .revision = edit.revision + 1 };
-            encode(contents, lease.edit());
-            lease.commit(encoded_bytes);
-            self.changed(edit.slot, contents);
-        }
-
+        for (edits, blocks) |edit, index| try self.put(self.blocks.at(index), index, edit);
         return true;
+    }
+
+    fn put(self: *Inventories, block: *Block, index: u32, edit: Edit) !void {
+        const at: u4 = @intCast(edit.slot.index % block_slots);
+        const old = block.stack(at);
+        if (!block.dirty) {
+            _ = try self.dirty.append(index);
+            block.dirty = true;
+        }
+        const before = if (old) |stack| stack.item.definition else null;
+        const after = if (edit.stack) |stack| stack.item.definition else null;
+        if (before != after) {
+            if (after) |item| self.use(item, 1);
+            if (before) |item| try self.unuse(item);
+            block.defined |= bit(at);
+        }
+        if (edit.stack) |stack| {
+            block.items[at] = stack.item;
+            block.counts[at] = stack.count;
+            block.held |= bit(at);
+        } else block.held &= ~bit(at);
+        block.revisions[at] += 1;
+        self.changed(edit.slot, .{ .stack = edit.stack, .revision = block.revisions[at] });
+    }
+
+    /// A slot no longer holds an item: once none does it goes as the tick ends.
+    fn unuse(self: *Inventories, item: ItemId) !void {
+        self.use(item, -1);
+        if (!isCustom(item)) return;
+        const definition = self.definitions.get(item).?;
+        if (definition.uses != 0 or definition.loose) return;
+        _ = try self.loose.append(item);
+        definition.loose = true;
     }
 
     pub fn set(self: *Inventories, slot: Slot, expected_revision: u64, stack: ?Stack) !bool {
-        if (stack) |value|
-            if (value.count == 0)
-                return error.InvalidArgument;
-
-        const key = encodeKey(slot);
-        const lease = try self.cache.acquire(&key);
-        defer lease.release();
-
-        const old = try decode(lease.read());
-        if (old.revision != expected_revision)
-            return false;
-
-        if (old.revision == std.math.maxInt(u64))
-            return error.RevisionExhausted;
-
-        try self.changeReferences(old.stack, stack);
-        const contents: Contents = .{ .stack = stack, .revision = old.revision + 1 };
-        encode(contents, lease.edit());
-        lease.commit(encoded_bytes);
-        self.changed(slot, contents);
-        return true;
+        return self.editMany(&.{.{ .slot = slot, .revision = expected_revision, .stack = stack }});
     }
 
     pub fn move(self: *Inventories, request: Move) !MoveResult {
-        if (std.meta.eql(request.from, request.to) or request.count == 0 or request.maximum_stack == 0)
-            return error.InvalidArgument;
-
-        const source_key = encodeKey(request.from);
-        const destination_key = encodeKey(request.to);
-        var leases: [2]SlotCache.Lease = undefined;
-        try self.cache.acquireMany(&.{ &source_key, &destination_key }, &leases);
-        defer for (leases) |lease| lease.release();
-        var source = try decode(leases[0].read());
-        var destination = try decode(leases[1].read());
-        if (source.revision != request.from_revision or destination.revision != request.to_revision)
-            return .stale;
-
+        if (std.meta.eql(request.from, request.to) or request.count == 0 or request.maximum_stack == 0) return error.InvalidArgument;
+        const source = try self.get(request.from);
+        const destination = try self.get(request.to);
+        if (source.revision != request.from_revision or destination.revision != request.to_revision) return .stale;
         const existing = source.stack orelse return .empty;
-        if (existing.count < request.count)
-            return .empty;
-
-        if (destination.stack) |stack| {
-            if (!Stack.sameItem(existing, stack))
-                return .incompatible;
-
-            if (stack.count > request.maximum_stack or request.count > request.maximum_stack - stack.count)
-                return .full;
-        } else if (request.count > request.maximum_stack) return .full;
-        if (source.revision == std.math.maxInt(u64) or destination.revision == std.math.maxInt(u64))
-            return error.RevisionExhausted;
-
-        const old_source = source.stack;
-        const old_destination = destination.stack;
-        const destination_count = if (destination.stack) |stack| stack.count else @as(u16, 0);
-        destination.stack = .{ .item = existing.item, .count = destination_count + request.count };
-        source.stack = if (existing.count == request.count) null else .{ .item = existing.item, .count = existing.count - request.count };
-        source.revision += 1;
-        destination.revision += 1;
-        const references = self.freshChanges();
-        references.change(old_source, source.stack);
-        references.change(old_destination, destination.stack);
-        try self.adjustReferences(references);
-        encode(source, leases[0].edit());
-        encode(destination, leases[1].edit());
-        leases[0].commit(encoded_bytes);
-        leases[1].commit(encoded_bytes);
-        self.changed(request.from, source);
-        self.changed(request.to, destination);
-        assert((if (source.stack) |stack| stack.count else @as(u16, 0)) + @as(u32, request.count) == existing.count);
+        if (existing.count < request.count) return .empty;
+        const there = if (destination.stack) |stack| there: {
+            if (!Stack.sameItem(existing, stack)) return .incompatible;
+            break :there stack.count;
+        } else 0;
+        if (there > request.maximum_stack or request.count > request.maximum_stack - there) return .full;
+        const moved = try self.editMany(&.{
+            .{ .slot = request.from, .revision = source.revision, .stack = if (existing.count == request.count) null else .{ .item = existing.item, .count = existing.count - request.count } },
+            .{ .slot = request.to, .revision = destination.revision, .stack = .{ .item = existing.item, .count = there + request.count } },
+        });
+        assert(moved);
         return .moved;
     }
 
-    /// Only custom items are counted: plain ones are kept by nobody.
-    const ReferenceChanges = struct {
-        const Change = struct {
-            item: ItemId,
-            delta: i64,
-            fn lessThan(_: void, a: Change, b: Change) bool {
-                return a.item < b.item;
+    // The store.
+
+    fn write(self: *Inventories, home: u128, block: *Block) !void {
+        if (block.held != 0) {
+            const value = try self.writes.room();
+            std.mem.writeInt(u16, value[0..2], block.held, .little);
+            var length: usize = 2;
+            var left = block.held;
+            while (left != 0) : (left &= left - 1) {
+                const at: u4 = @intCast(@ctz(left));
+                std.mem.writeInt(u32, value[length..][0..4], @min(block.items[at].definition, custom_base), .little);
+                std.mem.writeInt(u32, value[length + 4 ..][0..4], @backingInt(block.items[at].damage), .little);
+                std.mem.writeInt(u16, value[length + 8 ..][0..2], block.counts[at], .little);
+                length += Writes.slot_bytes;
             }
-        };
-        entries: [256]Change = undefined,
-        count: usize = 0,
-
-        fn add(self: *ReferenceChanges, item: ItemId, delta: i64) void {
-            if (!isCustom(item)) return;
-            assert(self.count < self.entries.len);
-            self.entries[self.count] = .{ .item = item, .delta = delta };
-            self.count += 1;
-        }
-
-        fn coalesce(self: *ReferenceChanges) void {
-            std.sort.pdq(Change, self.entries[0..self.count], {}, Change.lessThan);
-            var count: usize = 0;
-            for (self.entries[0..self.count]) |entry| {
-                if (count != 0 and self.entries[count - 1].item == entry.item) {
-                    self.entries[count - 1].delta += entry.delta;
-                } else {
-                    self.entries[count] = entry;
-                    count += 1;
-                }
+            try self.writes.put(home, block.owner, .block, block.number, value[0..length]);
+        } else if (block.kept) try self.writes.put(home, block.owner, .block, block.number, null);
+        block.kept = block.held != 0;
+        while (block.defined != 0) : (block.defined &= block.defined - 1) {
+            const at: u4 = @intCast(@ctz(block.defined));
+            const number = block.number * block_slots + at;
+            if (block.held & bit(at) != 0 and isCustom(block.items[at].definition)) {
+                try self.writes.put(home, block.owner, .definition, number, self.texts.read(self.definitions.get(block.items[at].definition).?.bytes));
+                block.kept_definitions |= bit(at);
+            } else if (block.kept_definitions & bit(at) != 0) {
+                try self.writes.put(home, block.owner, .definition, number, null);
+                block.kept_definitions &= ~bit(at);
             }
-            self.count = count;
         }
-
-        fn change(self: *ReferenceChanges, previous: ?Stack, next: ?Stack) void {
-            if (previous) |stack| self.add(stack.item.definition, -1);
-            if (next) |stack| self.add(stack.item.definition, 1);
-        }
-    };
-
-    fn changeReferences(self: *Inventories, previous: ?Stack, next: ?Stack) !void {
-        const changes = self.freshChanges();
-        changes.change(previous, next);
-        try self.adjustReferences(changes);
+        block.dirty = false;
     }
 
-    /// The changes scratch emptied, for one adjustment at a time.
-    fn freshChanges(self: *Inventories) *ReferenceChanges {
-        self.reference_changes.count = 0;
-        return &self.reference_changes;
-    }
-
-    const ReferenceScratch = struct {
-        key_bytes: [128][4]u8,
-        keys: [128][]const u8,
-        deltas: [128]i64,
-        leases: [128]ReferenceCache.Lease,
-        updated: [128]u64,
-    };
-
-    fn adjustReferences(self: *Inventories, changes: *ReferenceChanges) !void {
+    /// What changed is written, owners that left go from memory, and with them the items nothing
+    /// holds: one defined again later is given a new number.
+    pub fn checkpoint(self: *Inventories) !void {
         errdefer self.deps.storage.fail();
-        changes.coalesce();
-        const keys = &self.reference_scratch.keys;
-        const key_bytes = &self.reference_scratch.key_bytes;
-        const deltas = &self.reference_scratch.deltas;
-        const leases = &self.reference_scratch.leases;
-        var cursor: usize = 0;
-        while (cursor < changes.count) {
-            var count: usize = 0;
-            while (cursor < changes.count and count < keys.len) : (cursor += 1) {
-                if (changes.entries[cursor].delta == 0) continue;
-                key_bytes[count] = idKey(changes.entries[cursor].item);
-                keys[count] = &key_bytes[count];
-                deltas[count] = changes.entries[cursor].delta;
-                count += 1;
-            }
-            if (count == 0) continue;
-            try self.references.acquireMany(keys[0..count], leases[0..count]);
-            defer for (leases[0..count]) |lease| lease.release();
-            const updated = &self.reference_scratch.updated;
-            for (leases[0..count], deltas[0..count], updated[0..count]) |lease, delta, *value| {
-                const bytes = lease.read() orelse return error.UnknownItem;
-                if (bytes.len != 8) return error.Corrupt;
-                const previous = std.mem.readInt(u64, bytes[0..8], .little);
-                const result = @as(i128, previous) + delta;
-                if (result < 0 or result > std.math.maxInt(u64)) return error.InvalidItemReference;
-                value.* = @intCast(result);
-            }
-            for (leases[0..count], updated[0..count]) |lease, value| {
-                std.mem.writeInt(u64, lease.edit()[0..8], value, .little);
-                lease.commit(8);
+        for (0..self.dirty.len) |at| {
+            const block = self.blocks.at(self.dirty.at(at).*);
+            try self.write(self.owners.get(block.owner).?.home, block);
+        }
+        try self.writes.flush();
+        self.dirty.reset();
+        for (0..self.leaving.len) |index| {
+            const owner = self.owners.remove(self.leaving.at(index).*) orelse continue;
+            if (blockColumn(self.leaving.at(index).*) != null) _ = self.placed.remove(self.leaving.at(index).*);
+            var at = owner.first;
+            while (at != none) {
+                const block = self.blocks.at(at);
+                const next = block.next;
+                var left = block.held;
+                while (left != 0) : (left &= left - 1) try self.unuse(block.items[@ctz(left)].definition);
+                self.blocks.remove(at);
+                at = next;
             }
         }
-    }
-
-    /// Retain when assigning persistent state outside slots. Checkpoint hooks only serialize that state.
-    pub fn retainItems(self: *Inventories, items: []const ItemId) !void {
-        try self.changeItems(items, 1);
-    }
-
-    pub fn releaseItems(self: *Inventories, items: []const ItemId) !void {
-        try self.changeItems(items, -1);
-    }
-
-    fn changeItems(self: *Inventories, items: []const ItemId, delta: i64) !void {
-        var cursor: usize = 0;
-        while (cursor < items.len) {
-            const count = @min(items.len - cursor, 128);
-            const changes = self.freshChanges();
-            for (items[cursor..][0..count]) |item| changes.add(item, delta);
-            try self.adjustReferences(changes);
-            cursor += count;
+        self.leaving.reset();
+        self.last = none;
+        for (0..self.loose.len) |at| {
+            const item = self.loose.at(at).*;
+            const definition = self.definitions.get(item).?;
+            definition.loose = false;
+            if (definition.uses != 0) continue;
+            _ = self.hashes.remove(definition.hash);
+            self.texts.give(definition.bytes);
+            _ = self.definitions.remove(item);
         }
-    }
-
-    /// Custom items nothing holds go, with their ids: one defined again later is given a new one.
-    pub fn checkpoint(self: *Inventories, _: storage.Space) !void {
-        errdefer self.deps.storage.fail();
-        try self.items.flush();
-        try self.hashes.flush();
-        try self.cache.flush();
-        try self.references.flush();
-        // The retired table is the keeper's, so scanning it waits a turn of the keeper: a
-        // checkpoint with nothing retired since the last skips it. What retires during the scan
-        // marks it again for the next.
-        if (!self.references.backend.retired_pending) return;
-        self.references.backend.retired_pending = false;
-        errdefer self.references.backend.retired_pending = true;
-        var after: [4]u8 = undefined;
-        var cursor: records.ScanCursor = .{ .after = &after };
-        var keys: [records.Table.write_batch_size][4]u8 = undefined;
-        var values: [records.Table.write_batch_size][1]u8 = undefined;
-        var entries: [records.Table.write_batch_size]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-        while (true) {
-            const batch = try self.references.backend.retired.scan(&cursor, &entries);
-            var cursor_in_batch: usize = 0;
-            while (cursor_in_batch < batch.count) {
-                const count = @min(batch.count - cursor_in_batch, self.items.entries.len);
-                var slices: [records.Table.write_batch_size][]const u8 = undefined;
-                var counts: [records.Table.write_batch_size]ReferenceCache.Lease = undefined;
-                var definitions: [records.Table.write_batch_size]records.Cache.Lease = undefined;
-                for (entries[cursor_in_batch..][0..count], slices[0..count]) |entry, *key| {
-                    if (entry.key_len != 4) return error.Corrupt;
-                    key.* = entry.key[0..entry.key_len];
-                }
-                try self.references.acquireMany(slices[0..count], counts[0..count]);
-                defer for (counts[0..count]) |lease| lease.release();
-                try self.items.acquireMany(slices[0..count], definitions[0..count]);
-                defer for (definitions[0..count]) |lease| lease.release();
-                var hashed: [records.Table.write_batch_size][32]u8 = undefined;
-                for (counts[0..count], definitions[0..count], hashed[0..count]) |reference, definition, *definition_hash| {
-                    const bytes = reference.read() orelse return error.Corrupt;
-                    if (bytes.len != 8 or std.mem.readInt(u64, bytes[0..8], .little) != 0) return error.Corrupt;
-                    std.crypto.hash.Blake3.hash(definition.read() orelse return error.Corrupt, definition_hash, .{});
-                }
-                for (counts[0..count], definitions[0..count], hashed[0..count]) |reference, definition, *definition_hash| {
-                    const known = try self.hashes.acquire(definition_hash);
-                    defer known.release();
-                    known.remove();
-                    definition.remove();
-                    reference.remove();
-                }
-                cursor_in_batch += count;
-            }
-            try self.items.flush();
-            try self.hashes.flush();
-            try self.references.flush();
-            if (!batch.more) break;
-        }
+        self.loose.reset();
     }
 };
-
-const encoded_bytes = slots_module.slot_bytes;
-
-comptime {
-    assert(encoded_bytes == 18);
-}
-
-fn encodeKey(slot: Slot) [18]u8 {
-    var bytes: [18]u8 = undefined;
-    std.mem.writeInt(u128, bytes[0..16], slot.owner, .big);
-    std.mem.writeInt(u16, bytes[16..18], slot.index, .big);
-    return bytes;
-}
-
-fn encode(contents: Contents, bytes: []u8) void {
-    assert(bytes.len == encoded_bytes);
-    const item: Item = if (contents.stack) |stack| stack.item else .{ .definition = 0 };
-    std.mem.writeInt(u32, bytes[0..4], item.definition, .little);
-    std.mem.writeInt(u32, bytes[4..8], @intFromEnum(item.damage), .little);
-    std.mem.writeInt(u16, bytes[8..10], if (contents.stack) |stack| stack.count else 0, .little);
-    std.mem.writeInt(u64, bytes[10..18], contents.revision, .little);
-}
-
-fn decode(value: ?[]const u8) !Contents {
-    const bytes = value orelse return .{};
-    if (bytes.len != encoded_bytes) return error.Corrupt;
-    const count = std.mem.readInt(u16, bytes[8..10], .little);
-    const damage: Damage = @enumFromInt(std.mem.readInt(u32, bytes[4..8], .little));
-    if (damage != .none and @intFromEnum(damage) > std.math.maxInt(i32)) return error.Corrupt;
-    return .{
-        .stack = if (count == 0) null else .{ .item = .{ .definition = std.mem.readInt(u32, bytes[0..4], .little), .damage = damage }, .count = count },
-        .revision = std.mem.readInt(u64, bytes[10..18], .little),
-    };
-}

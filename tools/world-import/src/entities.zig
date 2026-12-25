@@ -25,7 +25,7 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         }
         const kind = @as(u32, @intCast(game_data.registry.entityId(name) orelse return error.UnknownEntity));
         var body: entities.Body = .{
-            .uuid = try fields.uuid(try fields.field(doc, entity, "UUID")),
+            .uuid = world_import.Import.entityUuid(try fields.uuid(try fields.field(doc, entity, "UUID"))),
             .world = world,
             .position = try fields.vector(doc, try fields.field(doc, entity, "Pos")),
             .velocity = try fields.vector(doc, try fields.field(doc, entity, "Motion")),
@@ -59,7 +59,9 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
             if (delay < 0 or delay > 32767 or health <= 0 or health > std.math.maxInt(i16) or age > std.math.maxInt(i32) or age < std.math.minInt(i32)) return error.InvalidItemEntity;
             if (!entities.valid(body)) return error.InvalidItemEntity;
             const id = try owner.entities.reserveIds(1);
+            try owner.inventories.place(body.uuid, vanilla.ItemEntities.columnOf(body));
             if (!try owner.inventories.editMany(&.{.{ .slot = vanilla.ItemEntities.slot(body), .revision = 0, .stack = stack }})) return error.DuplicateEntity;
+            try owner.inventories.leave(body.uuid);
             var metadata: vanilla.ItemEntities.Metadata = .{ .age = @intCast(age), .health = @intCast(health), .pickup_delay = @intCast(delay), .on_ground = ground };
             if (entity.childNamed(doc.nodes, "Owner")) |uuid| metadata.owner = owner.mappedUuid(try fields.uuid(uuid));
             var writer: vanilla.ItemEntities.Kept.Writer = .init(owner.dropped);

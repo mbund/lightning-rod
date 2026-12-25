@@ -183,7 +183,6 @@ const Probe = struct {
         for (contents) |value| {
             const stack = value.stack orelse continue;
             const prepared = try self.deps.items.acquire(stack);
-            defer prepared.release();
             if (prepared.view.kind == kind("minecraft:diamond")) {
                 const data = try vanilla.custom_data.Compound.init(prepared.view.value(.custom_data) orelse return error.MissingCustomData);
                 if (try data.getInt("charge") != 12) return error.InvalidDerivedCharge;

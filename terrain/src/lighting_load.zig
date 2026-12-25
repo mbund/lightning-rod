@@ -813,7 +813,6 @@ fn Viewers(comptime count: usize) type {
         /// The columns each player was sent.
         columns: [count]usize,
         column_id: i32,
-        space: storage.Space,
         /// The blocks around players, and those who tell clients of what changes in them.
         memory: ?struct { domains: *Domains, blocks: *WorldBlocks, changes: *BlockChanges },
         digests: lightning_rod.Digests,
@@ -846,9 +845,8 @@ fn Viewers(comptime count: usize) type {
             self.players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = self.world, .records = &self.records, .dig_handlers = &.{} };
             try self.players.initIndexes(allocator);
             try self.players.rebuildIndexes();
-            self.space = try self.store.openSpace("chunks");
             const loads: usize = if (in_memory) @import("world_blocks").arrivals.sections_max else 0;
-            self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + loads, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = self.space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+            self.terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + loads, .cache_groups = 4 }, .{ .metrics = &self.registry, .storage = try self.store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
             self.source = .{};
             self.terrain.setSource(chunks.Source.init(&self.source, Scene.read));
             const encoding = try packets.Packets.init(allocator, .{ .sessions = self.service });
@@ -913,7 +911,7 @@ fn Viewers(comptime count: usize) type {
             try memory.changes.finish();
             try self.streaming.endTick();
             self.service.endTick(true);
-            try self.terrain.checkpoint(self.space);
+            try self.terrain.checkpoint();
         }
 
         /// Ticks, with a pass in each gap, until each player's stream sent its whole view.
@@ -1461,7 +1459,6 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
         client: *JoinClient,
         /// The client of the player who stood there first.
         first: *JoinClient,
-        space: storage.Space,
         world: u32,
         period: u32,
         editing: bool = false,
@@ -1495,7 +1492,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             try self.changes.finish();
             try self.streams.endTick();
             self.server.endTick(true);
-            try self.terrain.checkpoint(self.space);
+            try self.terrain.checkpoint();
             if (self.ticks % self.period != 0) return;
             try self.background.poll();
             while (try self.terrain.generation.processOne(io_)) {}
@@ -1512,7 +1509,7 @@ fn joinWhereEdited(options: JoinOptions) !Joined {
             return self.streams.choosing.delivered[index] == Streaming.Horizon.count(radius);
         }
     };
-    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .changes = changes, .terrain = terrain, .background = &background, .client = &client, .first = first, .space = chunk_space, .world = world, .period = 1, .x = switch (options.place) {
+    var run: Run = .{ .server = service, .domains = domains, .memory = loaded, .streams = streaming, .changes = changes, .terrain = terrain, .background = &background, .client = &client, .first = first, .world = world, .period = 1, .x = switch (options.place) {
         .under => 8,
         .beside, .cellar => 40,
         .border => 16,

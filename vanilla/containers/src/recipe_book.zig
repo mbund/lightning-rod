@@ -361,7 +361,7 @@ pub const RecipeBook = struct {
         state.dirty = false;
     }
 
-    pub fn checkpoint(self: *RecipeBook, _: storage.Space) !void {
+    pub fn checkpoint(self: *RecipeBook) !void {
         for (self.states, 0..) |state, index| if (state.loaded and state.dirty) try self.save(index);
     }
 
@@ -491,18 +491,10 @@ pub const RecipeBook = struct {
             count += 1;
         };
         var full: usize = 0;
-        var offset: usize = 0;
-        while (offset < count) {
-            const end = offset + @min(count - offset, @min(self.deps.items.views.len, self.deps.inventories.items.entries.len));
-            var prepared: [41]Items.Prepared = undefined;
-            const batch = prepared[0 .. end - offset];
-            try self.deps.items.acquireMany(stacks[offset..end], batch);
-            defer for (batch) |item| item.release();
-            for (batch, stacks[offset..end], kinds[offset..end]) |item, stack, *kind| {
-                kind.* = item.view.kind;
-                full += @intFromBool(stack.count >= try self.deps.items.maximum(item.view));
-            }
-            offset = end;
+        for (stacks[0..count], kinds[0..count]) |stack, *kind| {
+            const view = (try self.deps.items.acquire(stack)).view;
+            kind.* = view.kind;
+            full += @intFromBool(stack.count >= try self.deps.items.maximum(view));
         }
         @memset(self.candidate, false);
         for (rules.inventory) |criterion| self.candidate[criterion] = true;
@@ -521,7 +513,6 @@ pub const RecipeBook = struct {
                     if (predicate.kinds) |values| if (std.mem.indexOfScalar(u32, values, kind) == null) continue;
                     if (predicate.components.len != 0) {
                         const item = try self.deps.items.acquire(stack);
-                        defer item.release();
                         var valid = true;
                         for (predicate.components) |component| {
                             const value = item.view.get(component.key) orelse {

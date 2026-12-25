@@ -93,7 +93,6 @@ pub fn dropOnDeath(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, by_player: b
         }
         {
             const pinned = try mobs.deps.items.acquire(held);
-            defer pinned.release();
             if (try mobs.deps.enchantment_registry.effects.prevents(pinned.view, @backingInt(slot), .equipment_drop)) continue;
         }
         if (!(by_player or preserved)) continue;
@@ -108,7 +107,6 @@ pub fn dropOnDeath(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, by_player: b
 /// as ItemStack.setDamageValue is given it.
 fn wornDown(mobs: *Mobs, mob: Mob, held: inventories.Stack) !inventories.Stack {
     const pinned = try mobs.deps.items.acquire(held);
-    defer pinned.release();
     const maximum = try item_properties.maximumDamage(mobs.deps.items.deps.definitions, pinned.view);
     if (maximum == 0) return held;
     const spread = mob.idle.random.nextIntBounded(@max(maximum - 3, 1));

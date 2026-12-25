@@ -135,7 +135,7 @@ test "simulation reads and edits progress without the attached background thread
     const updated = try reader.acquire(section);
     try std.testing.expectEqual(@as(u16, 19), updated.get(0));
     updated.release();
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try store.waitDurable(try store.commit(42));
     try std.testing.expectEqual(@as(u64, 42), store.lastTick());
     try std.testing.expectEqual(@as(u64, 42), store.durableTick());
@@ -214,12 +214,12 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
         }
         if (fail) {
             terrain.cache.backend.store.fail();
-            try std.testing.expectError(error.FailedTransaction, terrain.checkpoint(space));
+            try std.testing.expectError(error.FailedTransaction, terrain.checkpoint());
         } else {
-            try terrain.checkpoint(space);
+            try terrain.checkpoint();
             try std.testing.expectEqual(@as(u64, sections.len), terrain.cache.metrics.writes.value());
             try terrain.setBlock(0, .{ .x = 0, .y = 0, .z = 0 }, 3);
-            try terrain.checkpoint(space);
+            try terrain.checkpoint();
             try std.testing.expectEqual(@as(u64, sections.len + 1), terrain.cache.metrics.writes.value());
             try std.testing.expectEqual(@as(u16, 3), try reader.getBlock(0, .{ .x = 0, .y = 0, .z = 0 }));
         }

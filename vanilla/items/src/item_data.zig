@@ -225,8 +225,7 @@ pub fn clearOverride(store: *inventories.Inventories, stack: inventories.Stack, 
 }
 
 fn update(store: *inventories.Inventories, stack: inventories.Stack, component_key: u64, replacement: ?Component) !inventories.Stack {
-    const lease = try store.acquireItem(stack.item.definition);
-    defer lease.release();
+    const lease = try store.itemView(stack.item.definition);
     const view = try View.parse(lease.read());
     var entries: [maximum_components]Component = undefined;
     var count: usize = 0;

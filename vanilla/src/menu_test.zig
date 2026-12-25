@@ -116,7 +116,7 @@ fn verifyAtomicExperience(mode: SimulatedDisk.Mode) !void {
         try std.testing.expectEqual(@as(i32, if (phase == 0) 5 else 12), state.experience.total);
         try fixture.players.checkpoint(fixture.players.deps.storage);
         try fixture.player_states.checkpoint(fixture.player_states.deps.storage);
-        try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
+        try fixture.ownership.checkpoint();
         // Orb bodies are entities, saved with every other body.
         try fixture.bodies.checkpoint(fixture.bodies.deps.storage, .tick);
         try experience.checkpoint(experience.deps.storage);
@@ -140,7 +140,7 @@ const BlockScene = struct {
 
     /// What the furnaces keep: those lit and what they cooked.
     fn checkpoint(self: *const BlockScene) !void {
-        try self.base.checkpoint(self.furnaces.deps.storage);
+        try self.base.checkpoint();
     }
 };
 
@@ -230,7 +230,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         domains.tick();
         try columns.tick();
         try entity_columns.tick();
-        try columns.checkpoint(try store.openSpace(Columns.id));
+        try columns.checkpoint();
         resources.release();
     }
     return scene;
@@ -245,15 +245,15 @@ fn mine(containers: *const BlockScene, player: *const @import("players").players
 
 fn checkpointMenus(fixture: InventoryFixture, containers: *const BlockScene, store: *storage.Store) ![5]u64 {
     var ends: [5]u64 = undefined;
-    try containers.chunks.checkpoint(try store.openSpace("chunks"));
+    try containers.chunks.checkpoint();
     ends[0] = store.end;
     try containers.checkpoint();
     ends[1] = store.end;
     try fixture.bodies.checkpoint(fixture.bodies.deps.storage, .tick);
     ends[2] = store.end;
-    try fixture.dropped.checkpoint(fixture.dropped.deps.storage);
+    try fixture.dropped.checkpoint();
     ends[3] = store.end;
-    try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
+    try fixture.ownership.checkpoint();
     ends[4] = store.end;
     return ends;
 }
@@ -443,15 +443,15 @@ test "furnaces go with their column and come back as they were, with what they c
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
     const base = containers.base;
     const Turn = struct {
-        fn take(scene: *BlockScene, x: f64, space: storage.Space) !void {
+        fn take(scene: *BlockScene, x: f64) !void {
             const player = &scene.base.deps.players.records[0];
             player.position.x = x;
             for (0..4) |_| {
                 scene.base.deps.domains.tick();
                 try scene.base.deps.columns.tick();
                 scene.base.compact();
-                try scene.base.checkpoint(space);
-                try scene.base.deps.columns.checkpoint(space);
+                try scene.base.checkpoint();
+                try scene.base.deps.columns.checkpoint();
                 scene.resources.release();
             }
         }
@@ -467,16 +467,15 @@ test "furnaces go with their column and come back as they were, with what they c
     }
     for (0..3) |_| try containers.furnaces.recordCooking(keys[0], 0, null);
     try containers.furnaces.recordCooking(keys[0], 1, 0.5);
-    const space = containers.furnaces.deps.storage;
-    try Turn.take(containers, 8, space);
+    try Turn.take(containers, 8);
     try std.testing.expectEqual(2, base.active_count);
 
-    try Turn.take(containers, 100_000, space);
+    try Turn.take(containers, 100_000);
     try std.testing.expectEqual(0, base.active_count);
     try std.testing.expectEqual(0, base.active.len);
     try std.testing.expectEqual(0, containers.furnaces.earned.len);
 
-    try Turn.take(containers, 8, space);
+    try Turn.take(containers, 8);
     try std.testing.expectEqual(2, base.active_count);
     for (keys, 1..) |key, burning| try std.testing.expectEqual(@as(u32, @intCast(burning * 10)), containers.furnaces.furnaceState(key.world, key.position).burn_left);
     try std.testing.expectEqual(2, containers.furnaces.earned.len);
@@ -488,8 +487,8 @@ test "furnaces go with their column and come back as they were, with what they c
 
     // One out is gone for good.
     try base.stop(keys[1]);
-    try Turn.take(containers, 100_000, space);
-    try Turn.take(containers, 8, space);
+    try Turn.take(containers, 100_000);
+    try Turn.take(containers, 8);
     try std.testing.expectEqual(1, base.active_count);
     try std.testing.expect(containers.furnaces.isLit(keys[0]) and !containers.furnaces.isLit(keys[1]));
 }

@@ -606,6 +606,7 @@ pub const Mobs = struct {
         errdefer self.active.remove(index);
         errdefer self.places.remove(created.entity.id);
         try self.locate(index);
+        try self.deps.inventories.place(created.entity.uuid, entities.space.columnOf(created.motion.world, created.motion.position));
         // A mob appearing touches the mobs around it.
         const placed = living.box(self, try self.inSlot(index));
         self.wake(created.motion.world, placed.min, placed.max);
@@ -644,6 +645,7 @@ pub const Mobs = struct {
         if (!mob.entity.unloaded) {
             try self.forgetRecord(index, entity);
             try self.forgetGear(mob);
+            try self.deps.inventories.leave(mob.entity.uuid);
         }
         if (mob.part(.effects)) |part| self.effect_store.clear(&part.head);
         self.active.remove(index);
@@ -1433,7 +1435,6 @@ pub const Mobs = struct {
         const contents = try self.deps.inventories.get(.{ .owner = player.uuid, .index = 5 });
         const stack = contents.stack orelse return false;
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         return pinned.view.kind == head;
     }
 
@@ -1441,7 +1442,6 @@ pub const Mobs = struct {
     pub fn isFood(self: *Mobs, stack: inventories.Stack, species: Species) !bool {
         const tag = self.food_tags[@backingInt(species)] orelse return false;
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         return self.deps.items.deps.definitions.tags.contains(tag, pinned.view.kind);
     }
 
@@ -1485,7 +1485,6 @@ pub const Mobs = struct {
     /// ItemStack.isDamageableItem, with its damage and maximum.
     pub fn damageable(self: *Mobs, stack: inventories.Stack) !?Worn {
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         const maximum = try item_properties.maximumDamage(self.deps.items.deps.definitions, pinned.view);
         if (maximum == 0) return null;
         return .{ .damage = item_properties.damageOf(stack.item), .maximum = maximum };
@@ -1494,7 +1493,6 @@ pub const Mobs = struct {
     /// ItemStack.setDamageValue.
     pub fn withDamage(self: *Mobs, stack: inventories.Stack, worn: i32) !inventories.Stack {
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         return item_properties.withDamage(self.deps.inventories, self.deps.items.deps.definitions, stack, pinned.view, worn);
     }
 
@@ -1508,7 +1506,6 @@ pub const Mobs = struct {
             if (kind == 0) continue;
             const stack = (try self.deps.inventories.get(.{ .owner = mob.entity.uuid, .index = @intCast(at) })).stack orelse continue;
             const pinned = try self.deps.items.acquire(stack);
-            defer pinned.release();
             protection = try self.deps.enchantment_registry.effects.modifyFloat(.{
                 .item = pinned.view,
                 .slot = @intCast(at),
@@ -1779,7 +1776,6 @@ pub const Mobs = struct {
     pub fn weaponLevel(self: *Mobs, slot: u32, enchantment: []const u8) !u32 {
         const held = (try self.deps.inventories.get(self.weaponSlot(slot))).stack orelse return 0;
         const pinned = try self.deps.items.acquire(held);
-        defer pinned.release();
         return Enchantments.level(pinned.view, enchantment);
     }
 
@@ -1808,7 +1804,6 @@ pub const Mobs = struct {
         const table = self.deps.loot.tables.get(self.traits(mob.entity.species).definition.loot_table) orelse return;
         self.loot_scratch.reset();
         var weapon: ?Items.Prepared = null;
-        defer if (weapon) |pinned| pinned.release();
         if (dealt.attacker) |slot| {
             if ((try self.deps.inventories.get(self.weaponSlot(slot))).stack) |stack| weapon = try self.deps.items.acquire(stack);
         }
@@ -2279,6 +2274,7 @@ pub const Mobs = struct {
             if (!mob.entity.unloaded) return;
             mob.entity.unloaded = false;
             mob.entity.removed = false;
+            try self.deps.inventories.place(mob.entity.uuid, column);
             // Edits while it was out of memory never reached it: it looks again before it rests.
             self.rouseHeld(index, mob);
             try self.locate(index);
@@ -2313,6 +2309,7 @@ pub const Mobs = struct {
                 self.trackingOf(index).idling = false;
                 var state = mob.state();
                 try self.save(&writer, index, &state);
+                try self.deps.inventories.leave(mob.entity.uuid);
                 mob.entity.unloaded = true;
                 mob.entity.removed = true;
                 self.sync.mark(index);
@@ -2326,7 +2323,9 @@ pub const Mobs = struct {
     fn save(self: *Mobs, writer: *Kept.Writer, index: u32, state: *const MobState) !void {
         const here = entities.space.columnOf(state.motion.world, state.motion.position);
         try self.saveEffects(index, state, here);
-        try writer.save(state.entity.id, self.deps.entities.stored(index), here, &encode(state, self.traits(state.entity.species).entity_type));
+        const stored = self.deps.entities.stored(index);
+        if (stored.movedTo(here)) try self.deps.inventories.place(state.entity.uuid, here);
+        try writer.save(state.entity.id, stored, here, &encode(state, self.traits(state.entity.species).entity_type));
     }
 
     /// A mob's effects are kept apart from its record, under its column as it is, as long as it has

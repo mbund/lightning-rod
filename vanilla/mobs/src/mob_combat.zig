@@ -69,7 +69,6 @@ pub fn attack(mobs: *Mobs, mob: Mob, target: Target) !void {
     var damage: f32 = @floatCast(attribute(mobs, mob, .attack_damage, "minecraft:attack_damage", 2048));
     const weapon = try mob_equipment.stack(mobs, mob, .mainhand);
     const pinned = if (weapon) |held| try mobs.deps.items.acquire(held) else null;
-    defer if (pinned) |value| value.release();
     const target_type = targetType(mobs, target);
     const effects = try attack_effects.Attack.start(.{
         .effects = &mobs.deps.enchantment_registry.effects,

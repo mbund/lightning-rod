@@ -119,7 +119,6 @@ pub const CreativeInventory = struct {
                 accepted |= @as(u64, 1) << @intCast(target);
                 if (stack) |value| {
                     const prepared = try self.deps.items.acquire(value);
-                    defer prepared.release();
                     if (try self.deps.items.components.requiresCorrection(prepared.view, player.uuid)) accepted &= ~(@as(u64, 1) << @intCast(target));
                 }
             },

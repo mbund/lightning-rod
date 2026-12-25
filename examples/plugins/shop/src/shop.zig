@@ -46,10 +46,9 @@ pub const Shop = struct {
 
         const offer = self.config.offers[offer_index];
         const price = std.math.mul(u128, if (buying) offer.buy else offer.sell, count) catch return error.TradeBalance;
-        var account = try self.deps.economy.acquire(player.uuid, player.name[0..player.name_len]);
-        defer account.release();
-        const balance = (if (buying) std.math.sub(u128, account.balance, price) else std.math.add(u128, account.balance, price)) catch return error.TradeBalance;
+        const before = self.deps.economy.balances[index];
+        const balance = (if (buying) std.math.sub(u128, before, price) else std.math.add(u128, before, price)) catch return error.TradeBalance;
         if (!try self.deps.menus.trade(index, offer.item, count, buying)) return if (buying) error.TradeCapacity else error.TradeItems;
-        account.set(balance);
+        try self.deps.economy.set(index, balance);
     }
 };

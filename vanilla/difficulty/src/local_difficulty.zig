@@ -18,7 +18,7 @@ const Domains = @import("domains").domains.Domains;
 const Column = @import("domains").domains.Column;
 const Columns = @import("domains").columns.Columns;
 const Reserved = storage.system.Reserved;
-const Runs = @import("entities").durable.Runs;
+const Runs = records.Runs;
 const lightning_rod = @import("lightning_rod");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
@@ -698,6 +698,10 @@ test "inhabited time is what columns gained, as they come and go and the server 
         }
         if (random.uintLessThan(u8, 10) == 0) place = @floatFromInt(random.uintLessThan(u16, count * 32));
         world.records[0].position.x = place;
+        // No tick reads a table, the first of a run neither: a read would wait for a reader for ever.
+        const readers = &world.workspaces.resources.readers;
+        const lent = readers.available;
+        readers.available = 0;
         world.domains.tick();
         try world.columns.tick();
         const now: i64 = @intCast(tick);
@@ -731,7 +735,8 @@ test "inhabited time is what columns gained, as they come and go and the server 
             const expected = if (!model.loaded) 0 else model.total + if (model.since) |since| now - since else 0;
             try std.testing.expectEqual(expected, world.counted.inhabited(.{ .world = 115, .x = @intCast(index * 2), .z = 0 }));
         }
-        try world.columns.checkpoint(world.counted.deps.storage);
+        readers.available = lent;
+        try world.columns.checkpoint();
         world.workspaces.release();
     }
     try std.testing.expect(restarts > 20 and stops > 200 and gone > 20);

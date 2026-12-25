@@ -358,7 +358,7 @@ pub const Server = struct {
                 lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
                 lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
                 lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
-                lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10, .format = vanilla.item_data.format }),
+                lightning_rod.plugin.configured(Inventories, .{ .format = vanilla.item_data.format }),
                 lightning_rod.plugin.configured(sessions.World, .{ .endpoint = self.service }),
                 lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = self.service.config.page_bytes }),
             }),

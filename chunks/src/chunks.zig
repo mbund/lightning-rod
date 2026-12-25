@@ -1769,7 +1769,7 @@ pub const Chunks = struct {
         }
     }
 
-    pub fn checkpoint(self: *Chunks, _: storage.Space) !void {
+    pub fn checkpoint(self: *Chunks) !void {
         try self.settle();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

@@ -97,7 +97,7 @@ pub const Players = struct {
         context: *anyopaque,
         call: *const fn (*anyopaque, []const sessions.Event) anyerror!void,
     };
-    const presence_observers_max = 4;
+    const presence_observers_max = 8;
 
     pub const Player = player_state.Player;
 

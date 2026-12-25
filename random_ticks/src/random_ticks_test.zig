@@ -115,7 +115,7 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
         const lease = try reader.acquire(.{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .y = @intCast(y) });
         lease.release();
     };
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     // Every column's blocks come into memory, and its counts with them.
     for (0..2000) |_| {
         domains.tick();
@@ -233,7 +233,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
         const lease = try reader.acquire(.{ .world = world, .x = @as(i32, @intCast(x)) - 4, .z = @as(i32, @intCast(z)) - 4, .y = @intCast(y) });
         lease.release();
     };
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     // Every column's blocks come into memory, and its counts with them.
     for (0..2000) |_| {
         domains.tick();
@@ -343,7 +343,7 @@ test "every column the store holds is counted once in the background, its record
             lease.release();
         }
     };
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
 
     // However often the terrain thread passes, a tick lets it look at no more columns than may
     // be asked for at once.

@@ -79,8 +79,7 @@ pub const ItemReplication = struct {
             .order = 80,
             .tracking = .{ .kinds = ItemEntities.kinds },
             .visit = visit,
-            // As many as the inventories hold at once, taken as the sends before them leave room.
-            .batch = @min(entity_sync.max_batch, deps.inventories.cache.entries.len, deps.inventories.items.entries.len),
+            .batch = entity_sync.max_batch,
             .prepare = prepare,
             .gone = gone,
             .finish = finish,
@@ -177,22 +176,10 @@ pub const ItemReplication = struct {
             count += 1;
         }
         try self.deps.inventories.getMany(stack_slots[0..count], contents[0..count]);
-        var definition_stacks: [batch_max]inventories.Stack = undefined;
-        var definition_of: [batch_max]?usize = @splat(null);
-        var definitions: [batch_max]Items.Prepared = undefined;
-        var definition_count: usize = 0;
-        for (contents[0..count], 0..) |held, index| {
-            const stack = held.stack orelse continue;
-            definition_stacks[definition_count] = stack;
-            definition_of[index] = definition_count;
-            definition_count += 1;
-        }
-        try self.deps.items.acquireMany(definition_stacks[0..definition_count], definitions[0..definition_count]);
-        defer for (definitions[0..definition_count]) |definition| definition.release();
         defer self.read_count = 0;
-        for (reading[0..count], contents[0..count], definition_of[0..count]) |slot, held, maybe| {
-            const definition = if (maybe) |index| definitions[index] else null;
-            self.reads[self.read_count] = .{ .slot = slot, .stack = held.stack, .revision = held.revision, .view = if (definition) |prepared| prepared.view else null, .length = if (definition) |prepared| prepared.view.bytes.len else 0 };
+        for (reading[0..count], contents[0..count]) |slot, held| {
+            const definition: ?Items.View = if (held.stack) |stack| (try self.deps.items.acquire(stack)).view else null;
+            self.reads[self.read_count] = .{ .slot = slot, .stack = held.stack, .revision = held.revision, .view = definition, .length = if (definition) |view| view.bytes.len else 0 };
             self.read_count += 1;
         }
         for (slots, views[0..slots.len]) |slot, maybe_view| {
@@ -252,7 +239,6 @@ pub const ItemReplication = struct {
         if (self.readOf(self.writing)) |read| return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = read.stack, .recipient = recipient orelse 0, .view = read.view });
         const stack = try self.unreadStack(self.writing);
         const prepared = if (stack) |held| try self.deps.items.acquire(held) else null;
-        defer if (prepared) |held| held.release();
         return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = stack, .recipient = recipient orelse 0, .view = if (prepared) |held| held.view else null });
     }
 
@@ -268,7 +254,6 @@ pub const ItemReplication = struct {
             // Read now, as `writeStack` will: a failed read fails the write itself.
             const stack = (self.unreadStack(slot) catch break :unread 0) orelse break :unread 0;
             const prepared = self.deps.items.acquire(stack) catch break :unread 0;
-            defer prepared.release();
             break :unread prepared.view.bytes.len;
         };
         return @max(128, length + 16 + self.deps.items.components.extra_bytes);

@@ -63,7 +63,7 @@ pub const Columns = struct {
     /// Whose rows came this tick, and how many asks were looked at.
     arrived: []Column,
     arrived_count: usize = 0,
-    looked: u64 = 0,
+    looked: u64,
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Columns {
         const self = try allocator.create(Columns);
@@ -73,6 +73,7 @@ pub const Columns = struct {
             .allocator = allocator,
             .deps = deps,
             .arrivals = arrivals,
+            .looked = arrivals.nextNumber(),
             .here = try .initEmpty(allocator, rows),
             // A column in it twice went between, and one ask follows another within a tick unless as
             // many are on their way as there may be: then what went is passed over as room comes.
@@ -146,7 +147,7 @@ pub const Columns = struct {
 
     /// Asks for the columns wanted, as the tick ends. What the rest of the checkpoint writes for them
     /// is laid over what comes.
-    pub fn checkpoint(self: *Columns, _: lightning_rod.storage.Space) !void {
+    pub fn checkpoint(self: *Columns) !void {
         const domains = self.deps.domains;
         while (self.wanted_count > 0) {
             const column = self.wanted[self.wanted_first];
@@ -242,7 +243,7 @@ const Walked = struct {
             while (rows.next()) |row| hash.update(row.value);
         }
         try self.write(written[1], number + 1000);
-        try self.columns.checkpoint(self.space);
+        try self.columns.checkpoint();
         try self.inputs.finish();
         self.workspaces.release();
         return hash.final();

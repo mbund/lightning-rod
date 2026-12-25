@@ -103,7 +103,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         // The default budgets of edits, the simulation, streaming and the lighting solver, and a few
         // columns nothing holds, so the cache evicts all the time.
         lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + 48, .cache_groups = 6 }),
-        lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = vanilla.crafting.maximum_inputs + 1, .format = vanilla.item_data.format }),
+        lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .format = vanilla.item_data.format }),
         lightning_rod.plugin.configured(Chat, Chat.Configuration{ .pending_messages = 8 }),
     };
     const selected = lightning_rod.plugin.replace(lightning_rod.plugin.insertAfter(plugins[0], Reload, lightning_rod.plugin.configured(control.Control, .{})), limits);

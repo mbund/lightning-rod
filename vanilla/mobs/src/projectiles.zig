@@ -544,7 +544,10 @@ pub const Projectiles = struct {
                 defer self.held_settled += 1;
                 const entity = held.projectile.id;
                 // Out of memory from now: nothing ticks it until it comes back.
-                try writer.save(entity, self.deps.entities.stored(self.records.slotOf(entity).?), column, &rowsOf(held.projectile, self.now, false));
+                const stored = self.deps.entities.stored(self.records.slotOf(entity).?);
+                if (stored.movedTo(column)) try self.deps.inventories.place(held.projectile.uuid, column);
+                try writer.save(entity, stored, column, &rowsOf(held.projectile, self.now, false));
+                try self.deps.inventories.leave(held.projectile.uuid);
                 try self.forgetEntries(held, .keep);
                 self.removeRecord(entity);
             }
@@ -702,7 +705,10 @@ pub const Projectiles = struct {
             const bytes: []align(16) u8 = &self.records.group(slot, "record").bytes;
             const projectile: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
             const running = saving == .turns and self.ticksAt(projectile.world, projectile.position);
-            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(projectile.world, projectile.position), &rowsOf(projectile, self.now, running));
+            const stored = self.deps.entities.stored(slot);
+            const here = entities.space.columnOf(projectile.world, projectile.position);
+            if (stored.movedTo(here)) try self.deps.inventories.place(projectile.uuid, here);
+            try writer.save(entity, stored, here, &rowsOf(projectile, self.now, running));
             self.storedOf(bytes).dirty = false;
         }
         self.dirty_count = 0;
@@ -726,7 +732,8 @@ pub const Projectiles = struct {
         const entity = try self.deps.entities.reserveIds(1);
         var projectile: Projectile = .{
             .id = entity,
-            .uuid = self.random.random().int(u128) & ~@as(u128, 0xf000 << 64) | (@as(u128, 0x4000) << 64),
+            // Version 4, variant 2, as UUID.randomUUID marks one.
+            .uuid = self.random.random().int(u128) & ~@as(u128, 0xf000 << 64 | 0xc000 << 48) | (@as(u128, 0x4000) << 64 | 0x8000 << 48),
             .kind = request.kind,
             .world = request.world,
             .position = request.position,
@@ -746,6 +753,7 @@ pub const Projectiles = struct {
             .hit_sound = request.hit_sound,
         };
         face(&projectile);
+        try self.deps.inventories.place(projectile.uuid, entities.space.columnOf(projectile.world, projectile.position));
         try self.hand(projectile.uuid, 0, request.stack);
         if (request.weapon) |weapon| try self.hand(projectile.uuid, 1, weapon);
         // A new id: its record starts empty.
@@ -1055,6 +1063,7 @@ pub const Projectiles = struct {
         if (stacks == .forget) {
             try self.hand(projectile.uuid, 0, null);
             if (projectile.has_weapon) try self.hand(projectile.uuid, 1, null);
+            try self.deps.inventories.leave(projectile.uuid);
         }
         self.count -= 1;
     }
@@ -1478,7 +1487,6 @@ pub const Projectiles = struct {
         if (!projectile.has_weapon) return amount;
         const weapon = (try self.deps.inventories.get(.{ .owner = projectile.uuid, .index = 1 })).stack orelse return error.Corrupt;
         const pinned = try self.deps.items.acquire(weapon);
-        defer pinned.release();
         const attack = try attack_effects.Attack.start(.{
             .effects = &self.deps.enchantments.effects,
             .item_tags = &self.deps.items.deps.definitions.tags,
@@ -1849,7 +1857,6 @@ pub const Projectiles = struct {
     /// as Flame sets it alight, drawing from the random given.
     pub fn spawnedFire(self: *Projectiles, weapon: inventories.Stack, random: std.Random) !i32 {
         const pinned = try self.deps.items.acquire(weapon);
-        defer pinned.release();
         var consequences: [8]enchantment_effects.Consequence = undefined;
         const count = try self.deps.enchantments.effects.projectileSpawned(pinned.view, random, &consequences);
         var ticks: i32 = 0;

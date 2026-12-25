@@ -247,7 +247,7 @@ pub const Entities = struct {
     next_id: Id,
     checkpointed_id: Id,
     /// Where the store's runs ended, for still rows an earlier run wrote.
-    store_runs: durable.Runs,
+    store_runs: records.Runs,
     /// The memory every component's records live in, and where each entity's lie.
     pool: Pool,
     directory: Directory,

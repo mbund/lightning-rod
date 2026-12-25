@@ -18,17 +18,23 @@ const Plugins = struct {
         const digests = try allocator.create(lightning_rod.Digests);
         digests.* = .{};
         const world = try chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 3, .cache_groups = 1 }, .{ .metrics = registry, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = workspaces });
+        const inventory = try inventories.Inventories.init(allocator, store.io, .{}, .{ .storage = try store.openSpace(inventories.Inventories.id), .record_workspaces = workspaces, .digests = digests });
+        for ([_]usize{ 0, 31 }) |id| {
+            try workspaces.players.now(slot(id).owner);
+            try inventory.arrived(slot(id).owner);
+            workspaces.release();
+        }
         return .{
             .world = world,
             .reader = try world.client(.{ .name = "test", .sections = 2 }),
-            .inventory = try inventories.Inventories.init(allocator, store.io, .{ .cache_slots = 2, .cache_items = 2 }, .{ .metrics = registry, .storage = try store.openSpace(inventories.Inventories.id), .record_workspaces = workspaces, .digests = digests }),
+            .inventory = inventory,
             .workspaces = workspaces,
         };
     }
 
-    fn checkpoint(self: Plugins, store: *storage.Store) !void {
-        try self.world.checkpoint(try store.openSpace(chunks.Chunks.id));
-        try self.inventory.checkpoint(try store.openSpace(inventories.Inventories.id));
+    fn checkpoint(self: Plugins) !void {
+        try self.world.checkpoint();
+        try self.inventory.checkpoint();
     }
 };
 
@@ -64,7 +70,7 @@ fn change(store: *storage.Store, tick: u64) !void {
         const previous = try plugins.inventory.get(slot(id));
         try std.testing.expect(try plugins.inventory.set(slot(id), previous.revision, .{ .item = .{ .definition = item }, .count = @intCast(tick) }));
     }
-    try plugins.checkpoint(store);
+    try plugins.checkpoint();
     var value: [8]u8 = undefined;
     std.mem.writeInt(u64, &value, tick, .little);
     try records.Value.init(try store.openSpace("metadata"), plugins.workspaces.resources).write(&value);
@@ -95,8 +101,7 @@ fn recovered(store: *storage.Store) !void {
     for ([_]usize{ 0, 31 }) |id| {
         const value = try plugins.inventory.get(slot(id));
         try std.testing.expectEqual(@as(u16, @intCast(tick)), value.stack.?.count);
-        const item = try plugins.inventory.acquireItem(value.stack.?.item.definition);
-        defer item.release();
+        const item = try plugins.inventory.itemView(value.stack.?.item.definition);
         try std.testing.expectEqualSlices(u8, bytes, item.read());
     }
     var value: [8]u8 = undefined;

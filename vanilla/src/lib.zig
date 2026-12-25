@@ -101,7 +101,6 @@ pub const RecipeCommands = @import("vanilla_containers").recipe_commands.RecipeC
 pub const RecipeBook = @import("vanilla_containers").recipe_book.RecipeBook;
 pub const InventoryMenus = @import("vanilla_containers").inventory_menus.InventoryMenus;
 pub const CreativeInventory = @import("vanilla_inventory").creative_inventory.CreativeInventory;
-pub const InventoryCapacity = @import("vanilla_inventory").inventory_capacity.InventoryCapacity;
 pub const Items = @import("vanilla_items").items.Items;
 pub const ItemProperties = @import("vanilla_items").item_properties.ItemProperties;
 pub const Durability = @import("vanilla_items").item_properties.Durability;
@@ -263,8 +262,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ReloadCommands, ReloadCommands.Configuration{}),
     lightning_rod.plugin.configured(CommandDispatch, CommandDispatch.Configuration{}),
     lightning_rod.plugin.configured(ChatCommands, ChatCommands.Configuration{}),
-    lightning_rod.plugin.configured(InventoryCapacity, .{}),
-    lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = crafting.maximum_inputs + 1, .format = @import("vanilla_items").item_data.format }),
+    // What every slot holds, here before whoever reads it as a player joins or a column comes.
+    lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .format = @import("vanilla_items").item_data.format }),
     lightning_rod.plugin.configured(Items, Items.Configuration{}),
     lightning_rod.plugin.configured(ItemProperties, ItemProperties.Configuration{}),
     lightning_rod.plugin.configured(Durability, Durability.Configuration{}),

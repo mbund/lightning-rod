@@ -127,7 +127,6 @@ pub const Hazards = struct {
     fn resists(self: *Hazards, subject: *Subject, damage: DamageType) !bool {
         if (subject.stack == null) subject.stack = (try self.deps.inventories.get(subject.slot)).stack orelse return error.Corrupt;
         const prepared = try self.deps.items.acquire(subject.stack.?);
-        defer prepared.release();
         const view = prepared.view;
         const tag = if (view.get(Items.key(.damage_resistant))) |component| tag: {
             const bytes = component.value orelse break :tag null;

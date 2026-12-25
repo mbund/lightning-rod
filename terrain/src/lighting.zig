@@ -2046,7 +2046,7 @@ test "terrain lighting crosses chunk boundaries and reconstructs after persisten
     var after: [2048]u8 = undefined;
     workspace.engine.packSection(.block, .{ 1, 1, 1 }, &after);
     try std.testing.expectEqualSlices(u8, &before, &after);
-    try terrain.checkpoint(try store.openSpace("chunks"));
+    try terrain.checkpoint();
     try store.waitDurable(try store.commit(1));
     const restored = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = resources });
     const reloaded = try Workspace.init(allocator, try restored.client(.{ .name = "lighting", .sections = @min(192, restored.unbudgeted()) }), try game_data.lighting.init(allocator));
@@ -2134,7 +2134,7 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     try terrain.setBlock(0, .{ .x = 40, .y = 9, .z = 40 }, glowstone);
     try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     try terrain.setBlock(0, .{ .x = 3, .y = 8, .z = 3 }, glowstone);
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try std.testing.expect(try service.solveTile());
     try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
     try std.testing.expectEqual(null, try service.publishHeld());
@@ -2147,7 +2147,7 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     try terrain.setBlock(0, .{ .x = 24, .y = 9, .z = 40 }, glowstone);
     try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     for ([_][2]i32{ .{ 2, 2 }, .{ 51, 3 }, .{ 3, 51 }, .{ 51, 51 } }) |at| try terrain.setBlock(0, .{ .x = at[0], .y = 8, .z = at[1] }, glowstone);
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try std.testing.expect(try service.solveTile());
     try std.testing.expectEqual(Lighting.TileStatus.dirty, (try service.publishHeld()).?.tile);
     try std.testing.expectEqual(@as(u64, 1), service.tiles_wasted);
@@ -2174,10 +2174,10 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .around));
     try std.testing.expect((try service.frameInputs(workspace)).clean);
     try terrain.setBlock(0, .{ .x = 50, .y = 8, .z = 50 }, glowstone);
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try std.testing.expect((try service.frameInputs(workspace)).clean);
     try terrain.setBlock(0, .{ .x = 20, .y = 8, .z = 3 }, glowstone);
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try std.testing.expect(!(try service.frameInputs(workspace)).clean);
 }
 
@@ -2299,7 +2299,7 @@ test "persisted lighting and generated eviction fit the worker stack without run
         try reader.acquireMany(&sections, &leases);
         terrain.releaseMany(&leases);
     }
-    try terrain.checkpoint(space);
+    try terrain.checkpoint();
     try store.waitDurable(try store.commit(1));
     store.deinit();
     closed = true;

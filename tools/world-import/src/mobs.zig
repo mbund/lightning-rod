@@ -69,6 +69,8 @@ pub fn read(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Do
         .can_pick_up_loot = try fields.optionalInt(doc, entity, "CanPickUpLoot", 0) != 0,
     };
     if (entity.childNamed(doc.nodes, "equipment")) |equipment| {
+        try owner.inventories.place(body.uuid, entities.space.columnOf(body.world, body.position));
+        try owner.inventories.leave(body.uuid);
         var stacks = equipment.childIterator(doc.nodes);
         while (stacks.next()) |stack_node| {
             const slot = slotOf(stack_node.name) orelse {

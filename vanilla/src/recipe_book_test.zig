@@ -186,8 +186,7 @@ test "native item defaults reach every client while explicit components take pre
     for (cases) |case| {
         const kind: u32 = @intCast(game_data.registry.itemId(case.name).?);
         const item = try item_data.define(fixture.ownership, kind, case.components);
-        const pinned = try fixture.ownership.acquireItem(item.definition);
-        defer pinned.release();
+        const pinned = try fixture.ownership.itemView(item.definition);
         const view = try item_data.View.parse(pinned.read());
         const expected_limit = case.stack_size orelse game_data.registry.items[kind].stack_size;
         try std.testing.expectEqual(@as(u16, @intCast(expected_limit)), try fixture.items.maximum(view));

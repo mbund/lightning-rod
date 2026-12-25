@@ -1,4 +1,4 @@
-//! An explosion on a server whose store failed under it, as a kernel that dies fails it: on the
+//! An explosion whose drops cannot be made, as the entities' numbers ran out under it: on the
 //! simulation the fuzzer runs and a simulated disk.
 
 const std = @import("std");
@@ -26,34 +26,33 @@ fn tick(running: *Server, counters: *[3]u64, index: usize) !void {
 }
 
 const Position = @FieldType(vanilla.BlockEdit, "position");
-const Inventories = @typeInfo(@FieldType(vanilla.ItemEntities.Dependencies, "inventories")).pointer.child;
 
-/// A block whose breaking fails the store the explosion's drops are kept in, as a kernel that dies
-/// under the server fails it: after every drop is gathered, before any is made.
+/// A block whose breaking takes the last number an entity may have: after every drop is gathered,
+/// before any is made.
 const Failing = struct {
-    inventories: *Inventories,
+    entities: *entities.Entities,
 
     fn exploded(context: *anyopaque, _: u32, _: Position, _: u16, _: ?u128) anyerror!void {
         const self: *Failing = @ptrCast(@alignCast(context));
-        self.inventories.cache.failed = true;
+        self.entities.next_id = std.math.maxInt(@TypeOf(self.entities.next_id));
     }
 };
 
-test "an explosion whose drops meet a failed store fails, its blocks let go once" {
+test "an explosion whose drops cannot be made fails, its blocks let go once" {
     const allocator = std.testing.allocator;
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 1 });
     defer deterministic.deinit();
     var counters: [3]u64 = @splat(0);
     var running: Server = undefined;
     try running.open(allocator, deterministic.io(), setup, 1, .idle, "explosion/world", .fresh, false);
-    // A failed store is thrown away as a crash would: closing would commit what failed.
+    // What failed is thrown away as a crash would: closing would commit it.
     var failed = false;
     defer if (failed) running.crash() else running.close();
     const simulation = running.simulation;
     const blocks = simulation.get(vanilla.WorldBlocks);
     const all = simulation.get(entities.Entities);
     const world = try simulation.get(fuzz.players.players.Players).spawnWorld();
-    var failing: Failing = .{ .inventories = simulation.get(vanilla.ItemEntities).deps.inventories };
+    var failing: Failing = .{ .entities = all };
     try simulation.get(vanilla.Explosions).registerExploded(&.{"minecraft:sponge"}, .{ .context = &failing, .run = Failing.exploded }, true);
     // TNT on a fuse no run reaches marks when the column beside the player ticks its entities.
     const tnt = simulation.get(vanilla.Tnt);
@@ -69,11 +68,10 @@ test "an explosion whose drops meet a failed store fails, its blocks let go once
     const air = fuzz.game_data.registry.block_air_default_state;
     try std.testing.expect((try blocks.read(1, world, .{ground}))[0] != air);
     // TNT's explosion beside the sponge, as PrimedTnt.explode asks it: the ground and the sponge
-    // go, and the drops meet the store the sponge failed.
+    // go, and no number is left for the drops.
     failed = true;
     const explosions = simulation.get(vanilla.Explosions);
-    try std.testing.expectError(error.FailedTransaction, explosions.explode(.{ .world = world, .center = .{ 20.5, fuzz.explorer.ground + 1.06125, 8.5 }, .radius = 4, .interaction = .destroy }));
-    try std.testing.expect(failing.inventories.cache.failed);
+    try std.testing.expectError(error.IdExhausted, explosions.explode(.{ .world = world, .center = .{ 20.5, fuzz.explorer.ground + 1.06125, 8.5 }, .radius = 4, .interaction = .destroy }));
     try std.testing.expectEqual(air, (try blocks.read(1, world, .{ground}))[0]);
     try std.testing.expectEqual(air, (try blocks.read(1, world, .{sponge}))[0]);
     // The run of blocks the explosion held is over, let go once.

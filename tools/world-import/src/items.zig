@@ -170,4 +170,6 @@ pub fn inventory(owner: *world_import.Import, allocator: std.mem.Allocator, doc:
         count += 1;
     }
     if (!try owner.inventories.editMany(edits[0..count])) return error.DuplicateInventory;
+    // Written with the next save, and then no longer held.
+    try owner.inventories.leave(uuid);
 }

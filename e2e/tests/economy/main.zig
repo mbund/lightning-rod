@@ -18,7 +18,6 @@ pub fn main(init: std.process.Init) !void {
         lightning_rod.plugin.configured(economy.Economy, economy.Economy.Configuration{
             .unit = "credit",
             .precision = 3,
-            .cache_accounts = 64,
             .initial_balance = 10_000,
         }),
         lightning_rod.plugin.configured(shop.Shop, shop.Shop.Configuration{ .offers = &.{.{ .item = "minecraft:bread", .buy = 750, .sell = 300 }} }),

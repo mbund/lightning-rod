@@ -245,7 +245,7 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                         try testing.expectEqual(truth(&edited, world, position), lease.get(chunks.localIndex(position)));
                     },
                     2 => {
-                        try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
+                        try fixture.terrain.checkpoint();
                         try testing.expectEqual(fixture.blocks.changes.end, fixture.blocks.written.at);
                     },
                     else => {},
@@ -538,7 +538,7 @@ test "blocks read, set and block entity data read where nothing is in memory are
         fixture.domains.update();
         try columns.tick();
         try fixture.blocks.tick();
-        try columns.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
+        try columns.checkpoint();
         fixture.workspaces.release();
         try fixture.terrainTurn();
     }

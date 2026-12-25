@@ -176,7 +176,6 @@ pub const Melee = struct {
         const held = try self.deps.inventories.get(held_slot);
         const worn_kind = blk: {
             const pinned: ?Items.Prepared = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
-            defer if (pinned) |value| value.release();
             const weapon: ?item_data.View = if (pinned) |value| value.view else null;
             break :blk try self.strike(slot, weapon, target);
         };
@@ -461,7 +460,6 @@ pub const Melee = struct {
             var consequences: [consequences_max]enchantment_effects.Consequence = undefined;
             const count = blk: {
                 const pinned = try self.deps.items.acquire(stack);
-                defer pinned.release();
                 break :blk try effects.postAttack(pinned.view, worn.code, .victim, self.player_type, &consequences);
             };
             for (consequences[0..count]) |consequence| switch (consequence.affected) {

@@ -117,7 +117,6 @@ pub const Furnaces = struct {
         const input = stacks[0] orelse return .{};
         const pinned = try items.acquire(input);
         const kind = pinned.view.kind;
-        pinned.release();
         const recipe = self.table.recipes[kind] orelse return .{ .input_kind = kind };
         return .{ .input_kind = kind, .recipe = try standardSmelting(items, recipe) };
     }
@@ -157,28 +156,11 @@ pub const Furnaces = struct {
         const properties = self.table.fuels[kind];
         const standard: fuel.Properties = .{ .ticks = properties.ticks, .slot_limit = properties.slot_limit };
         if (properties.callback) |callback| {
-            defer loaded.release();
-            if (items.views.len < fuel.minimum_cache_items) return error.InventoryCacheTooSmall;
             const start = scratch.end_index;
             defer scratch.end_index = start;
-            var stacks: [3]inventories.Stack = undefined;
-            var count: usize = 0;
-            for ([_]?inventories.Stack{ request.stacks[0], request.stacks[2], request.previous }) |input| {
-                if (input) |value| {
-                    stacks[count] = value;
-                    count += 1;
-                }
-            }
-            var prepared: [3]Items.Prepared = undefined;
-            try items.acquireMany(stacks[0..count], prepared[0..count]);
-            defer for (prepared[0..count]) |value| value.release();
             var views: [3]?crafting.Input = @splat(null);
-            var at: usize = 0;
             for ([_]?inventories.Stack{ request.stacks[0], request.stacks[2], request.previous }, &views) |input, *view| {
-                if (input) |value| {
-                    view.* = .{ .stack = value, .view = prepared[at].view };
-                    at += 1;
-                }
+                if (input) |value| view.* = .{ .stack = value, .view = (try items.acquire(value)).view };
             }
             const context: fuel.Context = .{
                 .phase = request.phase,
@@ -195,7 +177,7 @@ pub const Furnaces = struct {
             const plan = try fuel.prepare(callback.*, &context) orelse return null;
             return try self.finishFuel(apply, items, request, kind, plan);
         }
-        loaded.release();
+
         return try self.finishFuel(apply, items, request, kind, .{ .properties = standard });
     }
 

@@ -106,8 +106,7 @@ pub const InventoryFixture = struct {
             .digests = try test_levels.digests(allocator),
         });
         player_states.records[0] = .{ .uuid = 1, .gamemode = .creative };
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 128, .cache_items = 8, .max_item_bytes = 1024 }, .{
-            .metrics = registry,
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .max_item_bytes = 1024 }, .{
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
             .digests = try test_levels.digests(allocator),
@@ -147,10 +146,14 @@ pub const InventoryFixture = struct {
             .player_ticks = turns,
         });
         const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .player_ticks = turns });
-        // Items kept near the player come back into memory, as the item tick would bring them.
+        // What the player holds comes back with it, and what is near with its columns.
+        try workspaces.players.now(1);
+        try ownership.arrived(1);
+        workspaces.players.release();
         for (0..5) |x| for (0..5) |z| {
             const column: entities.Column = .{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 };
             try workspaces.columns.now(records.Arrivals.column(column.world, column.x, column.z));
+            try ownership.columnsCame(&.{column});
             try bodies.columnsChanged(&.{column}, &.{});
             workspaces.columns.release();
         };

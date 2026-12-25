@@ -52,16 +52,14 @@ pub const EconomyCommands = struct {
 
     fn balance(self: *EconomyCommands, context: commands.Context, _: BalanceArgs) !void {
         const player = self.findPlayer(context.sender) orelse return;
-        const account = try self.deps.economy.acquire(player.uuid, player.name[0..player.name_len]);
-        defer account.release();
         var buffer: [160]u8 = undefined;
-        context.reply(try economy.formatAmount(&buffer, account.balance, self.deps.economy.config));
+        context.reply(try economy.formatAmount(&buffer, self.deps.economy.balances[player.handle.?.index], self.deps.economy.config));
     }
 
     fn pay(self: *EconomyCommands, context: commands.Context, args: PayArgs) !void {
         const source = self.findPlayer(context.sender) orelse return;
         const target = self.findPlayer(args.player) orelse return;
-        if (!try self.deps.economy.transfer(source.uuid, source.name[0..source.name_len], target.uuid, target.name[0..target.name_len], args.amount)) {
+        if (!try self.deps.economy.transfer(source.handle.?.index, target.handle.?.index, args.amount)) {
             context.reply("Payment rejected");
             return;
         }

@@ -115,7 +115,6 @@ pub const Placement = struct {
         // The block the held item places, as AbstractBlockState.canReplace compares it.
         const placing: ?u16 = if (held.stack) |stack| placing: {
             const pinned = try self.deps.items.acquire(stack);
-            defer pinned.release();
             const placed = self.deps.definitions.states[pinned.view.kind];
             break :placing if (placed == 0) null else game_data.registry.block_state_to_block[placed];
         } else null;
@@ -141,7 +140,6 @@ pub const Placement = struct {
         var remaining = held.stack;
         if (held.stack) |stack| {
             const pinned = try self.deps.items.acquire(stack);
-            defer pinned.release();
             block = fluids.placedIn(self.deps.definitions.states[pinned.view.kind], previous);
             if (state.gamemode != .creative) remaining = if (stack.count == 1) null else .{ .item = stack.item, .count = stack.count - 1 };
         }

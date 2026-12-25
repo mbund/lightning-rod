@@ -6,8 +6,6 @@ const crafting = @import("crafting.zig");
 const behavior = @import("vanilla_content").behavior;
 const Tags = @import("vanilla_content").content_tags.Tags;
 
-pub const minimum_cache_items = 5;
-
 pub const Phase = enum { admission, insertion, burn };
 pub const Properties = struct { ticks: u32 = 0, slot_limit: ?u16 = null };
 pub const Location = struct { world: u32, position: minecraft.BlockPosition };

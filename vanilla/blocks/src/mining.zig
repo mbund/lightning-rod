@@ -361,7 +361,6 @@ pub const Mining = struct {
 
         if (!creative) {
             const tool = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
-            defer if (tool) |prepared| prepared.release();
             // ItemStack.mineBlock.
             if (held.stack) |stack| {
                 if (evaluation.hardness != 0) worn = try self.deps.durability.wear(stack, .{

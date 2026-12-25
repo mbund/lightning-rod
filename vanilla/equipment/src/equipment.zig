@@ -226,93 +226,65 @@ pub const Equipment = struct {
                 subject.stacks[at] = value.stack;
                 subject.invalid &= ~(@as(u6, 1) << at);
             }
-            while (pending != 0) {
-                const eligible = for (targets[0..count]) |target| {
-                    if (subject.dirtySlots(target.handle.index) & pending != 0 and service.reaches(target.handle)) break true;
-                } else false;
-                if (!eligible) break;
-                var prepared_mask: u6 = 0;
-                var stacks: [6]inventories.Stack = undefined;
-                var prepared: [6]Items.Prepared = undefined;
-                var occupied: usize = 0;
-                var remaining = pending;
-                while (remaining != 0) {
-                    const at: u3 = @intCast(@ctz(remaining));
-                    const flag = @as(u6, 1) << at;
-                    if (subject.stacks[at]) |stack| {
-                        if (occupied == self.deps.items.views.len) break;
-                        stacks[occupied] = stack;
-                        occupied += 1;
+            var views: [6]?Items.View = @splat(null);
+            var capacities: [6]usize = @splat(8);
+            for (subject.stacks, 0..) |held, slot| {
+                if (pending & (@as(u6, 1) << @intCast(slot)) == 0) continue;
+                const view = (try self.deps.items.acquire(held orelse continue)).view;
+                views[slot] = view;
+                capacities[slot] += view.bytes.len + self.deps.items.components.extra_bytes;
+            }
+            var begin: usize = 0;
+            while (begin < count) {
+                var end = begin + 1;
+                while (end < count and targets[end].protocol == targets[begin].protocol and targets[end].dirty == targets[begin].dirty) : (end += 1) {}
+                var dirty = targets[begin].dirty;
+                while (dirty != 0) {
+                    var mask: u6 = 0;
+                    var capacity: usize = 32;
+                    var remaining = dirty;
+                    while (remaining != 0) {
+                        const slot: u3 = @intCast(@ctz(remaining));
+                        const flag = @as(u6, 1) << slot;
+                        if (capacity > service.config.page_bytes or capacities[slot] > service.config.page_bytes - capacity) break;
+                        capacity += capacities[slot];
+                        mask |= flag;
+                        remaining &= ~flag;
                     }
-                    prepared_mask |= flag;
-                    remaining &= ~flag;
-                }
-                assert(prepared_mask != 0);
-                pending &= ~prepared_mask;
-                try self.deps.items.acquireMany(stacks[0..occupied], prepared[0..occupied]);
-                defer for (prepared[0..occupied]) |held| held.release();
-                var views: [6]?Items.View = @splat(null);
-                var capacities: [6]usize = @splat(8);
-                var at: usize = 0;
-                for (subject.stacks, 0..) |stack, slot| {
-                    if (prepared_mask & (@as(u6, 1) << @intCast(slot)) == 0 or stack == null) continue;
-                    views[slot] = prepared[at].view;
-                    capacities[slot] += prepared[at].view.bytes.len + self.deps.items.components.extra_bytes;
-                    at += 1;
-                }
-                assert(at == occupied);
-                var begin: usize = 0;
-                while (begin < count) {
-                    var end = begin + 1;
-                    while (end < count and targets[end].protocol == targets[begin].protocol and targets[end].dirty == targets[begin].dirty) : (end += 1) {}
-                    var dirty = targets[begin].dirty & prepared_mask;
-                    while (dirty != 0) {
-                        var mask: u6 = 0;
-                        var capacity: usize = 32;
-                        remaining = dirty;
-                        while (remaining != 0) {
-                            const slot: u3 = @intCast(@ctz(remaining));
-                            const flag = @as(u6, 1) << slot;
-                            if (capacity > service.config.page_bytes or capacities[slot] > service.config.page_bytes - capacity) break;
-                            capacity += capacities[slot];
-                            mask |= flag;
-                            remaining &= ~flag;
-                        }
-                        if (mask == 0) {
-                            for (targets[begin..end]) |target| service.disconnect(target.handle);
-                            break;
-                        }
-                        dirty &= ~mask;
-                        const recipients = self.recipients;
-                        var ready: usize = 0;
-                        for (targets[begin..end]) |target| {
-                            if (!service.reaches(target.handle)) continue;
-                            recipients[ready] = target.handle;
-                            ready += 1;
-                        }
-                        if (ready == 0) continue;
-                        const groups = if (self.deps.items.components.personalized) ready else 1;
-                        for (0..groups) |group| {
-                            const selected = if (groups == 1) recipients[0..ready] else recipients[group..][0..1];
-                            var packet = service.reserve(capacity) catch continue;
-                            defer packet.cancel();
-                            const bytes = self.deps.packets.writePacket(writeEquipment, targets[begin].protocol, packet.bytes, .{
-                                self.deps.items, @as(i32, @intCast(index + 1)), mask, &subject.stacks, players.records[selected[0].index].uuid, &views,
-                            }) catch |err| switch (err) {
-                                error.EndOfStream, error.UnsupportedItem, error.UnsupportedComponent => {
-                                    for (selected) |recipient| service.disconnect(recipient);
-                                    continue;
-                                },
-                                else => return err,
-                            };
-                            for (packet.publishReady(bytes.len, selected)) |recipient| {
-                                for (subject.dirty, 0..) |row, slot| if (mask & (@as(u6, 1) << @intCast(slot)) != 0) row.remove(recipient.index);
-                                if (subject.dirtySlots(recipient.index) == 0) subject.pending.remove(recipient.index);
-                            }
+                    if (mask == 0) {
+                        for (targets[begin..end]) |target| service.disconnect(target.handle);
+                        break;
+                    }
+                    dirty &= ~mask;
+                    const recipients = self.recipients;
+                    var ready: usize = 0;
+                    for (targets[begin..end]) |target| {
+                        if (!service.reaches(target.handle)) continue;
+                        recipients[ready] = target.handle;
+                        ready += 1;
+                    }
+                    if (ready == 0) continue;
+                    const groups = if (self.deps.items.components.personalized) ready else 1;
+                    for (0..groups) |group| {
+                        const selected = if (groups == 1) recipients[0..ready] else recipients[group..][0..1];
+                        var packet = service.reserve(capacity) catch continue;
+                        defer packet.cancel();
+                        const bytes = self.deps.packets.writePacket(writeEquipment, targets[begin].protocol, packet.bytes, .{
+                            self.deps.items, @as(i32, @intCast(index + 1)), mask, &subject.stacks, players.records[selected[0].index].uuid, &views,
+                        }) catch |err| switch (err) {
+                            error.EndOfStream, error.UnsupportedItem, error.UnsupportedComponent => {
+                                for (selected) |recipient| service.disconnect(recipient);
+                                continue;
+                            },
+                            else => return err,
+                        };
+                        for (packet.publishReady(bytes.len, selected)) |recipient| {
+                            for (subject.dirty, 0..) |row, slot| if (mask & (@as(u6, 1) << @intCast(slot)) != 0) row.remove(recipient.index);
+                            if (subject.dirtySlots(recipient.index) == 0) subject.pending.remove(recipient.index);
                         }
                     }
-                    begin = end;
                 }
+                begin = end;
             }
             subject.retrying = subject.pending.view().any();
         }

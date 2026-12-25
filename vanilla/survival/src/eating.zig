@@ -152,7 +152,6 @@ pub const Eating = struct {
         const held = try self.deps.inventories.get(.{ .owner = player.uuid, .index = self.handSlot(slot, hand) });
         const stack = held.stack orelse return;
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         // PotionContents.onConsume: each effect of the potion, then the custom ones, instant ones
         // at once.
         if (defaults.potion_contents) {

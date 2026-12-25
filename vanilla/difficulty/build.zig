@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("vanilla_difficulty", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
-    inline for (.{ "chat", "commands", "domains", "entities", "lightning_rod", "players", "records", "storage", "vanilla_player", "vanilla_world" }) |name|
+    inline for (.{ "chat", "commands", "domains", "lightning_rod", "players", "records", "storage", "vanilla_player", "vanilla_world" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     module.addImport("wire_1_21_5", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_5"));
     module.addImport("wire_1_21_6", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_6"));

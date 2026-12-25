@@ -271,9 +271,6 @@ pub const FurnaceBlocks = struct {
     }
 
     fn definitionsChanged(self: *FurnaceBlocks) !void {
-        for (self.deps.furnaces.table.fuels) |entry| {
-            if (entry.callback != null and self.deps.inventories.items.entries.len < fuel.minimum_cache_items) return error.InventoryCacheTooSmall;
-        }
         for (self.deps.furnaces.table.recipes) |entry| if (entry) |recipe| try PlayerInventory.validateResult(self.deps.inventory.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components });
         var memory = std.heap.ArenaAllocator.init(self.content_memory.child_allocator);
         errdefer memory.deinit();

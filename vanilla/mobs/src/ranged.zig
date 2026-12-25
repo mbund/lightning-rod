@@ -179,7 +179,6 @@ pub const Ranged = struct {
         const loyalty = try self.modify(stack, .trident_return_acceleration, 0);
         const pinned = try self.deps.items.acquire(stack);
         const foil = pinned.view.value(.enchantments) != null;
-        pinned.release();
         try self.deps.projectiles.launch(.{
             .kind = .trident,
             .world = player.world,
@@ -241,14 +240,12 @@ pub const Ranged = struct {
     /// EnchantmentHelper.processAmmoUse: one arrow a shot, none with Infinity on a plain arrow.
     fn ammoUse(self: *Ranged, weapon: inventories.Stack, ammo_kind: u32) !i32 {
         const pinned = try self.deps.items.acquire(weapon);
-        defer pinned.release();
         const value = try self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = 1, .channel = .ammo_use, .random = self.random.random(), .item_tags = &self.deps.items.deps.definitions.tags, .tool = ammo_kind });
         return @intFromFloat(@max(0, value));
     }
 
     fn modify(self: *Ranged, weapon: inventories.Stack, channel: enchantment_effects.Channel, amount: f32) !f32 {
         const pinned = try self.deps.items.acquire(weapon);
-        defer pinned.release();
         return self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = amount, .channel = channel, .random = self.random.random(), .item_tags = &self.deps.items.deps.definitions.tags });
     }
 

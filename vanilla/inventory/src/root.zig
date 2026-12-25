@@ -3,7 +3,6 @@ const std = @import("std");
 
 pub const creative_inventory = @import("creative_inventory.zig");
 pub const held_items = @import("held_items.zig");
-pub const inventory_capacity = @import("inventory_capacity.zig");
 pub const item_pickup = @import("item_pickup.zig");
 pub const item_replication = @import("item_replication.zig");
 pub const item_tick = @import("item_tick.zig");

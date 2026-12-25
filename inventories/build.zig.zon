@@ -4,7 +4,10 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .metrics = .{ .path = "../metrics" },
+        .domains = .{ .path = "../domains" },
+        .entities = .{ .path = "../entities" },
+        .players = .{ .path = "../players" },
+        .sessions = .{ .path = "../sessions" },
         .records = .{ .path = "../records" },
         .storage = .{ .path = "../storage" },
         .lightning_rod = .{ .path = ".." },

@@ -148,7 +148,6 @@ pub const PlayerDeath = struct {
     /// EnchantmentHelper.has of prevent_equipment_drop: Curse of Vanishing.
     fn vanishes(self: *PlayerDeath, stack: inventories.Stack) !bool {
         const pinned = try self.deps.items.acquire(stack);
-        defer pinned.release();
         return self.deps.enchantments.effects.prevents(pinned.view, null, .equipment_drop);
     }
 

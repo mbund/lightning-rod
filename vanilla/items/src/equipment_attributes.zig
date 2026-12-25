@@ -65,7 +65,6 @@ pub const EquipmentAttributes = struct {
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*EquipmentAttributes {
         const registry = deps.client.client.get("minecraft:attribute") orelse return error.MissingAttributeRegistry;
-        if (deps.items.deps.inventories.config.cache_items < 6) return error.ItemCacheTooSmall;
         const self = try allocator.create(EquipmentAttributes);
         self.* = .{
             .deps = deps,
@@ -226,19 +225,10 @@ pub const EquipmentAttributes = struct {
         for (state.slots, &slots) |at, *slot| slot.* = .{ .owner = player.uuid, .index = at };
         var contents: [6]inventories.Contents = undefined;
         try self.deps.items.deps.inventories.getMany(&slots, &contents);
-        var stacks: [6]inventories.Stack = undefined;
-        var equipped: [6]u3 = undefined;
-        var count: usize = 0;
-        for (contents, 0..) |entry, at| if (entry.stack) |stack| {
-            stacks[count] = stack;
-            equipped[count] = @intCast(at);
-            count += 1;
-        };
-        var pinned: [6]Items.Prepared = undefined;
-        try self.deps.items.acquireMany(stacks[0..count], pinned[0..count]);
-        defer for (pinned[0..count]) |item| item.release();
         self.modifier_count = 0;
-        for (pinned[0..count], equipped[0..count]) |item, slot| {
+        for (contents, 0..) |held, at| {
+            const slot: u3 = @intCast(at);
+            const item = try self.deps.items.acquire(held.stack orelse continue);
             // The item's own modifiers for the slot it is in, as ItemStack.forEachModifier gives them.
             assert(item.view.kind < game_data.physics.item_count);
             for (self.item_modifiers[self.item_offsets[item.view.kind]..self.item_offsets[item.view.kind + 1]]) |own| {

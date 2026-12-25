@@ -231,6 +231,5 @@ fn writeEquipped(context: *anyopaque, slot: u32, equipment_slot: u3, destination
     const mob = try mobs.inSlot(slot);
     const stack = try mob_equipment.stack(mobs, mob, @fromBackingInt(@intCast(equipment_slot)));
     const pinned = if (stack) |held| try mobs.deps.items.acquire(held) else null;
-    defer if (pinned) |value| value.release();
     return item_packets.writeSlot(destination, .{ .registry = registry, .items = mobs.deps.items, .stack = stack, .recipient = recipient orelse 0, .view = if (pinned) |value| value.view else null });
 }

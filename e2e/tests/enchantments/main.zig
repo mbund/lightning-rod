@@ -68,7 +68,6 @@ const Probe = struct {
             if (self.deps.reload.latest()) |previous| if (previous.sequence > 0) {
                 const slot = try self.deps.inventories.get(.{ .owner = self.deps.players.records[0].uuid, .index = 36 });
                 const pinned = try self.deps.items.acquire(slot.stack orelse return error.MissingRestoredWand);
-                defer pinned.release();
                 if (try vanilla.Enchantments.level(pinned.view, "example:storm_calling") != 1) return error.EnchantmentNotPersisted;
                 self.phase = .restored;
                 try self.deps.control.send(self.deps.players.records[0].handle.?, "restored");

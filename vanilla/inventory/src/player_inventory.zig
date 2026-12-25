@@ -63,35 +63,17 @@ pub const PlayerInventory = struct {
     pub fn writeContents(packet: wire_1_21_5.play.toClient.packet_container_set_content.Writer, registry: packets.Registry, store: *Items, window: i32, revision: i32, contents: []const inventories.Contents, carried_stack: inventories.Contents, recipient: u128) ![]u8 {
         const body = try (try packet.containerId(window)).stateId(revision);
         var items = try body.items(@intCast(contents.len));
-        var base: usize = 0;
-        while (base < contents.len) {
-            const count = @min(16, store.views.len, contents.len - base);
-            var stacks: [16]inventories.Stack = undefined;
-            var prepared: [16]Items.Prepared = undefined;
-            var occupied: usize = 0;
-            for (contents[base..][0..count]) |entry| if (entry.stack) |stack| {
-                stacks[occupied] = stack;
-                occupied += 1;
-            };
-            try store.acquireMany(stacks[0..occupied], prepared[0..occupied]);
-            defer for (prepared[0..occupied]) |held| held.release();
-            var index: usize = 0;
-            for (contents[base..][0..count]) |entry| {
-                const view = if (entry.stack != null) prepared[index].view else null;
-                index += @intFromBool(entry.stack != null);
-                const item = (try items.next()).?;
-                try items.advance(try item_packets.writeSlot(item, .{
-                    .registry = registry,
-                    .items = store,
-                    .stack = entry.stack,
-                    .recipient = recipient,
-                    .view = view,
-                }));
-            }
-            base += count;
+        for (contents) |entry| {
+            const item = (try items.next()).?;
+            try items.advance(try item_packets.writeSlot(item, .{
+                .registry = registry,
+                .items = store,
+                .stack = entry.stack,
+                .recipient = recipient,
+                .view = if (entry.stack) |stack| (try store.acquire(stack)).view else null,
+            }));
         }
         const prepared_cursor = if (carried_stack.stack) |stack| try store.acquire(stack) else null;
-        defer if (prepared_cursor) |prepared| prepared.release();
         const carried = try items.finish();
         var item = try carried.carriedItem();
         const done = try item_packets.writeSlot(try item.begin(), .{
@@ -124,7 +106,6 @@ pub const PlayerInventory = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*PlayerInventory {
-        if (deps.inventories.cache.entries.len < 47) return error.InventoryCacheTooSmall;
         if (configuration.scratch_bytes == 0) return error.InvalidConfiguration;
 
         const self = try allocator.create(PlayerInventory);
@@ -146,7 +127,6 @@ pub const PlayerInventory = struct {
         for (self.deps.crafting.table.crafting) |recipe| try validateResult(self.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.amount, .components = recipe.components });
         for (self.deps.crafting.table.algorithms) |algorithm| {
             if (algorithm.binding.maximum_inputs > 9 or algorithm.binding.minimum_inputs > algorithm.binding.maximum_inputs) return error.InvalidRecipeInputs;
-            if (self.deps.inventories.items.entries.len <= algorithm.binding.maximum_inputs) return error.InventoryCacheTooSmall;
         }
     }
 
@@ -231,26 +211,18 @@ pub const PlayerInventory = struct {
     pub fn prepareCraft(self: *PlayerInventory, player: u128, location: crafting.Location, grid: []const ?inventories.Stack, width: usize) !?PreparedCraft {
         std.debug.assert((width == 2 or width == 3) and grid.len == width * width);
         self.scratch.reset();
-        var stacks: [9]inventories.Stack = undefined;
-        var positions: [9]usize = undefined;
+        var kinds: [9]?u32 = @splat(null);
+        var input: [9]?crafting.Input = @splat(null);
         var count: usize = 0;
         for (grid, 0..) |stack, index| if (stack) |value| {
-            stacks[count] = value;
-            positions[count] = index;
+            const view = (try self.deps.items.acquire(value)).view;
+            kinds[index] = view.kind;
+            input[index] = .{ .stack = value, .view = view };
             count += 1;
         };
         const algorithmic = for (self.recipes.algorithms) |algorithm| {
             if (count >= algorithm.binding.minimum_inputs and count <= algorithm.binding.maximum_inputs) break true;
         } else false;
-        var prepared: [9]Items.Prepared = undefined;
-        if (algorithmic) try self.deps.items.acquireMany(stacks[0..count], prepared[0..count]);
-        defer if (algorithmic) for (prepared[0..count]) |item| item.release();
-        var kinds: [9]?u32 = @splat(null);
-        var input: [9]?crafting.Input = @splat(null);
-        for (stacks[0..count], positions[0..count], 0..) |stack, at, index| {
-            kinds[at] = if (algorithmic) prepared[index].view.kind else try self.deps.items.kind(stack);
-            if (algorithmic) input[at] = .{ .stack = stack, .view = prepared[index].view };
-        }
         const ordinary = self.recipes.matches(kinds[0..grid.len], width);
         var plan: ?crafting.Plan = null;
         if (algorithmic) {
@@ -387,35 +359,18 @@ pub const PlayerInventory = struct {
         }
         if (count == 0) return;
         try self.deps.inventories.getMany(slots[0..count], contents[0..count]);
-        var base: usize = 0;
-        while (base < count) {
-            const length = @min(16, self.deps.items.views.len, count - base);
-            assert(length > 0);
-            var stacks: [16]inventories.Stack = undefined;
-            var prepared: [16]Items.Prepared = undefined;
-            var occupied: usize = 0;
-            for (contents[base..][0..length]) |entry| if (entry.stack) |stack| {
-                stacks[occupied] = stack;
-                occupied += 1;
-            };
-            try self.deps.items.acquireMany(stacks[0..occupied], prepared[0..occupied]);
-            defer for (prepared[0..occupied]) |held| held.release();
-            var at: usize = 0;
-            for (contents[base..][0..length], indices[base..][0..length]) |entry, slot| {
-                const view = if (entry.stack != null) prepared[at].view else null;
-                at += @intFromBool(entry.stack != null);
-                if (slot == cursor) {
-                    try encoding.sendPacketRetrying(writeCursor, player.protocol, handle, .{
-                        self.deps.items, entry.stack, player.uuid, view,
-                    }, service.config.page_bytes);
-                } else {
-                    try encoding.sendPacketRetrying(writeSlot, player.protocol, handle, .{
-                        self.deps.items, state.revision, @as(i16, slot), entry.stack, player.uuid, view,
-                    }, service.config.page_bytes);
-                }
-                state.dirty &= ~(@as(u64, 1) << slot);
+        for (contents[0..count], indices[0..count]) |entry, slot| {
+            const view = if (entry.stack) |stack| (try self.deps.items.acquire(stack)).view else null;
+            if (slot == cursor) {
+                try encoding.sendPacketRetrying(writeCursor, player.protocol, handle, .{
+                    self.deps.items, entry.stack, player.uuid, view,
+                }, service.config.page_bytes);
+            } else {
+                try encoding.sendPacketRetrying(writeSlot, player.protocol, handle, .{
+                    self.deps.items, state.revision, @as(i16, slot), entry.stack, player.uuid, view,
+                }, service.config.page_bytes);
             }
-            base += length;
+            state.dirty &= ~(@as(u64, 1) << slot);
         }
         assert(state.dirty == 0);
     }

@@ -286,7 +286,6 @@ pub const Experience = struct {
     followed: []Followed,
 
     pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Experience {
-        if (deps.inventories.items.entries.len < 2) return error.InventoryCacheTooSmall;
         const self = try allocator.create(Experience);
         const table = records.Table.init(deps.storage, deps.record_workspaces.resources);
         const bound = deps.entities.directory.capacity();
@@ -1232,8 +1231,7 @@ pub const Experience = struct {
         for (contents, &repaired, 0..) |entry, *stack, index| {
             stack.* = entry.stack;
             const held = entry.stack orelse continue;
-            const lease = try self.deps.inventories.acquireItem(held.item.definition);
-            defer lease.release();
+            const lease = try self.deps.inventories.itemView(held.item.definition);
             const view = try item_data.View.parse(lease.read());
             if (view.kind >= game_data.registry.items.len) return error.Corrupt;
             if (view.value(.unbreakable) != null or !try effects.hasRepair(view, equipment_slots[index])) continue;
@@ -1254,8 +1252,7 @@ pub const Experience = struct {
             if (count == 0) break;
             const index = candidates[self.random.random().uintLessThan(usize, count)];
             const repairable = blk: {
-                const lease = try self.deps.inventories.acquireItem(repaired[index].?.item.definition);
-                defer lease.release();
+                const lease = try self.deps.inventories.itemView(repaired[index].?.item.definition);
                 self.deps.inventory.scratch.reset();
                 break :blk @max(0, try effects.modify(.{
                     .item = try item_data.View.parse(lease.read()),

@@ -25,7 +25,7 @@ const DeterministicIo = storage.system.DeterministicIo;
 
 test "pickup batches preserve player priority item order and partial collection" {
     const Scenario = enum { survival, creative, owned, spectator, dead };
-    for ([_]usize{ 47, 128 }) |capacity| for ([_]usize{ 2, 2049 }) |player_capacity| for (std.enums.values(Scenario)) |scenario| {
+    for ([_]usize{ 2, 2049 }) |player_capacity| for (std.enums.values(Scenario)) |scenario| {
         var expected: Snapshot = undefined;
         for ([_]bool{ false, true }) |batched| {
             var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
@@ -40,8 +40,7 @@ test "pickup batches preserve player priority item order and partial collection"
             var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
             defer registry.deinit();
             const workspaces = try records.Workspaces.init(allocator, io, .{});
-            const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
-                .metrics = &registry,
+            const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .max_item_bytes = 1024 }, .{
                 .storage = try store.openSpace("inventory"),
                 .record_workspaces = workspaces,
                 .digests = try test_levels.digests(allocator),

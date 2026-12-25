@@ -28,7 +28,6 @@ const World = struct {
     domains: *Domains,
     columns: *Columns,
     workspaces: *records.Workspaces,
-    space: storage.Space,
     ticks: *Ticks,
     recorder: Recorder = .{},
     kind: ticks.Kind,
@@ -58,9 +57,8 @@ const World = struct {
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         self.workspaces = try records.Workspaces.init(allocator, store.io, .{});
         self.inputs = .{ .tick = store.lastTick() };
-        self.space = try store.openSpace(Ticks.id);
         self.columns = try Columns.init(allocator, .{}, .{ .domains = self.domains, .record_workspaces = self.workspaces, .inputs = &self.inputs });
-        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64, .kinds = options.kinds }, .{ .domains = self.domains, .columns = self.columns, .record_workspaces = self.workspaces, .storage = self.space, .inputs = &self.inputs, .memory = memory });
+        self.ticks = try Ticks.init(allocator, .{ .memory = if (memory == null) 2 * 1024 * 1024 else null, .per_tick = 64, .kinds = options.kinds }, .{ .domains = self.domains, .columns = self.columns, .record_workspaces = self.workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs, .memory = memory });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
@@ -80,7 +78,7 @@ const World = struct {
     fn tick(self: *World) !void {
         self.inputs.tick += 1;
         try self.ticks.tick();
-        try self.columns.checkpoint(self.space);
+        try self.columns.checkpoint();
         self.workspaces.release();
     }
 
@@ -125,7 +123,7 @@ test "saved ticks keep their kind by name when kinds register in another order o
             try std.testing.expectEqual(@as(usize, if (run == 1) 1 else 0), world.recorder.count);
             if (run == 1) try std.testing.expectEqual(@as(i32, 7), world.recorder.runs[0].x);
         }
-        try world.ticks.checkpoint(try store.openSpace(Ticks.id));
+        try world.ticks.checkpoint();
         try store.waitDurable(try store.commit(world.inputs.tick));
     }
 }
@@ -234,9 +232,9 @@ test "delays run on while a column is in view and stand still while it is not, a
                 try std.testing.expectEqual([2]i32{ item.x, item.z }, .{ event.position.x, event.position.z });
                 try std.testing.expectEqual(item.priority, event.priority);
             }
-            if (random.uintLessThan(u8, 60) == 0) try world.ticks.checkpoint(try store.openSpace(Ticks.id));
+            if (random.uintLessThan(u8, 60) == 0) try world.ticks.checkpoint();
         }
-        try world.ticks.checkpoint(try store.openSpace(Ticks.id));
+        try world.ticks.checkpoint();
         try store.waitDurable(try store.commit(now));
     }
     try std.testing.expect(ran_total > 500 and overdue > 100 and stood > 10_000);
@@ -272,8 +270,9 @@ test "imported ticks run their delays from when their column first loads, in the
     for (0..8) |_| try world.step();
     try std.testing.expectEqual(@as(usize, 3), world.recorder.count);
     try std.testing.expectEqual([3]i32{ 3, 2, 1 }, .{ world.recorder.runs[0].x, world.recorder.runs[1].x, world.recorder.runs[2].x });
-    // Delays count from the tick the column loaded on, which the overdue one runs the tick after.
-    try std.testing.expectEqual(world.recorder.runs[0].tick + 2, world.recorder.runs[1].tick);
+    // Delays count from the tick the column loaded in, and it runs from the next, the overdue one at
+    // once.
+    try std.testing.expectEqual(world.recorder.runs[0].tick + 1, world.recorder.runs[1].tick);
     try std.testing.expectEqual(world.recorder.runs[1].tick, world.recorder.runs[2].tick);
 }
 
@@ -291,7 +290,7 @@ test "scheduled ticks share the pages of the process past what they once had, an
         memory.budget = budget;
         var world: World = undefined;
         try world.initNamed(arena.allocator(), &store, &memory, "test:other");
-        try world.step();
+        for (0..2) |_| try world.step();
         try std.testing.expectEqualStrings("ticks", world.ticks.pool.name);
         // Every block of the column the player stands in, ticked by both kinds, until there is no room.
         var scheduled: usize = 0;

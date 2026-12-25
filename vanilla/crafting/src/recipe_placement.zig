@@ -116,7 +116,6 @@ fn accepts(items: *Items, table: *const recipes.BookTable, ingredient: recipes.B
     if (std.mem.indexOfScalar(u32, choices, try items.kind(stack)) == null) return false;
     if (ingredient.components.len == 0) return true;
     const prepared = try items.acquire(stack);
-    defer prepared.release();
     for (ingredient.components) |component| {
         const actual = prepared.view.get(component.key) orelse return false;
         if ((actual.value == null) != (component.value == null)) return false;
