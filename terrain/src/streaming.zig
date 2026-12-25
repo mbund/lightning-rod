@@ -950,7 +950,7 @@ pub const Streaming = struct {
         const room = self.lendBlocks();
         if (!room) self.choosing.letGoStalled();
         self.releaseSlots();
-        self.choosing.ask(room);
+        self.choosing.ask(room, self.preparing.takesMore(self.choosing.given_up));
         self.tellAsks();
         self.preparing.endTick();
     }

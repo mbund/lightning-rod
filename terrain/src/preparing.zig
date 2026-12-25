@@ -229,6 +229,10 @@ pub const Preparing = struct {
     /// By slot, whether anyone wants its column still. Written by the tick.
     wanted: []std.atomic.Value(bool),
     floods: floods.Floods,
+    /// Asks to read still, and how many were read ever. The tick asks for more by both.
+    queued: std.atomic.Value(usize) = .init(0),
+    dealt: std.atomic.Value(u64) = .init(0),
+    dealt_before: u64 = 0,
     /// Asks to read, in the order they came, and those that wait for a frame to be made.
     reading: []Ask,
     reading_first: usize = 0,
@@ -349,7 +353,19 @@ pub const Preparing = struct {
         if (asks.len == 0) return;
         @memcpy(exchange.asks[exchange.ask_count..][0..asks.len], asks);
         exchange.ask_count += asks.len;
+        _ = self.queued.fetchAdd(asks.len, .monotonic);
         exchange.told = true;
+    }
+
+    /// The tick's, once a tick. How many more columns to ask for: with those not read yet, twice what
+    /// was read since the last tick, or a batch. So this thread never runs out before the next, and what
+    /// is asked for is chosen as late as can be, by where players are then. The asks `given_up` cost no
+    /// read, so they leave their room to others at once.
+    pub fn takesMore(self: *Preparing, given_up: usize) usize {
+        const dealt = self.dealt.load(.monotonic);
+        const since: usize = @intCast(dealt - self.dealt_before);
+        self.dealt_before = dealt;
+        return @max(read_max, 2 * since) -| (self.queued.load(.monotonic) -| given_up);
     }
 
     /// An empty block to put frames in.
@@ -473,6 +489,12 @@ pub const Preparing = struct {
         self.reading_count += 1;
     }
 
+    /// One parked is read again.
+    fn unpark(self: *Preparing, ask: Ask) void {
+        _ = self.queued.fetchAdd(1, .monotonic);
+        self.read(ask);
+    }
+
     fn land(self: *Preparing, slots: []const u32) void {
         if (slots.len == 0) return;
         const exchange = &self.exchange;
@@ -487,7 +509,7 @@ pub const Preparing = struct {
         var kept: usize = 0;
         for (self.parked[0..self.parked_count]) |entry| {
             if (!entry.memory and entry.ask.world == world and std.meta.eql(tileOf(entry.ask), at)) {
-                self.read(entry.ask);
+                self.unpark(entry.ask);
                 continue;
             }
             self.parked[kept] = entry;
@@ -507,7 +529,21 @@ pub const Preparing = struct {
         for (self.parked[0..self.parked_count]) |entry| {
             const key: memory_light.Key = .{ .world = entry.ask.world, .x = entry.ask.x, .z = entry.ask.z };
             if (entry.memory and std.sort.binarySearch(memory_light.Key, awaited, key, memory_light.Key.order) == null) {
-                self.read(entry.ask);
+                self.unpark(entry.ask);
+                continue;
+            }
+            self.parked[kept] = entry;
+            kept += 1;
+        }
+        self.parked_count = kept;
+    }
+
+    /// No tile is made for those nobody wants any more: they are read, which answers them.
+    fn releaseUnwanted(self: *Preparing) void {
+        var kept: usize = 0;
+        for (self.parked[0..self.parked_count]) |entry| {
+            if (!self.wanted[entry.ask.slot].load(.acquire)) {
+                self.unpark(entry.ask);
                 continue;
             }
             self.parked[kept] = entry;
@@ -634,7 +670,9 @@ pub const Preparing = struct {
                     self.floods.named = null;
                     return named;
                 },
-                .asks => if (self.askedTile()) |ask| {
+                .asks => {
+                    self.releaseUnwanted();
+                    const ask = self.askedTile() orelse continue;
                     self.served = ask.player;
                     return .{ .world = ask.world, .at = tileOf(ask), .priority = .{ .player = ask.player } };
                 },
@@ -741,8 +779,15 @@ pub const Preparing = struct {
         var gone: [read_max]u32 = undefined;
         var gone_count: usize = 0;
         var count: usize = 0;
+        const parked = self.parked_count;
+        // Those nobody wants cost no read, so none that is wanted waits behind them.
         for (0..self.reading_count) |_| {
-            if (count == batch.len or gone_count == gone.len) break;
+            if (count == batch.len) break;
+            if (gone_count == gone.len) {
+                self.land(&gone);
+                self.deal(gone_count);
+                gone_count = 0;
+            }
             const ask = self.reading[self.reading_first];
             self.reading_first = (self.reading_first + 1) % self.reading.len;
             self.reading_count -= 1;
@@ -766,7 +811,8 @@ pub const Preparing = struct {
             count += 1;
         }
         self.land(gone[0..gone_count]);
-        if (count == 0) return gone_count != 0;
+        self.deal(gone_count);
+        if (count == 0) return true;
         try self.deps.lighting.readFrames(deliveries[0..count]);
         const block = self.filling.?;
         const blocks = &self.deps.sessions.log.frames;
@@ -826,8 +872,15 @@ pub const Preparing = struct {
         self.reads.add(landed_count);
         // Before the block goes back, so the tick knows of every frame in it by then.
         self.land(landed[0..landed_count]);
+        self.deal(landed_count + self.parked_count - parked);
         if (full) self.seal();
         return true;
+    }
+
+    /// So many asks were answered or parked, which the tick may ask for as many as again.
+    fn deal(self: *Preparing, count: usize) void {
+        _ = self.queued.fetchSub(count, .monotonic);
+        _ = self.dealt.fetchAdd(count, .monotonic);
     }
 
     /// What whoever chooses must know of a frame, and what floods learn from it.

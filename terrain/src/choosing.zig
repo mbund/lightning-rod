@@ -24,8 +24,9 @@ pub const flight_min = 2 * 64;
 /// Ticks from asking for a column until it is sent: asked at a tick's end, read during the next and
 /// sent at the start of the one after, with one to spare.
 const landing_ticks = 3;
-/// Slots a player may have: those in flight, and as many it turned away from that land still.
-const slots_a_player = 2 * flight_min;
+/// Slots a player may have: those in flight. Those it turned away from are free in a tick or two, as
+/// no more is asked for than is read by then.
+const slots_a_player = flight_min;
 
 pub const Rate = enum { client, unlimited };
 
@@ -179,6 +180,8 @@ pub const Choosing = struct {
     slots_used: u32 = 0,
     slots_free: []u32,
     slots_free_count: usize = 0,
+    /// Slots asked for and not answered that nobody waits for any more.
+    given_up: usize = 0,
     /// Whether anyone waits for a slot still, as whoever fills it reads it.
     needed: []std.atomic.Value(bool),
 
@@ -452,7 +455,7 @@ pub const Choosing = struct {
         if (any(waiting)) return;
         // Whoever fills it may skip it from now on. It is given again once it is answered.
         self.needed[slot].store(false, .release);
-        if (self.slots[slot].landed) self.release(slot);
+        if (self.slots[slot].landed) self.release(slot) else self.given_up += 1;
     }
 
     fn release(self: *Choosing, slot: u32) void {
@@ -613,24 +616,31 @@ pub const Choosing = struct {
     // Asking and landing.
 
     /// Asks for what is wanted, the nearest first, as far ahead as a client takes until an answer
-    /// lands. More wanted than that costs nothing until some of it was sent. With no room for more
-    /// frames, none is asked for whoever stopped answering.
-    pub fn ask(self: *Choosing, room: bool) void {
+    /// lands, and `most` in all, shared among those who lack some. More wanted than that costs nothing
+    /// until some of it was sent. With no room for more frames, none is asked for whoever stopped
+    /// answering.
+    pub fn ask(self: *Choosing, room: bool, most: usize) void {
         // One sent all that is ready has a share of what may be on its way.
         const share: u32 = @intCast(@max(flight_min, self.slots.len / 2 / @max(1, self.asking.count())));
+        var lacking: usize = 0;
+        var asking = self.asking.iterator(.{});
+        while (asking.next()) |player| lacking += @intFromBool(self.lacks(player, room, share));
+        const last = @min(self.asks.len, self.ask_count + most);
         const first = self.turns.want;
-        // Slots are given in turn from whoever found none.
+        // Asks and slots are given in turn from whoever found none.
         for (0..self.places.len) |offset| {
             const player = (first + offset) % self.places.len;
-            if (!self.asking.isSet(player) or (!room and self.senders[player].stalled())) continue;
+            if (!self.asking.isSet(player) or !self.lacks(player, room, share)) continue;
+            const until = self.ask_count + (last - self.ask_count + lacking - 1) / lacking;
+            lacking -= 1;
             const center = self.places[player].?.center;
-            const flight = if (self.config.rate == .unlimited) share else self.senders[player].ahead();
+            const flight = self.flightOf(player, share);
             for (self.bitsOf(self.wanted, player), 0..) |*word, at| {
                 while (word.* != 0) : (word.* &= word.* - 1) {
-                    if (self.in_flight[player] >= flight) break;
+                    if (self.in_flight[player] >= flight or (self.ask_count == until and until != last)) break;
                     const rank = at * 64 + @ctz(word.*);
-                    // With every slot on its way they go on once some have landed.
-                    if (!self.take(player, self.order.at(center, rank), rank)) {
+                    // With every slot on its way, or as many asked for as may be, they go on next tick.
+                    if (self.ask_count == last or !self.take(player, self.order.at(center, rank), rank)) {
                         self.turns.want = player;
                         return;
                     }
@@ -639,6 +649,16 @@ pub const Choosing = struct {
             } else self.asking.unset(player);
         }
         self.turns.want = 0;
+    }
+
+    /// The most columns that may be on their way to a player.
+    fn flightOf(self: *const Choosing, player: usize, share: u32) u32 {
+        return if (self.config.rate == .unlimited) share else self.senders[player].ahead();
+    }
+
+    /// Whether more may be asked for for a player.
+    fn lacks(self: *const Choosing, player: usize, room: bool, share: u32) bool {
+        return self.in_flight[player] < self.flightOf(player, share) and (room or !self.senders[player].stalled());
     }
 
     /// Has a player wait for a column, asked for if nobody else did. False without a slot.
@@ -660,7 +680,7 @@ pub const Choosing = struct {
             self.row_slots[row] = slot;
             self.asks[self.ask_count] = slot;
             self.ask_count += 1;
-        }
+        } else if (!any(self.waitersOf(slot))) self.given_up -= 1;
         self.needed[slot].store(true, .release);
         set(self.waitersOf(slot), player);
         set(self.bitsOf(self.held, player), cell);
@@ -678,7 +698,10 @@ pub const Choosing = struct {
         const entry = &self.slots[slot];
         assert(!entry.landed);
         const waiting = self.waitersOf(slot);
-        if (!any(waiting)) return self.release(slot);
+        if (!any(waiting)) {
+            self.given_up -= 1;
+            return self.release(slot);
+        }
         if (!frame) return self.askAgain(slot, entry.lit);
         entry.landed = true;
         for (waiting, 0..) |word, at| {
@@ -952,7 +975,8 @@ test "players who move, turn and come anew end with every column they see, and n
             const room = quiet or random.uintLessThan(u8, 8) != 0;
             if (!room) choosing.letGoStalled();
             choosing.recycle();
-            choosing.ask(room);
+            // Now and then few may be asked for.
+            choosing.ask(room, if (quiet or random.boolean()) choosing.slots.len else random.uintLessThan(usize, 8));
             try asked.appendSlice(allocator, choosing.asks[0..choosing.ask_count]);
             choosing.ask_count = 0;
             var kept: usize = 0;
@@ -1015,5 +1039,6 @@ test "players who move, turn and come anew end with every column they see, and n
             }
         }
         try std.testing.expectEqual(choosing.slots_used, choosing.slots_free_count);
+        try std.testing.expectEqual(0, choosing.given_up);
     }
 }

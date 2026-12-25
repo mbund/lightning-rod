@@ -22,11 +22,13 @@ const Eye = @import("floods.zig").Eye;
 const Lighting = @import("lighting.zig").Lighting;
 
 const Preparing = preparing.Preparing;
+const Choosing = @import("choosing.zig").Choosing;
+const Place = @import("choosing.zig").Place;
 const DeterministicIo = storage.system.DeterministicIo;
 const sections = 8;
 const view_radius = 2;
-/// Two batches read at once, and a few more.
-const slots = 2 * Lighting.delivery_batch_max + 4;
+/// More than two batches read at once.
+const slots = Choosing.slotCount(1);
 const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
 
 /// Nothing is sent in these tests.
@@ -206,18 +208,23 @@ const Fixture = struct {
         while (self.lent < Preparing.lent_max) : (self.lent += 1) self.preparing.lend(self.service.reserveFrames(Preparing.blockBytes(self.preparing.deps.blocks)).?);
     }
 
-    /// What the tick takes, its frames let go of. How many of them hold a column.
-    fn take(self: *Fixture) usize {
+    /// The slots the tick takes, their frames let go of.
+    fn collect(self: *Fixture) []const u32 {
         var sealed: [Preparing.lent_max]*sessions.parcel.Block = undefined;
         const taken = self.preparing.take(&self.landed, &sealed, self.answers, &self.answered);
-        var ready: usize = 0;
-        for (taken.landed) |slot| {
-            ready += @intFromBool(self.preparing.frames[slot].state == .ready);
-            self.preparing.wanted[slot].store(false, .release);
-        }
         self.service.letGoOf(taken.sealed);
         self.lent -= taken.sealed.len;
         self.lend();
+        return taken.landed;
+    }
+
+    /// Takes them for nobody any more. How many hold a column.
+    fn take(self: *Fixture) usize {
+        var ready: usize = 0;
+        for (self.collect()) |slot| {
+            ready += @intFromBool(self.preparing.frames[slot].state == .ready);
+            self.preparing.wanted[slot].store(false, .release);
+        }
         return ready;
     }
 
@@ -425,6 +432,103 @@ test "a frame there is is handed over before the next tick, though batches befor
     while (try fixture.preparing.prepare()) passes += 1;
     try std.testing.expect(passes >= 3);
     try std.testing.expectEqual(@as(usize, 1), fixture.take());
+}
+
+/// A tick's side of a fixture as `Streaming` has it, for a player who holds nothing back.
+const Player = struct {
+    const radius = 5;
+
+    fixture: *Fixture,
+    choosing: Choosing,
+    asks: [slots]preparing.Ask = undefined,
+    /// Frames that landed while it wanted them.
+    came: usize = 0,
+
+    fn init(fixture: *Fixture) !Player {
+        const allocator = fixture.arena.allocator();
+        return .{ .fixture = fixture, .choosing = try .init(allocator, .{ .players = 1, .radius = radius, .tile_side = 4, .rate = .unlimited }, try Preparing.initAnswers(allocator, 1, radius), fixture.preparing.wanted) };
+    }
+
+    fn stand(self: *Player, x: i32, z: i32) void {
+        const place: Place = .{ .world = self.fixture.world, .center = .{ .x = x, .z = z }, .radius = radius, .count = sections, .eye = .{ x, 5, z }, .point = .{ x * 16, 80, z * 16 }, .hides = false };
+        self.choosing.placed(0, place, self.choosing.targets[0] == null, 0);
+        self.fixture.preparing.look(&.{0}, &.{.{ .world = place.world, .point = place.point, .center = place.center, .radius = radius, .there = true, .hides = false }}, &.{false});
+    }
+
+    fn tick(self: *Player) !void {
+        const choosing = &self.choosing;
+        const prepared = &self.fixture.preparing;
+        for (self.fixture.collect()) |slot| {
+            const ready = prepared.frames[slot].state == .ready;
+            self.came += @intFromBool(ready and prepared.wanted[slot].load(.monotonic));
+            choosing.land(slot, ready);
+        }
+        const sender = &choosing.senders[0];
+        sender.pace(sender.acknowledged +% sender.waiting, 64, .unlimited);
+        const list = choosing.list(slots);
+        for (list) |choice| choosing.wentOut(choice, .{ .visible = 0xff, .disclosed = 0xff, .biomes = 0xff, .truthful = 0, .painted = 0 });
+        if (list.len != 0) sender.sent(@intCast(list.len));
+        choosing.recycle();
+        choosing.follow();
+        choosing.recycle();
+        choosing.ask(true, prepared.takesMore(choosing.given_up));
+        for (choosing.asks[0..choosing.ask_count], self.asks[0..choosing.ask_count]) |slot, *ask| {
+            const column = choosing.slots[slot].column;
+            ask.* = .{ .slot = slot, .world = column.world, .x = column.x, .z = column.z, .player = 0, .lit = false };
+        }
+        prepared.tell(self.asks[0..choosing.ask_count]);
+        choosing.ask_count = 0;
+        try self.fixture.tick();
+    }
+
+    /// Slots of columns nobody wants.
+    fn idle(self: *const Player) usize {
+        return self.choosing.slots_used - self.choosing.slots_free_count - self.choosing.in_flight[0];
+    }
+
+    fn settle(self: *Player) !void {
+        for (0..512) |_| {
+            try self.tick();
+            try self.fixture.step();
+            if (self.choosing.settled(0)) return;
+        }
+        return error.NeverSettled;
+    }
+};
+
+test "a player who goes elsewhere has what it wants there at the pace frames are read, however slow" {
+    const read_max = Lighting.delivery_batch_max;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var player: Player = try .init(&fixture);
+    for ([_]i32{ 0, 100 }) |x| {
+        player.stand(x, 0);
+        try player.settle();
+    }
+    // Their frames are kept from here on. It goes away long before all it wants is read, as a pass
+    // comes every few ticks alone.
+    for (0..12) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        player.stand(if (round % 2 == 0) 0 else 100, 0);
+        for (0..4) |_| try player.tick();
+        player.came = 0;
+        _ = try fixture.preparing.prepare();
+        // It stands there as they land.
+        try player.tick();
+        try std.testing.expectEqual(read_max, player.came);
+    }
+    // Land nobody made: the tiles of what it left are not made, and hold nothing up.
+    for (0..12) |round| {
+        errdefer std.debug.print("new land, round {d}, {d} slots of nobody\n", .{ round, player.idle() });
+        player.stand(if (round % 2 == 0) 200 else 300, 0);
+        for (0..4) |_| try player.tick();
+        try fixture.step();
+        try player.tick();
+        try std.testing.expect(player.idle() <= 2 * read_max);
+    }
+    try player.settle();
+    try std.testing.expectEqual(0, player.idle());
 }
 
 test "a frame of handed light is had before the next tick, and asked for again if none is made of it" {
