@@ -160,3 +160,78 @@ test "a failed plugin save cannot publish an earlier plugin's staged pages" {
     try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &page }});
     for (page) |byte| try std.testing.expectEqual(@as(u8, 1), byte);
 }
+
+/// Commits nothing, as a keeper on another thread takes a tick's commit and nobody waits for it.
+const Handed = struct {
+    tick: u64 = 0,
+
+    fn owned(_: *anyopaque) bool {
+        return false;
+    }
+    fn commit(context: *anyopaque, tick: u64) storage.Error!storage.CommitId {
+        const self: *Handed = @ptrCast(@alignCast(context));
+        self.tick = tick;
+        return @fromBackingInt(@intCast(tick));
+    }
+    fn wait(_: *anyopaque, _: storage.CommitId, _: ?std.Io.Clock.Timestamp) storage.Error!void {}
+    fn state(context: *anyopaque) storage.Journal.State {
+        const self: *Handed = @ptrCast(@alignCast(context));
+        return .{ .tick = self.tick, .durable = self.tick, .commits = self.tick, .written = true };
+    }
+};
+const SpaceSave = struct {
+    pub const id = "test:space_save";
+    pub const Configuration = struct {};
+    saved_in: ?storage.Space = null,
+
+    pub fn init(allocator: std.mem.Allocator) !*SpaceSave {
+        const self = try allocator.create(SpaceSave);
+        self.* = .{};
+        return self;
+    }
+    pub fn checkpoint(self: *SpaceSave, space: storage.Space) !void {
+        self.saved_in = space;
+    }
+};
+
+test "a tick ends while another thread writes pages of the store" {
+    var database = try Database.init();
+    defer database.deinit();
+    const plugins = .{ lightning_rod.plugin.configured(Probe, .{}), lightning_rod.plugin.configured(SpaceSave, .{}) };
+    const Simulation = lightning_rod.Simulation(@TypeOf(plugins));
+    const simulation = try Simulation.init(std.testing.allocator, database.store.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
+    defer simulation.deinit(std.testing.allocator);
+    try simulation.initialize(plugins, .{});
+    const saving = simulation.get(SpaceSave);
+
+    var handed: Handed = .{};
+    const journal: storage.Journal = .{ .context = &handed, .owned = Handed.owned, .commit = Handed.commit, .wait = Handed.wait, .state = Handed.state };
+    database.store.journal = &journal;
+    // As while the keeper's write is with the disk: the store's lock is free, its writer is not.
+    database.store.writer = std.math.maxInt(std.Thread.Id);
+    const Ticking = struct {
+        simulation: *Simulation,
+        ended: std.Io.Event = .unset,
+        result: anyerror!void = {},
+
+        fn run(self: *@This()) void {
+            self.result = self.simulation.tick(.{ .milliseconds = 0 });
+            self.ended.set(std.testing.io);
+        }
+    };
+    var ticking: Ticking = .{ .simulation = simulation };
+    const thread = try std.Thread.spawn(.{}, Ticking.run, .{&ticking});
+    const waited = ticking.ended.waitTimeout(std.testing.io, .{ .deadline = deadline() });
+    // Gone before anything is expected, so a tick that did wait ends too.
+    database.store.mutex.lockUncancelable(database.store.io);
+    database.store.writer = 0;
+    database.store.writer_available.broadcast(database.store.io);
+    database.store.mutex.unlock(database.store.io);
+    thread.join();
+    database.store.journal = null;
+    try simulation.unload(deadline());
+    try waited;
+    try ticking.result;
+    try std.testing.expectEqual(@as(u64, 1), handed.tick);
+    try std.testing.expectEqual((try database.store.openSpace(SpaceSave.id)).id, saving.saved_in.?.id);
+}

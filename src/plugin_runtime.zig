@@ -15,7 +15,7 @@ pub const Instruments = struct {
     temporary_bytes: metrics.Gauge,
 };
 
-pub fn initialize(comptime reserve: bool, instances: anytype, selections: @TypeOf(instances.*).selections, allocator: *PluginAllocator, registry: *metrics.Registry, instruments: []Instruments, io: std.Io, transaction: storage.Transaction, environment: anytype) !void {
+pub fn initialize(comptime reserve: bool, instances: anytype, selections: @TypeOf(instances.*).selections, allocator: *PluginAllocator, registry: *metrics.Registry, instruments: []Instruments, spaces: []storage.Space, io: std.Io, transaction: storage.Transaction, environment: anytype) !void {
     const Selections = @TypeOf(instances.*).selections;
     assert(instances.initialized == 0);
 
@@ -30,6 +30,8 @@ pub fn initialize(comptime reserve: bool, instances: anytype, selections: @TypeO
             .persistent_bytes = try registry.gauge(.{ .namespace = Plugin.id, .name = "persistent_memory", .description = "Plugin permanent allocations", .unit = .bytes }),
             .temporary_bytes = try registry.gauge(.{ .namespace = Plugin.id, .name = "temporary_memory", .description = "Plugin tick scratch allocations", .unit = .bytes }),
         };
+        // Kept for every checkpoint: opening one waits for whoever writes pages of the store.
+        if (comptime savesInSpace(Plugin)) spaces[index] = try transaction.openSpace(Plugin.id);
         allocator.beginPlugin(index);
         defer allocator.endPlugin();
         const timing = instruments[index].initialization.start();
@@ -59,7 +61,7 @@ pub fn stopReason(instances: anytype) ?anyerror {
     return null;
 }
 
-pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io, transaction: storage.Transaction) !void {
+pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io) !void {
     const Selections = @TypeOf(instances.*).selections;
     assert(instances.initialized == selection.selectedCount(Selections));
 
@@ -74,7 +76,7 @@ pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instr
             args[0] = instances.get(Plugin);
 
             inline for (@typeInfo(@TypeOf(Plugin.tick)).@"fn".param_types[1..], 1..) |parameter, argument| {
-                args[argument] = if (parameter == std.Io) io else if (parameter == storage.Space) try transaction.openSpace(Plugin.id) else if (parameter == std.mem.Allocator) temporary.allocator() else @compileError("unsupported tick parameter in plugin " ++ Plugin.id);
+                args[argument] = if (parameter == std.Io) io else if (parameter == std.mem.Allocator) temporary.allocator() else @compileError("unsupported tick parameter in plugin " ++ Plugin.id);
             }
 
             const result = @call(.never_inline, Plugin.tick, args);
@@ -85,9 +87,17 @@ pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instr
     }
 }
 
+/// Whether a plugin's checkpoint takes the space it saves in.
+fn savesInSpace(comptime Plugin: type) bool {
+    if (!@hasDecl(Plugin, "checkpoint")) return false;
+    return for (@typeInfo(@TypeOf(Plugin.checkpoint)).@"fn".param_types) |parameter| {
+        if (parameter == storage.Space) break true;
+    } else false;
+}
+
 /// Scratch allocations expire when each plugin's checkpoint returns. A checkpoint may take why it
 /// is taken.
-pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io, transaction: storage.Transaction, why: lifecycle.Checkpoint) !void {
+pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, spaces: []const storage.Space, io: std.Io, why: lifecycle.Checkpoint) !void {
     const Selections = @TypeOf(instances.*).selections;
     defer temporary.reset();
 
@@ -102,7 +112,7 @@ pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator,
             args[0] = instances.get(Plugin);
 
             inline for (@typeInfo(@TypeOf(Plugin.checkpoint)).@"fn".param_types[1..], 1..) |parameter, argument| {
-                args[argument] = if (parameter == std.Io) io else if (parameter == storage.Space) try transaction.openSpace(Plugin.id) else if (parameter == std.mem.Allocator) temporary.allocator() else if (parameter == lifecycle.Checkpoint) why else @compileError("unsupported checkpoint parameter in plugin " ++ Plugin.id);
+                args[argument] = if (parameter == std.Io) io else if (parameter == storage.Space) spaces[index] else if (parameter == std.mem.Allocator) temporary.allocator() else if (parameter == lifecycle.Checkpoint) why else @compileError("unsupported checkpoint parameter in plugin " ++ Plugin.id);
             }
 
             const result = @call(.never_inline, Plugin.checkpoint, args);

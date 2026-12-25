@@ -98,6 +98,8 @@ pub fn Simulation(comptime Selections: type) type {
         closing: lifecycle.Closing = undefined,
         closing_slots: [closing_tokens]std.atomic.Value(bool) = undefined,
         plugin_bytes: [count]u64 = @splat(0),
+        /// Where each plugin whose checkpoint takes a space saves.
+        plugin_spaces: [count]storage.Space = undefined,
         /// What plugins hash their state into, and the generators they draw from: both reach
         /// them through the environment, as the tick's wall time does.
         digests: *Digests,
@@ -191,7 +193,7 @@ pub fn Simulation(comptime Selections: type) type {
             errdefer self.state = .failed;
             const transaction = self.transaction;
             errdefer transaction.fail();
-            try runtime.initialize(reserve_only, &self.instances, selections, &self.permanent, &self.metrics, &self.plugin_metrics, self.io, transaction, plugin.environment(.{
+            try runtime.initialize(reserve_only, &self.instances, selections, &self.permanent, &self.metrics, &self.plugin_metrics, &self.plugin_spaces, self.io, transaction, plugin.environment(.{
                 .persistence = self.storage,
                 .digests = self.digests,
                 .generators = self.generators,
@@ -243,7 +245,7 @@ pub fn Simulation(comptime Selections: type) type {
             if (self.boundary) |boundary| boundary.begin(boundary.context, self.inputs);
             var tick_finished = false;
             defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
-            try runtime.tick(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
+            try runtime.tick(&self.instances, &self.temporary, &self.plugin_metrics, self.io);
             try transaction.progress();
             self.completed_tick = next_tick;
             try self.inputs.finish();
@@ -310,7 +312,6 @@ pub fn Simulation(comptime Selections: type) type {
         }
 
         fn serialize(self: *Self, completed: u64, why: lifecycle.Checkpoint) !void {
-            const transaction = self.transaction;
             const duration = self.checkpoint_duration.start();
             defer duration.end();
             const cpu = self.checkpoint_cpu.start();
@@ -318,7 +319,7 @@ pub fn Simulation(comptime Selections: type) type {
             // A checkpoint only writes: the state is as it was.
             var before: Digests.Snapshot = undefined;
             if (self.verify) try self.digests.take(&before);
-            try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction, why);
+            try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, &self.plugin_spaces, self.io, why);
             if (self.verify) if (try self.digests.differing(&before)) |part| std.debug.panic("a checkpoint changed the simulation's {s}", .{part});
             if (self.scope) |scope| try scope.setTick(completed);
         }
