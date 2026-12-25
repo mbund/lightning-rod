@@ -146,6 +146,8 @@ pub const Choosing = struct {
     places: []?Place,
     /// They came anew since their columns last followed: their client holds nothing.
     anew: []bool,
+    /// They were sent a column since they came.
+    begun: []bool,
     senders: []Sender,
     answers: []Answer,
     in_flight: []u32,
@@ -236,6 +238,7 @@ pub const Choosing = struct {
             .targets = try filled(?Place, allocator, players, null),
             .places = try filled(?Place, allocator, players, null),
             .anew = try filled(bool, allocator, players, false),
+            .begun = try filled(bool, allocator, players, false),
             .senders = try filled(Sender, allocator, players, .{}),
             .answers = answers,
             .in_flight = try filled(u32, allocator, players, 0),
@@ -349,7 +352,9 @@ pub const Choosing = struct {
         if (place) |to| assert(to.radius >= 0 and to.radius <= self.config.radius and to.count > 0);
         self.targets[player] = place;
         self.anew[player] = self.anew[player] or anew;
-        if (anew) self.senders[player] = .{ .acknowledged = received };
+        if (!anew) return;
+        self.begun[player] = false;
+        self.senders[player] = .{ .acknowledged = received };
     }
 
     /// Everybody's columns follow them, in turn, as many as one tick takes. What was sent of the
@@ -775,9 +780,11 @@ pub const Choosing = struct {
             if (!self.due.isSet(player)) continue;
             const place = self.places[player].?;
             var left = self.senders[player].grant;
-            // Clients wait on their loading screen for the column they stand in, and one with no
-            // column has no biome to fill hidden sections with: the first is the one it stands in.
-            if (self.delivered[player] == 0) left = @min(left, 1);
+            // Clients wait on their loading screen for the column they stand in, and one sent none yet
+            // has no biome to fill hidden sections with: the first is the one it stands in. Whoever
+            // left all it was sent behind takes what is there, however fast it goes on.
+            const begun = self.begun[player];
+            if (!begun) left = @min(left, 1);
             var some = false;
             scan: for (self.bitsOf(self.ready, player), 0..) |word, at| {
                 var bits = word;
@@ -785,7 +792,7 @@ pub const Choosing = struct {
                     some = true;
                     if (left == 0) break :scan;
                     const rank = at * 64 + @ctz(bits);
-                    if (self.delivered[player] == 0 and rank != 0) break :scan;
+                    if (!begun and rank != 0) break :scan;
                     const position = self.order.at(place.center, rank);
                     // Vanilla sends a column once: none goes before what is seen of it is known.
                     if (!self.decided(player, place, position)) continue;
@@ -811,6 +818,7 @@ pub const Choosing = struct {
         const player = choice.player;
         const all = self.places[player].?.all();
         const column = player * self.grid.columns + choice.cell;
+        self.begun[player] = true;
         unset(self.bitsOf(self.held, player), choice.cell);
         unset(self.bitsOf(self.ready, player), choice.rank);
         self.in_flight[player] -= 1;
@@ -913,6 +921,37 @@ test "a sender takes a batch a tick as vanilla's does, and stops at ten unanswer
     try std.testing.expectEqual(0, sender.grant);
 }
 
+test "the first column a client is sent is the one it stands in, and who outran all it had takes what is there" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const needed = try allocator.alloc(std.atomic.Value(bool), Choosing.slotCount(1));
+    @memset(needed, .init(false));
+    var answers = [_]Answer{.{ .masks = &.{}, .frontier = &.{}, .decided = .{} }};
+    var choosing: Choosing = try .init(allocator, .{ .players = 1, .radius = 2, .tile_side = 4, .rate = .unlimited }, &answers, needed);
+    for ([_]bool{ true, false }, [_]i32{ 0, 100 }) |anew, x| {
+        choosing.placed(0, .{ .world = 0, .center = .{ .x = x, .z = 0 }, .radius = 2, .count = 8, .eye = .{ x, 5, 0 }, .point = .{ x * 16, 80, 0 }, .hides = false }, anew, 0);
+        choosing.follow();
+        choosing.recycle();
+        choosing.ask(true, choosing.slots.len);
+        const asked = choosing.asks[0..choosing.ask_count];
+        choosing.ask_count = 0;
+        try std.testing.expect(asked.len > 2);
+        // All but the nearest are there.
+        for (asked[1..]) |slot| choosing.land(slot, true);
+        const sender = &choosing.senders[0];
+        sender.pace(sender.acknowledged +% sender.waiting, 64, .unlimited);
+        try std.testing.expectEqual(if (anew) 0 else asked.len - 1, choosing.list(choosing.choices.len).len);
+        choosing.land(asked[0], true);
+        const list = choosing.list(choosing.choices.len);
+        try std.testing.expectEqual(if (anew) 1 else asked.len, list.len);
+        try std.testing.expectEqual(Position{ .x = x, .z = 0 }, list[0].at);
+        for (list) |choice| choosing.wentOut(choice, .{ .visible = 0xff, .disclosed = 0xff, .biomes = 0xff, .truthful = 0, .painted = 0 });
+        sender.sent(@intCast(list.len));
+        choosing.recycle();
+    }
+}
+
 test "players who move, turn and come anew end with every column they see, and nothing else" {
     const players = 5;
     const radius = 4;
@@ -1000,7 +1039,7 @@ test "players who move, turn and come anew end with every column they see, and n
             var sizes: [players]u32 = @splat(0);
             for (choosing.list(if (quiet) choosing.choices.len else random.uintLessThan(usize, 40))) |choice| {
                 // Of where its columns are, as a player may follow a tick after it moved.
-                if (choosing.delivered[choice.player] == 0) try std.testing.expectEqual(choosing.places[choice.player].?.center, choice.at);
+                if (!choosing.begun[choice.player]) try std.testing.expectEqual(choosing.places[choice.player].?.center, choice.at);
                 const seen = choosing.seenIn(choice.player, choice.at);
                 try clients[choice.player].put(allocator, choice.at, seen);
                 choosing.wentOut(choice, .{ .visible = seen, .disclosed = seen, .biomes = seen, .truthful = 0, .painted = 0 });
