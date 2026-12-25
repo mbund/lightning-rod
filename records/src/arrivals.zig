@@ -2,7 +2,7 @@
 //!
 //! The tick asks for a subject and goes on. The ask goes to the keeper behind every row handed over
 //! before it, so its answer holds each of those, and may hold some written after. The keeper reads
-//! each table's rows that begin with the subject, many subjects in one pass over a table. They lie in
+//! each table's rows that begin with the subject, many subjects and all tables in one pass. They lie in
 //! a ring until the tick that takes them ends. Asks are answered and taken in the order they were
 //! made.
 //!
@@ -138,6 +138,10 @@ pub const Arrivals = struct {
     laid_count: usize = 0,
     sources: [sources_max]Source = undefined,
     sources_count: usize = 0,
+    /// The keeper's: what a pass reads, and the pages it goes to at one level and the next.
+    under: []Table.Under,
+    prefixes: []Prefix,
+    places: [2][]Table.Place,
 
     /// The tick's: how many were asked for, and how many a tick has taken.
     asked: u64 = 0,
@@ -153,6 +157,8 @@ pub const Arrivals = struct {
     pub fn init(allocator: std.mem.Allocator, asks: usize, bytes: usize) !Arrivals {
         assert(std.math.isPowerOfTwo(asks) and std.math.isPowerOfTwo(bytes) and bytes <= std.math.maxInt(u32));
         const buckets = try allocator.alloc(u32, asks);
+        const pass_max = sources_max * batch_max;
+        const places = Table.placesFor(pass_max, bytes, row_header + @sizeOf(u96));
         @memset(buckets, none);
         return .{
             .allocator = allocator,
@@ -162,6 +168,9 @@ pub const Arrivals = struct {
             .buckets = buckets,
             .since = try Ring.places(allocator, since_bytes),
             .laid = try Reserved(u64).places(allocator, since_bytes / @sizeOf(Since)),
+            .under = try Reserved(Table.Under).places(allocator, pass_max),
+            .prefixes = try Reserved(Prefix).places(allocator, pass_max),
+            .places = .{ try Reserved(Table.Place).places(allocator, places), try Reserved(Table.Place).places(allocator, places) },
         };
     }
 
@@ -172,6 +181,9 @@ pub const Arrivals = struct {
         self.allocator.free(self.buckets);
         Ring.release(self.allocator, self.since);
         Reserved(u64).release(self.allocator, self.laid);
+        Reserved(Table.Under).release(self.allocator, self.under);
+        Reserved(Prefix).release(self.allocator, self.prefixes);
+        for (self.places) |places| Reserved(Table.Place).release(self.allocator, places);
     }
 
     /// The table's rows come with their subject from here on, those of each lead apart. While the
@@ -528,22 +540,25 @@ pub const Arrivals = struct {
     /// False once a row does not fit.
     fn read(self: *Arrivals, from: u64, count: usize, floor: u64) storage.Error!bool {
         const begin = self.write;
-        for (from..from + count) |number| self.slot(number).begin = begin;
+        for (from..from + count) |number| {
+            const asked = self.slot(number);
+            asked.begin = begin;
+            @memset(asked.spans[0..self.sources_count], .{});
+        }
         for (self.sources[0..self.sources_count], 0..) |source, index| {
-            var sorted: [batch_max]Prefix = undefined;
-            for (sorted[0..count], from..) |*prefix, number| {
+            const sorted = self.prefixes[index * count ..][0..count];
+            for (sorted, from..) |*prefix, number| {
                 const lead: usize = @intFromBool(source.lead != null);
                 if (source.lead) |byte| prefix.bytes[0] = byte;
                 prefix.len = @intCast(lead + source.subject.write(self.slot(number).subject, prefix.bytes[lead..][0..16]).len);
                 prefix.ask = self.slot(number);
             }
-            std.mem.sortUnstable(Prefix, sorted[0..count], {}, Prefix.lessThan);
-            var prefixes: [batch_max][]const u8 = undefined;
-            for (prefixes[0..count], sorted[0..count]) |*prefix, *whole| prefix.* = whole.bytes[0..whole.len];
-            var output: Output = .{ .arrivals = self, .sorted = sorted[0..count], .source = index, .begin = begin, .floor = floor };
-            if (!try source.table.rowsUnder(prefixes[0..count], .{ .context = &output, .begin = Output.beginPrefix, .row = Output.row })) return false;
-            output.end();
+            std.mem.sortUnstable(Prefix, sorted, {}, Prefix.lessThan);
+            for (self.under[index * count ..][0..count], sorted) |*one, *prefix| one.* = .{ .table = source.table, .prefix = prefix.bytes[0..prefix.len] };
         }
+        var output: Output = .{ .arrivals = self, .count = count, .begin = begin, .floor = floor };
+        if (!try Table.rowsUnder(self.under[0 .. self.sources_count * count], self.places, .{ .context = &output, .row = Output.row })) return false;
+        output.end();
         return true;
     }
 
@@ -557,31 +572,29 @@ pub const Arrivals = struct {
         }
     };
 
-    /// Takes the rows of one source, those of each subject in one piece of the ring.
+    /// Takes the rows of a pass, those of each subject and source in one piece of the ring.
     const Output = struct {
         arrivals: *Arrivals,
-        sorted: []const Prefix,
-        source: usize,
+        /// Subjects in the pass.
+        count: usize,
         begin: u64,
         floor: u64,
-        /// The subject whose rows come now.
+        /// The prefix whose rows come now.
         at: ?usize = null,
         from: u64 = 0,
 
-        fn beginPrefix(context: *anyopaque, index: usize) void {
-            const self: *Output = @ptrCast(@alignCast(context));
-            self.end();
-            self.at = index;
-            self.from = self.arrivals.write;
-        }
-
         fn end(self: *Output) void {
             const at = self.at orelse return;
-            self.sorted[at].ask.spans[self.source] = .{ .from = @intCast(self.from - self.begin), .to = @intCast(self.arrivals.write - self.begin) };
+            self.arrivals.prefixes[at].ask.spans[at / self.count] = .{ .from = @intCast(self.from - self.begin), .to = @intCast(self.arrivals.write - self.begin) };
         }
 
-        fn row(context: *anyopaque, key: []const u8, value_len: usize) ?[]u8 {
+        fn row(context: *anyopaque, under: usize, key: []const u8, value_len: usize) ?[]u8 {
             const self: *Output = @ptrCast(@alignCast(context));
+            if (self.at != under) {
+                self.end();
+                self.at = under;
+                self.from = self.arrivals.write;
+            }
             return self.arrivals.makeRoom(self.floor, key, value_len);
         }
     };

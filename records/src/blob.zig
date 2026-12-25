@@ -6,8 +6,9 @@ pub const Index = [index_bytes]u8;
 
 /// Destinations and index scratch remain borrowed until flush returns.
 pub const ReadBatch = struct {
-    const Blob = struct { id: u64, destination: []u8, remaining: usize, offset: usize = 0 };
+    const Blob = struct { space: storage.SpaceId, id: u64, destination: []u8, remaining: usize, offset: usize = 0 };
 
+    /// Whose the pages appended from here on are: a batch may read those of several spaces of a store.
     space: storage.Space,
     indices: []Index,
     cache: storage.Read.Cache = .retain,
@@ -36,7 +37,7 @@ pub const ReadBatch = struct {
                 const value = self.blobs[at];
                 if (value.offset == value.destination.len) continue;
                 selected[count] = at;
-                self.reads[self.count] = .{ .id = @fromBackingInt(@intCast(value.id)), .destination = &indices[count] };
+                self.reads[self.count] = .{ .id = @fromBackingInt(@intCast(value.id)), .destination = &indices[count], .space = value.space };
                 self.count += 1;
                 count += 1;
             }
@@ -51,7 +52,7 @@ pub const ReadBatch = struct {
                 for (0..pages) |page| {
                     if (value.offset == value.destination.len) break;
                     const length = @min(value.destination.len - value.offset, storage.page_size);
-                    try self.append(@fromBackingInt(@intCast(std.mem.readInt(u64, index[24 + page * 8 ..][0..8], .little))), value.destination[value.offset..][0..length]);
+                    try self.appendOf(value.space, @fromBackingInt(@intCast(std.mem.readInt(u64, index[24 + page * 8 ..][0..8], .little))), value.destination[value.offset..][0..length]);
                     value.offset += length;
                 }
                 value.remaining -= @min(value.remaining, @as(usize, pages) * storage.page_size);
@@ -63,9 +64,13 @@ pub const ReadBatch = struct {
     }
 
     pub fn append(self: *ReadBatch, id: storage.PageId, destination: []u8) storage.Error!void {
+        return self.appendOf(self.space.id, id, destination);
+    }
+
+    fn appendOf(self: *ReadBatch, space: storage.SpaceId, id: storage.PageId, destination: []u8) storage.Error!void {
         std.debug.assert(destination.len <= storage.page_size);
         if (self.count == self.reads.len) try self.flushPages();
-        self.reads[self.count] = .{ .id = id, .destination = destination, .cache = self.cache };
+        self.reads[self.count] = .{ .id = id, .destination = destination, .cache = self.cache, .space = space };
         self.count += 1;
     }
 
@@ -79,7 +84,7 @@ pub const ReadBatch = struct {
         const count = @min(length, destination.len);
         if (count == 0) return 0;
         if (self.blob_count == self.indices.len) try self.flush();
-        self.blobs[self.blob_count] = .{ .id = @backingInt(root), .destination = destination[0..count], .remaining = length };
+        self.blobs[self.blob_count] = .{ .space = self.space.id, .id = @backingInt(root), .destination = destination[0..count], .remaining = length };
         self.blob_count += 1;
         return count;
     }

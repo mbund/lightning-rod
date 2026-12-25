@@ -23,6 +23,15 @@ pub const Read = struct {
     offset: u16 = 0,
     /// Streaming reads use existing cached pages without admitting misses.
     cache: Cache = .retain,
+    /// Whose page it is, where one batch reads those of several spaces of a store. None, which is no
+    /// space's number, for the space that reads.
+    space: SpaceId = none,
+
+    const none: SpaceId = @fromBackingInt(0);
+
+    fn owner(self: Read, reader: SpaceId) u32 {
+        return @backingInt(if (self.space == none) reader else self.space);
+    }
 
     fn assertIndependent(reads: []const Read) void {
         assert(reads.len <= batch_size);
@@ -1773,7 +1782,7 @@ pub const Store = struct {
             if (id == 0 or id >= self.metadata.pages or read.offset > page_size or read.destination.len > page_size - read.offset) return error.InvalidArgument;
             slot.* = self.resources.cache_index.get(.{ .token = self.cache_token, .id = id }) orelse return false;
             assert(self.cache[slot.*].loaded and self.cache[slot.*].id == id and self.cache[slot.*].token == self.cache_token);
-            if (format.get(u32, self.cache[slot.*].block(), 4) != @backingInt(space)) return error.Corrupt;
+            if (format.get(u32, self.cache[slot.*].block(), 4) != read.owner(space)) return error.Corrupt;
         }
         for (reads, slots[0..reads.len], 0..) |read, slot, index| {
             const entry = &self.cache[slot];
@@ -1934,14 +1943,15 @@ pub const Store = struct {
                 self.read_bytes.add(reading * format.block_size);
             }
             for (reads[begin..][0..count], blocks[0..count], verified[0..count], direct[0..count]) |read, block, valid, scattered| {
+                const owner = read.owner(space);
                 if (!valid) {
                     if (scattered) {
                         const prefix = block[0 .. 32 + @as(usize, read.offset)];
                         const suffix = block[prefix.len + read.destination.len ..];
-                        format.validateParts(prefix, read.destination, suffix, @backingInt(read.id), @backingInt(space)) catch return self.corruptPage(@backingInt(read.id));
-                    } else format.validate(block, @backingInt(read.id), @backingInt(space)) catch return self.corruptPage(@backingInt(read.id));
+                        format.validateParts(prefix, read.destination, suffix, @backingInt(read.id), owner) catch return self.corruptPage(@backingInt(read.id));
+                    } else format.validate(block, @backingInt(read.id), owner) catch return self.corruptPage(@backingInt(read.id));
                 }
-                if (format.get(u32, block, 4) != @backingInt(space)) return error.Corrupt;
+                if (format.get(u32, block, 4) != owner) return error.Corrupt;
             }
             for (slots[0..held]) |slot| {
                 const entry = &self.cache[slot.index];
@@ -1992,6 +2002,7 @@ pub const Store = struct {
             const count = @min(batch_size, reads.len - start);
             var reading: usize = 0;
             for (reads[start..][0..count], blocks[0..count], verified[0..count], 0..) |read, *destination, *valid, index| {
+                assert(read.space == Read.none);
                 const id = @backingInt(read.id);
                 if (id == 0 or id >= self.metadata.pages or read.offset > page_size or read.destination.len > page_size - read.offset) return error.InvalidArgument;
                 if (self.cached(id)) |hit| {

@@ -1604,48 +1604,101 @@ pub const Table = struct {
         return following;
     }
 
+    /// Rows asked for: those of a table whose key begins with `prefix`.
+    pub const Under = struct { table: Table, prefix: []const u8 };
+
+    /// A page rows asked for may be in: which of them, by index, and the page.
+    pub const Place = struct { under: u32, page: storage.PageId };
+
+    /// How many places a pass needs at most, for so many prefixes with that many bytes of rows. Of
+    /// the leaves one prefix goes over, those between the first and the last hold only rows of it.
+    pub fn placesFor(prefixes: usize, row_bytes: usize, row_bytes_min: usize) usize {
+        return 2 * prefixes + row_bytes / row_bytes_min;
+    }
+
     /// Takes the rows `rowsUnder` finds.
     pub const RowSink = struct {
         context: *anyopaque,
-        /// The rows under the prefix at an index come from here on, if there are any.
-        begin: *const fn (*anyopaque, index: usize) void,
-        /// Where a row's value goes, null for one there is no room for.
-        row: *const fn (*anyopaque, key: []const u8, value_len: usize) ?[]u8,
+        /// Where a row's value goes, null for one there is no room for. The rows under one prefix
+        /// come one after another in the order of their keys, those of one table in the order asked
+        /// for, and those of a table with fewer levels before those of one with more.
+        row: *const fn (*anyopaque, under: usize, key: []const u8, value_len: usize) ?[]u8,
     };
 
-    /// Every row whose key begins with one of `prefixes`, which are in order, in one pass over the
-    /// table: prefixes that lie together share the pages they are in. False once `sink` had no room.
-    pub fn rowsUnder(self: Table, prefixes: []const []const u8, sink: RowSink) storage.Error!bool {
-        assert(Keeper.of(self) == null);
-        const lease = self.resources.acquireRead(self.identity());
+    /// Every row under each of `under`, all of one store, prefixes of a table together and in order.
+    /// All of them go down their trees together: the pages of a level are read before any of the
+    /// next, `batch_size` in each submission, whatever tables they are of. False once `sink` or
+    /// `places` had no room.
+    pub fn rowsUnder(under: []const Under, places: [2][]Place, sink: RowSink) storage.Error!bool {
+        if (under.len == 0) return true;
+        const first = under[0].table;
+        const lease = first.resources.acquireRead(first.identity());
         defer lease.end();
-        const cells = &lease.workspace.cells;
-        const values = &lease.workspace.values;
-        values.begin(self.space, &lease.workspace.blob_indices, self.value_cache);
-        var page: storage.Page = undefined;
-        var node: Node = .{};
-        for (prefixes, 0..) |prefix, index| {
-            sink.begin(sink.context, index);
-            var at = node.lowerBound(prefix);
-            // Between two keys of the leaf at hand, it is in no other.
-            if (at == 0 or at == node.count) {
-                node = try self.leafAt(prefix, &page, cells) orelse continue;
-                at = node.lowerBound(prefix);
+        const workspace = lease.workspace;
+        const values = &workspace.values;
+        values.begin(first.space, &workspace.blob_indices, first.value_cache);
+        var wanted, var following = places;
+        var count: usize = 0;
+        var root: ?storage.PageId = null;
+        for (under, 0..) |*one, index| {
+            if (index == 0 or !std.meta.eql(one.table.identity(), under[index - 1].table.identity())) {
+                assert(Keeper.of(one.table) == null and one.table.space.store == first.space.store);
+                root = try one.table.getRoot();
             }
-            while (true) : (at += 1) {
-                if (at == node.count) {
-                    if (node.next == 0) break;
-                    node = try self.leafAfter(node, &page, cells);
-                    at = 0;
+            const page = root orelse continue;
+            if (count == wanted.len) return false;
+            wanted[count] = .{ .under = @intCast(index), .page = page };
+            count += 1;
+        }
+        var depth: usize = 0;
+        while (count != 0) : (depth += 1) {
+            if (depth == maximum_depth) return error.Corrupt;
+            var found: usize = 0;
+            var at: usize = 0;
+            while (at < count) {
+                // The next pages, each once: whoever wants the same one lies beside.
+                var reads: [storage.batch_size]storage.Read = undefined;
+                var ends: [storage.batch_size]usize = undefined;
+                var reading: usize = 0;
+                for (wanted[at..count], at + 1..) |place, end| {
+                    if (reading == 0 or reads[reading - 1].id != place.page) {
+                        if (reading == reads.len) break;
+                        reads[reading] = .{ .id = place.page, .destination = &workspace.pages[reading], .space = under[place.under].table.space.id };
+                        reading += 1;
+                    }
+                    ends[reading - 1] = end;
                 }
-                const cell = &node.cells[at];
-                if (!std.mem.startsWith(u8, cell.keySlice(), prefix)) break;
-                const destination = sink.row(sink.context, cell.keySlice(), cell.length) orelse {
-                    try values.flush();
-                    return false;
-                };
-                _ = try values.append(cell.view(), destination, false);
+                try first.space.readPages(reads[0..reading]);
+                for (workspace.pages[0..reading], ends[0..reading]) |*page, end| {
+                    const node = try Node.decode(page, &workspace.cells);
+                    if (node.count == 0) return error.Corrupt;
+                    for (wanted[at..end]) |place| {
+                        const one = &under[place.under];
+                        var next = node.lowerBound(one.prefix);
+                        if (node.branch) {
+                            // A child holds keys up to its own: past one with the prefix come more.
+                            next = @min(next, node.count - 1);
+                            while (true) : (next += 1) {
+                                if (found == following.len) return false;
+                                following[found] = .{ .under = place.under, .page = @fromBackingInt(@intCast(node.cells[next].reference)) };
+                                found += 1;
+                                if (next + 1 == node.count or !std.mem.startsWith(u8, node.cells[next].keySlice(), one.prefix)) break;
+                            }
+                        } else {
+                            values.data.space = one.table.space;
+                            values.data.cache = one.table.value_cache;
+                            while (next < node.count and std.mem.startsWith(u8, node.cells[next].keySlice(), one.prefix)) : (next += 1) {
+                                const cell = &node.cells[next];
+                                const destination = sink.row(sink.context, place.under, cell.keySlice(), cell.length) orelse return false;
+                                _ = try values.append(cell.view(), destination, false);
+                            }
+                        }
+                    }
+                    at = end;
+                }
             }
+            std.mem.swap([]Place, &wanted, &following);
+            count = found;
         }
         try values.flush();
         return true;

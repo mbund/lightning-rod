@@ -1,6 +1,7 @@
 const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
+const metrics = @import("metrics");
 const DeterministicIo = storage.system.DeterministicIo;
 const Arrivals = records.Arrivals;
 const Table = records.Table;
@@ -327,4 +328,80 @@ test "a column written every tick while it is asked for comes as soon as a quiet
     try std.testing.expectEqual(null, rows.next());
     var none = columns.rows(quiet, 0);
     try std.testing.expectEqual(null, none.next());
+}
+
+test "a pass over many tables reads each level of all their trees together" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 4 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var registry = try metrics.Registry.init(allocator, io, .{ .capacity = 64 });
+    defer registry.deinit();
+    // Hardly a page stays in memory, so what a pass goes to is read.
+    const pages = try storage.Resources.init(allocator, io, .{ .cache_pages = 2, .io_mode = .standard });
+    defer pages.deinit();
+    var store: storage.Store = try .init(allocator, io, .{ .path = "pass", .io_mode = .standard, .resources = pages, .metrics = &registry });
+    defer store.deinit();
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var arrivals: Arrivals = try .init(arena.allocator(), 64, 8 * 1024 * 1024);
+    const resources = try records.Resources.init(arena.allocator(), io, .{});
+    resources.arrivals[0] = &arrivals;
+
+    // Most subjects are not asked for, so that each one asked for lies in a leaf of its own.
+    const Rows = struct {
+        const between = 40;
+        const asked = 64;
+
+        fn count(table: usize, subject: usize) usize {
+            // One has rows over many leaves, and every seventh none.
+            if (subject == 5 * between and table == 3) return 400;
+            return if (subject % (7 * between) == 0) 0 else 1 + (table + subject) % 2;
+        }
+
+        fn length(table: usize, subject: usize, row: usize) usize {
+            // A few in pages of their own.
+            return if (subject % (9 * between) == 0 and row == 0) 9000 + table else 40 + row % 90;
+        }
+    };
+    var tables: [15]Table = undefined;
+    var arriving: [tables.len]records.Arriving = undefined;
+    const value = try arena.allocator().alloc(u8, 10000);
+    var writes: std.ArrayList(records.Write) = .empty;
+    for (&tables, &arriving, 0..) |*table, *rows, number| {
+        var name: [16]u8 = undefined;
+        table.* = .init(try store.openSpace(try std.fmt.bufPrint(&name, "table{d}", .{number})), resources);
+        rows.* = try arrivals.bring(table.*, .uuid_big, &.{null});
+        @memset(value, @intCast(number + 1));
+        writes.clearRetainingCapacity();
+        for (0..Rows.asked * Rows.between) |subject| for (0..Rows.count(number, subject)) |row| {
+            const key = plainKey(subject, @intCast(row));
+            try writes.append(arena.allocator(), .{ .key = try arena.allocator().dupe(u8, &key), .value = value[0..Rows.length(number, subject, row)] });
+        };
+        try table.putBatch(writes.items);
+    }
+
+    for (0..Rows.asked) |at| _ = arrivals.ask(at * Rows.between).?;
+    const batches = store.read_batches.value();
+    const read = store.read_pages.value();
+    try arrivals.send();
+    const submitted = store.read_batches.value() - batches;
+    const wanted = store.read_pages.value() - read;
+    // A level ends with a submission that may not be full, as do values in pages of their own.
+    const levels = 4;
+    try std.testing.expect(wanted > 64 * 8);
+    try std.testing.expect(submitted <= wanted / storage.batch_size + levels);
+
+    arrivals.take();
+    for (arriving, 0..) |rows, number| for (0..Rows.asked) |at| {
+        const subject = at * Rows.between;
+        var each = rows.rows(subject, 0);
+        for (0..Rows.count(number, subject)) |row| {
+            const found = each.next().?;
+            try std.testing.expectEqualSlices(u8, &plainKey(subject, @intCast(row)), found.key);
+            try std.testing.expectEqual(Value{ .length = Rows.length(number, subject, row), .byte = @intCast(number + 1) }, try valueOf(found.value));
+        }
+        try std.testing.expectEqual(null, each.next());
+    };
+    arrivals.release();
 }
