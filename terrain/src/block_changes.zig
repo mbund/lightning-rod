@@ -43,6 +43,8 @@ pub const BlockChanges = struct {
     /// Records sent, and section updates among the packets, each packet once whoever it went to.
     blocks: u64 = 0,
     sections: u64 = 0,
+    /// Masks added to the sections waiting to be sent, each found once.
+    entries: u64 = 0,
     acknowledgments: []Acknowledgment,
     targets: []sessions.Service.Target,
     delivered: []sessions.Service.Delivery,
@@ -56,7 +58,7 @@ pub const BlockChanges = struct {
         self.* = .{
             .deps = deps,
             .cursor = deps.world_blocks.changes.now(),
-            .pending = .{ .changed = try allocator.create([Pending.sections_max]Pending.Changed) },
+            .pending = try .init(allocator, deps.world_blocks.rows.len, world_blocks_module.arrivals.sections_max),
             .acknowledgments = try allocator.alloc(Acknowledgment, slots),
             .targets = try allocator.alloc(sessions.Service.Target, slots),
             .delivered = try allocator.alloc(sessions.Service.Delivery, slots),
@@ -103,7 +105,10 @@ pub const BlockChanges = struct {
 
     /// A block a client may have predicted wrongly is sent as it is, changed or not.
     pub fn correct(self: *BlockChanges, world: u32, position: chunks.Position) !void {
-        try self.mark(chunks.sectionAt(world, position), chunks.localIndex(position));
+        const cell = chunks.localIndex(position);
+        var mask: [64]u64 = @splat(0);
+        mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
+        self.addMask(chunks.sectionAt(world, position), &mask);
     }
 
     pub const Now = struct { player: *const Players.Player, position: chunks.Position };
@@ -121,66 +126,69 @@ pub const BlockChanges = struct {
         }
     }
 
-    fn mark(self: *BlockChanges, section: chunks.Section, cell: u12) !void {
-        const changed = try self.entry(section);
-        changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
-    }
-
-    /// The section's entry, after sending all there are if there is no room for it.
-    fn entry(self: *BlockChanges, section: chunks.Section) !*Pending.Changed {
-        if (self.pending.entry(section)) |found| return found;
-        try self.flush();
-        return self.pending.entry(section).?;
-    }
-
-    /// Everything changed since the last time, and what it exposes, to those who see it.
+    /// Everything changed since the last time, and what it exposes, to those who see it: the
+    /// changes of a section that come together taken together.
     pub fn send(self: *BlockChanges) !void {
         while (true) {
             const changes = self.deps.world_blocks.changes.next(&self.cursor);
             if (changes.len == 0) break;
-            for (changes) |change| {
-                // A set that does not update clients is sent by nothing here.
-                if (!change.clients) continue;
-                const position = change.position();
-                const section = chunks.sectionAt(change.world, position);
-                try self.mark(section, chunks.localIndex(position));
-                // A block opened may show its neighbours, which clients hold as hull filler: their
-                // true states go too.
+            var at: usize = 0;
+            while (at < changes.len) {
+                const section = chunks.sectionAt(changes[at].world, changes[at].position());
                 var mask: [64]u64 = @splat(0);
                 var others: [6]Exposed = undefined;
-                exposure(section, &.{.{ .index = chunks.localIndex(position), .state = change.new }}, &mask, &others);
-                try self.addMask(section, &mask);
-                for (&others) |*other| if (other.used) try self.addMask(other.section, &other.mask);
+                for (&others) |*other| other.used = false;
+                while (at < changes.len and std.meta.eql(chunks.sectionAt(changes[at].world, changes[at].position()), section)) : (at += 1) {
+                    const change = changes[at];
+                    // A set that does not update clients is sent by nothing here.
+                    if (!change.clients) continue;
+                    const cell = chunks.localIndex(change.position());
+                    mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
+                    // A block opened may show its neighbours, which clients hold as hull filler:
+                    // their true states go too.
+                    exposure(section, &.{.{ .index = cell, .state = change.new }}, &mask, &others);
+                }
+                self.addMask(section, &mask);
+                for (&others) |*other| if (other.used) self.addMask(other.section, &other.mask);
             }
         }
         try self.flush();
     }
 
-    fn addMask(self: *BlockChanges, section: chunks.Section, mask: *const [64]u64) !void {
-        const changed = try self.entry(section);
+    /// Adds to what is sent of a section in memory: the rest is told of from the store.
+    fn addMask(self: *BlockChanges, section: chunks.Section, mask: *const [64]u64) void {
+        if (std.mem.allEqual(u64, mask, 0)) return;
+        const place = self.deps.world_blocks.place(section.world, section.x, section.y, section.z) orelse return;
+        const changed = self.pending.entry(place.row, place.section, section);
+        self.entries += 1;
         for (&changed.mask, mask) |*into, bits| into.* |= bits;
     }
 
     fn flush(self: *BlockChanges) !void {
-        const changed = self.pending.take();
-        if (changed.len == 0) return;
+        if (self.pending.count == 0) return;
+        defer self.pending.clear();
+        self.pending.sort();
         const visibility = self.deps.streaming.snapshotVisibility();
-        for (changed) |*entry_changed| {
-            const section = entry_changed.section;
-            // Only what is in memory is read here: the rest is told of from the store.
-            const place = self.deps.world_blocks.place(section.world, section.x, section.y, section.z) orelse continue;
-            // One on its way to a player is behind, and whoever it is hidden from is sent it once seen.
-            self.deps.streaming.sectionChanged(section, true);
-            var target_count: usize = 0;
-            for (self.deps.players.activeSlots()) |slot| {
-                const player = &self.deps.players.records[slot];
-                const handle = player.handle orelse continue;
-                if (!visibility.sectionVisible(slot, player, section)) continue;
-                self.targets[target_count] = .{ .handle = handle, .protocol = player.protocol };
-                target_count += 1;
+        for (self.pending.rows[0..self.pending.row_count]) |row| {
+            var bits = self.pending.held[row];
+            while (bits != 0) : (bits &= bits - 1) {
+                const entry_changed = &self.pending.entries[self.pending.refs[@as(usize, row) * self.pending.sections_max + @ctz(bits)]];
+                const section = entry_changed.section;
+                // Its column left since: what comes back is sent whole.
+                const place = self.deps.world_blocks.place(section.world, section.x, section.y, section.z) orelse continue;
+                // One on its way to a player is behind, and whoever it is hidden from is sent it once seen.
+                self.deps.streaming.sectionChanged(section, true);
+                var target_count: usize = 0;
+                for (self.deps.players.activeSlots()) |slot| {
+                    const player = &self.deps.players.records[slot];
+                    const handle = player.handle orelse continue;
+                    if (!visibility.sectionVisible(slot, player, section)) continue;
+                    self.targets[target_count] = .{ .handle = handle, .protocol = player.protocol };
+                    target_count += 1;
+                }
+                if (target_count == 0) continue;
+                try self.sendCells(section, self.deps.world_blocks.view(place), &entry_changed.mask, self.targets[0..target_count]);
             }
-            if (target_count == 0) continue;
-            try self.sendCells(section, self.deps.world_blocks.view(place), &entry_changed.mask, self.targets[0..target_count]);
         }
     }
 
@@ -344,9 +352,8 @@ pub const BlockChanges = struct {
 const Exposed = struct { section: chunks.Section, mask: [64]u64, used: bool };
 
 /// Adds the face neighbours of every edit that leaves a non-occluder: inside `section` to
-/// `mask`, across a face to the matching entry of `others`.
+/// `mask`, across a face to the matching entry of `others`, which the caller emptied.
 fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64, others: *[6]Exposed) void {
-    for (others) |*other| other.used = false;
     for (edits) |edit| {
         if (game_data.physics.rendering(edit.state).occluder) continue;
         const at = [3]i32{ edit.index % 16, edit.index / 256, edit.index / 16 % 16 };
@@ -370,54 +377,81 @@ fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64
     }
 }
 
-/// Sections changed and which of their blocks, as vanilla keeps them per chunk holder, in order by
-/// column and then height.
+/// Sections in memory changed and which of their blocks, as vanilla keeps them per chunk holder:
+/// one entry for each, however many change, so each goes out once. By row of the blocks in memory
+/// and section, sent in order by column and then height.
 const Pending = struct {
-    /// A tick's changed sections are mostly fewer: more are sent in turns.
-    const sections_max = 256;
     const Changed = struct { section: chunks.Section, mask: [64]u64 };
 
-    changed: *[sections_max]Changed,
+    /// Room for every section in memory, of which only those changed are written.
+    entries: []Changed,
     count: usize = 0,
-    /// The entry used last, which the next change is mostly in.
-    last: usize = 0,
+    /// By row and section, its entry, valid where `held` has its bit.
+    refs: []u32,
+    /// By row, its sections with entries, a bit each.
+    held: []u32,
+    /// Rows with entries, in the order their first came.
+    rows: []u32,
+    row_count: usize = 0,
+    sections_max: usize,
 
-    /// The section's entry, made empty where it goes in order, or null when there is no room.
-    fn entry(self: *Pending, section: chunks.Section) ?*Changed {
-        if (self.last < self.count and std.meta.eql(self.changed[self.last].section, section)) return &self.changed[self.last];
-        const at = std.sort.lowerBound(Changed, self.changed[0..self.count], section, order);
-        if (at < self.count and std.meta.eql(self.changed[at].section, section)) {
-            self.last = at;
-            return &self.changed[at];
+    fn init(allocator: std.mem.Allocator, rows: usize, sections_max: usize) !Pending {
+        assert(sections_max <= 32);
+        const Reserved = @import("lightning_rod").system.Reserved;
+        const held = try allocator.alloc(u32, rows);
+        @memset(held, 0);
+        return .{ .entries = try Reserved(Changed).places(allocator, rows * sections_max), .refs = try Reserved(u32).places(allocator, rows * sections_max), .held = held, .rows = try Reserved(u32).places(allocator, rows), .sections_max = sections_max };
+    }
+
+    /// The entry of a section in memory, empty if it has none, or one of a column gone from its row.
+    fn entry(self: *Pending, row: u32, index: u8, section: chunks.Section) *Changed {
+        const at = @as(usize, row) * self.sections_max + index;
+        const bit = @as(u32, 1) << @intCast(index);
+        if (self.held[row] & bit != 0) {
+            const changed = &self.entries[self.refs[at]];
+            if (!std.meta.eql(changed.section, section)) changed.* = .{ .section = section, .mask = @splat(0) };
+            return changed;
         }
-        if (self.count == sections_max) return null;
-        std.mem.copyBackwards(Changed, self.changed[at + 1 .. self.count + 1], self.changed[at..self.count]);
-        self.changed[at] = .{ .section = section, .mask = @splat(0) };
+        if (self.held[row] == 0) {
+            self.rows[self.row_count] = row;
+            self.row_count += 1;
+        }
+        self.held[row] |= bit;
+        self.refs[at] = @intCast(self.count);
         self.count += 1;
-        self.last = at;
-        return &self.changed[at];
+        const changed = &self.entries[self.refs[at]];
+        changed.* = .{ .section = section, .mask = @splat(0) };
+        return changed;
     }
 
-    /// Every entry, in order, valid until the next is made.
-    fn take(self: *Pending) []Changed {
-        defer {
-            self.count = 0;
-            self.last = 0;
-        }
-        return self.changed[0..self.count];
+    /// The rows with entries in order by column, each's entries from the bottom up.
+    fn sort(self: *Pending) void {
+        std.sort.pdq(u32, self.rows[0..self.row_count], @as(*const Pending, self), before);
     }
 
-    fn order(section: chunks.Section, changed: Changed) std.math.Order {
-        const other = changed.section;
-        return std.math.order(section.world, other.world).differ() orelse std.math.order(section.x, other.x).differ() orelse
-            std.math.order(section.z, other.z).differ() orelse std.math.order(section.y, other.y);
+    fn before(self: *const Pending, row: u32, other: u32) bool {
+        const one = self.first(row).section;
+        const two = self.first(other).section;
+        return (std.math.order(one.world, two.world).differ() orelse std.math.order(one.x, two.x).differ() orelse std.math.order(one.z, two.z)) == .lt;
+    }
+
+    fn first(self: *const Pending, row: u32) *const Changed {
+        return &self.entries[self.refs[@as(usize, row) * self.sections_max + @ctz(self.held[row])]];
+    }
+
+    fn clear(self: *Pending) void {
+        for (self.rows[0..self.row_count]) |row| self.held[row] = 0;
+        self.row_count = 0;
+        self.count = 0;
     }
 };
 
-test "changed sections are kept once each, in order, their blocks together, until there is no room" {
-    var storage: [Pending.sections_max]Pending.Changed = undefined;
-    var pending: Pending = .{ .changed = &storage };
-    // Fixed seeds, so the test fails the same way every run or never.
+test "changed sections are kept once each, in order by column then height, their blocks together, however many" {
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    // Sixteen columns of four sections, in rows backwards of their order.
+    var pending: Pending = try .init(arena.allocator(), 16, 4);
     for ([_]u64{ 1, 2, 3, 4 }) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
@@ -428,23 +462,56 @@ test "changed sections are kept once each, in order, their blocks together, unti
             const y = random.intRangeAtMost(i32, -2, 1);
             const z = random.intRangeAtMost(i32, -2, 1);
             const cell = random.int(u12);
-            const changed = pending.entry(.{ .world = 0, .x = x, .y = y, .z = z }).?;
-            changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
             const index: usize = @intCast((x + 2) * 16 + (z + 2) * 4 + (y + 2));
+            const changed = pending.entry(@intCast(15 - index / 4), @intCast(y + 2), .{ .world = 0, .x = x, .y = y, .z = z });
+            changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
             model[index][cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
         }
-        const taken = pending.take();
-        try std.testing.expectEqual(@as(usize, 64), taken.len);
-        for (taken, 0..) |changed, index| {
-            if (index > 0) try std.testing.expectEqual(std.math.Order.lt, Pending.order(taken[index - 1].section, changed));
-            const at: usize = @intCast((changed.section.x + 2) * 16 + (changed.section.z + 2) * 4 + (changed.section.y + 2));
-            try std.testing.expectEqualSlices(u64, &model[at], &changed.mask);
+        try std.testing.expectEqual(@as(usize, 64), pending.count);
+        pending.sort();
+        var at: usize = 0;
+        for (pending.rows[0..pending.row_count]) |row| {
+            var bits = pending.held[row];
+            while (bits != 0) : (bits &= bits - 1) {
+                const changed = pending.entries[pending.refs[row * 4 + @ctz(bits)]];
+                try std.testing.expectEqual(at, @as(usize, @intCast((changed.section.x + 2) * 16 + (changed.section.z + 2) * 4 + (changed.section.y + 2))));
+                try std.testing.expectEqualSlices(u64, &model[at], &changed.mask);
+                at += 1;
+            }
         }
-        try std.testing.expectEqual(@as(usize, 0), pending.take().len);
+        try std.testing.expectEqual(@as(usize, 64), at);
+        pending.clear();
+        try std.testing.expectEqual(@as(usize, 0), pending.count);
     }
-    // Full, a section already there is still found, and a new one has no room.
-    for (0..Pending.sections_max) |index| _ = pending.entry(.{ .world = 1, .x = @intCast(index), .y = 0, .z = 0 }).?;
-    try std.testing.expect(pending.entry(.{ .world = 1, .x = 7, .y = 0, .z = 0 }) != null);
-    try std.testing.expect(pending.entry(.{ .world = 1, .x = -1, .y = 0, .z = 0 }) == null);
-    try std.testing.expectEqual(@as(usize, Pending.sections_max), pending.take().len);
+    // A column gone from its row leaves nothing of its own to the one that comes there.
+    pending.entry(0, 0, .{ .world = 0, .x = 0, .y = 0, .z = 0 }).mask[0] = 1;
+    try std.testing.expectEqual(@as(u64, 0), pending.entry(0, 0, .{ .world = 0, .x = 9, .y = 0, .z = 0 }).mask[0]);
+}
+
+test "a paste past 256 sections has each of them once in the tick, with all its blocks" {
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    // A 17 by 17 paste four sections high, each section's blocks set in two passes over it.
+    const columns = 17 * 17;
+    const high = 4;
+    var pending: Pending = try .init(arena.allocator(), columns, high);
+    for (0..2) |pass| for (0..columns) |row| for (0..high) |y| {
+        const section: chunks.Section = .{ .world = 0, .x = @intCast(row % 17), .y = @intCast(y), .z = @intCast(row / 17) };
+        pending.entry(@intCast(row), @intCast(y), section).mask[pass] |= 1;
+    };
+    try std.testing.expectEqual(@as(usize, columns * high), pending.count);
+    pending.sort();
+    var seen: [columns * high]bool = @splat(false);
+    for (pending.rows[0..pending.row_count]) |row| {
+        var bits = pending.held[row];
+        while (bits != 0) : (bits &= bits - 1) {
+            const changed = pending.entries[pending.refs[row * high + @ctz(bits)]];
+            const index: usize = @intCast((changed.section.z * 17 + changed.section.x) * high + changed.section.y);
+            try std.testing.expect(!seen[index]);
+            seen[index] = true;
+            try std.testing.expectEqual(@as(u64, 1), changed.mask[0] & changed.mask[1]);
+        }
+    }
+    try std.testing.expect(std.mem.allEqual(bool, &seen, true));
 }
