@@ -543,6 +543,9 @@ pub const MemoryLight = struct {
     /// Guards what passes between the threads, and the idle flag.
     mutex: std.Io.Mutex = .init,
     idle: bool = true,
+    /// Frames no longer owed to whoever waits: requests answered, and handed light let go, made into
+    /// a frame or not. Counted before the terrain thread is woken, which looks again once it changed.
+    settled: std.atomic.Value(u64) = .init(0),
     scratch: *[capacity][section_bytes]u8,
     /// Rows whose kept frame is behind: an edit near changed blocks since their light was read from
     /// it, light was solved or taken back here since, or light handed for it went stale before its
@@ -1511,6 +1514,7 @@ pub const MemoryLight = struct {
             answered = answered or reply != .asked;
         }
         self.request_count = kept;
+        if (answered) _ = self.settled.fetchAdd(1, .release);
         return answered;
     }
 
@@ -1600,6 +1604,7 @@ pub const MemoryLight = struct {
         assert(entry.stamp == stamp and stamp == self.handover.borrowed);
         self.handover.borrowed = 0;
         self.handover.remove(at);
+        _ = self.settled.fetchAdd(1, .release);
         // As the server stops, no tick wakes the terrain thread for the next.
         if (self.home) |home| {
             const io = self.owner.deps.chunks.io;

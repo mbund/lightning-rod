@@ -20,7 +20,7 @@ const Workspace = lighting_module.Workspace;
 const testing = std.testing;
 
 /// A world of three sections over a floor of stone, a player in it, and a terrain thread played here.
-const Fixture = struct {
+pub const Fixture = struct {
     const count = 3;
     const Ground = struct {
         stone: u16,
@@ -58,7 +58,7 @@ const Fixture = struct {
     /// Whether the terrain thread makes frames from handed light as it comes.
     baking: bool = true,
 
-    fn init(self: *Fixture, patch_steps: u64) !void {
+    pub fn init(self: *Fixture, patch_steps: u64) !void {
         self.* = .{ .deterministic = try .init(testing.allocator, .{}), .arena = .init(testing.allocator), .registry = undefined, .database = undefined, .terrain = undefined, .dimension = undefined, .players = undefined, .domains = undefined, .blocks = undefined, .service = undefined, .reference = undefined, .ground = undefined };
         const allocator = self.arena.allocator();
         const io = self.deterministic.io();
@@ -84,7 +84,7 @@ const Fixture = struct {
         self.reference = try Workspace.init(allocator, try self.terrain.client(.{ .name = "reference", .sections = 48 }), properties.light);
     }
 
-    fn deinit(self: *Fixture) void {
+    pub fn deinit(self: *Fixture) void {
         self.database.deinit();
         self.registry.deinit();
         self.arena.deinit();
@@ -105,7 +105,7 @@ const Fixture = struct {
         return self.service.memory.?;
     }
 
-    fn place(self: *Fixture, x: i32, z: i32) void {
+    pub fn place(self: *Fixture, x: i32, z: i32) void {
         self.placePlayer(0, x, z);
     }
 
@@ -114,7 +114,7 @@ const Fixture = struct {
     }
 
     /// A tick, then what the terrain thread does before the next.
-    fn tick(self: *Fixture) !void {
+    pub fn tick(self: *Fixture) !void {
         self.domains.update();
         try self.blocks.tick();
         self.service.finishTick();
@@ -179,7 +179,7 @@ const Fixture = struct {
     }
 
     /// Ticks until nothing is asked for, on its way or waiting.
-    fn settle(self: *Fixture) !void {
+    pub fn settle(self: *Fixture) !void {
         for (0..800) |_| {
             try self.tick();
             if (self.service.memoryIdle() and self.allThere()) return;

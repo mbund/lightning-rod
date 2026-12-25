@@ -427,6 +427,70 @@ test "a frame there is is handed over before the next tick, though batches befor
     try std.testing.expectEqual(@as(usize, 1), fixture.take());
 }
 
+test "a frame of handed light is had before the next tick, and asked for again if none is made of it" {
+    // None is made of light that went stale meanwhile.
+    for ([_]bool{ false, true }) |stale| {
+        errdefer std.debug.print("stale {}\n", .{stale});
+        var fixture: @import("memory_light_test.zig").Fixture = undefined;
+        try fixture.init(1 << 15);
+        defer fixture.deinit();
+        const allocator = fixture.arena.allocator();
+        const io = fixture.database.io;
+        const deps = fixture.service.deps;
+        deps.blocks.seal();
+        const glowstone: u16 = @intCast(game_data.registry.block_glowstone_default_state);
+        var sink: Sink = .{};
+        var catalog = try protocols.Default.init(allocator);
+        const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+        defer service.deinit();
+        var prepared: Preparing = try .init(allocator, io, .{ .chunk_sections = 24, .occlusion = false }, .{ .metrics = &fixture.registry, .chunks = fixture.terrain, .sessions = service, .worlds = deps.worlds, .lighting = fixture.service, .blocks = deps.blocks }, 1, 1, view_radius);
+        try prepared.settle(allocator);
+
+        // Edited, then left with the column beside it in memory still: its light is handed, and its
+        // frame is behind. Those further off are made at once, so no frame of theirs rings later.
+        fixture.place(0, 0);
+        try fixture.settle();
+        try fixture.blocks.set(0, &.{.{ .position = .{ .x = 8, .y = 20, .z = 8 }, .state = glowstone }}, .{});
+        try fixture.tick();
+        fixture.place(4, 0);
+        try fixture.settle();
+        fixture.baking = false;
+
+        // Asked for after the first tick, its light is ready as the second ends, and the edit beside
+        // it is of the third. It lights nothing past its column, as the tick would ask for a tile to
+        // solve that. From there each pass only follows one that did something, as nobody else
+        // rings.
+        const block = service.reserveFrames(Preparing.blockBytes(deps.blocks)).?;
+        defer service.letGoOf(&.{block});
+        prepared.lend(block);
+        prepared.wanted[0].store(true, .release);
+        prepared.tell(&.{.{ .slot = 0, .world = 0, .x = 0, .z = 0, .player = 0, .lit = true }});
+        for (0..3) |ticks| {
+            if (stale and ticks == 2) try fixture.blocks.set(0, &.{.{ .position = .{ .x = 24, .y = 17, .z = 8 }, .state = stone }}, .{});
+            try fixture.tick();
+            prepared.endTick();
+            _ = try prepared.prepare();
+            try std.testing.expect(fixture.service.frameAwaited(0, 0, 0));
+        }
+        for (0..if (stale) 2 else 1) |gap| {
+            // Memory rings as it answers, so a pass may come before the tick's end is told of here.
+            if (gap == 1) try fixture.tick();
+            for (0..256) |_| {
+                var progressed = try fixture.terrain.generation.processBatch(io) != 0;
+                progressed = try fixture.terrain.pass() or progressed;
+                for (std.enums.values(Preparing.Produce)) |stage| progressed = try prepared.produce(stage) or progressed;
+                progressed = try prepared.prepare() or progressed;
+                if (!progressed) break;
+            } else return error.NeverQuiet;
+            // With none made of it, memory is asked again, and answers as the tick ends.
+            const waits = stale and gap == 0;
+            try std.testing.expectEqual(@as(usize, @intFromBool(waits)), prepared.parked_count);
+            try std.testing.expectEqual(waits, fixture.service.frameAwaited(0, 0, 0));
+        }
+        try std.testing.expectEqual(@as(usize, 1), prepared.exchange.landed_count);
+    }
+}
+
 test "one change nobody was told of is found where only the all air mark is off, and a leftover palette entry is not one" {
     var fixture: Fixture = undefined;
     try fixture.init();

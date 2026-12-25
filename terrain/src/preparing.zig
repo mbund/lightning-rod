@@ -240,7 +240,7 @@ pub const Preparing = struct {
     served: usize = 0,
     /// How long the last tile took to solve and keep, in nanoseconds.
     tile_time: i96 = 0,
-    /// The ticks ended and tiles kept as those parked on light in memory were last looked at.
+    /// The ticks ended and frames settled as those parked on light in memory were last looked at.
     looked: [2]u64 = .{ 0, 0 },
     /// The columns whose frames light in memory has on their way.
     awaited: []memory_light.Key,
@@ -497,9 +497,9 @@ pub const Preparing = struct {
     }
 
     /// Those parked on light in memory that has answered are read again. It answers as a tick ends, or
-    /// as a frame of the light it handed is kept.
+    /// as light it handed is let go, whether a frame was kept of it or not.
     fn releaseMemory(self: *Preparing) void {
-        const now: [2]u64 = .{ self.ticks.load(.acquire), self.deps.lighting.tiles_kept.load(.acquire) };
+        const now: [2]u64 = .{ self.ticks.load(.acquire), self.deps.lighting.framesSettled() };
         if (std.mem.eql(u64, &now, &self.looked)) return;
         self.looked = now;
         const awaited = self.deps.lighting.framesAwaited(self.awaited);

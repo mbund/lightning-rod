@@ -1366,6 +1366,12 @@ pub const Lighting = struct {
         return memory.awaitedKeys(out);
     }
 
+    /// Terrain thread. Changes whenever `framesAwaited` names a column no more.
+    pub fn framesSettled(self: *const Lighting) u64 {
+        const memory = self.memory orelse return 0;
+        return memory.settled.load(.acquire);
+    }
+
     pub fn framesAwaitedCapacity(self: *const Lighting) usize {
         const memory = self.memory orelse return 0;
         return memory.awaitedCapacity();

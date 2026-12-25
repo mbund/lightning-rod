@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
     // Of what a fuzzer holds preparing to, apart as well.
     const drift_module = b.createModule(.{ .root_source_file = b.path("src/drift_test.zig"), .target = target, .optimize = optimize });
     for (lighting_bench_module.import_table.keys(), lighting_bench_module.import_table.values()) |name, dependency| drift_module.addImport(name, dependency);
-    const drift_tests = b.addTest(.{ .root_module = drift_module, .filters = if (filter) |value| &.{value} else &.{ "what is prepared is of", "one change nobody", "a frame repaired of", "a frame there is" } });
+    const drift_tests = b.addTest(.{ .root_module = drift_module, .filters = if (filter) |value| &.{value} else &.{ "what is prepared is of", "one change nobody", "a frame repaired of", "a frame there is", "a frame of handed light" } });
     test_step.dependOn(&b.addRunArtifact(drift_tests).step);
     const benchmark_lighting = b.step("bench-lighting", "Measure deterministic lighting pipeline operation counts");
     benchmark_lighting.dependOn(&lighting_bench_run.step);
